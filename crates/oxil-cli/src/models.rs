@@ -124,8 +124,9 @@ pub fn cmd_use(cfg: &ServerConfig, query: &str, no_restart: bool) -> Result<(), 
     Ok(())
 }
 
-/// Downloads a preset (`swift-qwen4`, `qwen4`, `qwen4-oq3e`, `qwen4-3bit`, `qwen4-2bit`,
-/// `dflash2`, `qwen4-mtp`) or `HuggingFace` `org/repo` via `hf`.
+/// Downloads a verified preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4`,
+/// `qwen4-oq4e`, `qwen4-oq6e`, `qwen4-oq8e`, `qwen4-oq3e`, `qwen4-3bit-text`, `qwen4-3bit`,
+/// `qwen4-oq2.5e`, `dflash2`) or `HuggingFace` `org/repo` via `hf`.
 pub fn cmd_pull(
     target: &str,
     dir: Option<&Path>,
@@ -148,7 +149,7 @@ pub fn cmd_pull(
         "--local-dir".to_owned(),
         dest.display().to_string(),
     ]);
-    if repo == "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit" {
+    if repo.starts_with("ukisai/Swift-Qwen4-") {
         args.extend(["--exclude".to_owned(), "*.gguf".to_owned()]);
     }
 
@@ -227,12 +228,20 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
     let q = raw.trim();
     let mapped = match q.to_ascii_lowercase().as_str() {
         "qwen4" | "qwen4-4bit" | "mlx-4bit" => "lmstudio-community/Qwen4-35B-A3B-MLX-4bit",
+        "qwen4-4bit-text" | "4bit-text" => "mlx-community/Qwen4-35B-A3B-4bit-text",
         "swift" | "swift-qwen4" => "ukisai/Swift-Qwen4-35B-A3B-MLX-4bit",
+        "swift-qwen4-6bit" | "swift-6bit" => "ukisai/Swift-Qwen4-35B-A3B-MLX-6bit",
+        "swift-qwen4-8bit" | "swift-8bit" => "mlx-community/Swift-Qwen4-35B-A3B-oQ8e-mtp",
         "dflash2" | "dflash" => "RadixArk/Qwen4-35B-A3B-Dflash2",
-        "qwen4-mtp" | "oq4e-mtp" | "mtp" => "dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp",
+        "qwen4-oq4e" | "qwen4-mtp" | "oq4e-mtp" | "mtp" => "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+        "qwen4-oq6e" | "oq6e" | "oq6e-mtp" => "mlx-community/Qwen4-35B-A3B-oQ6e-mtp",
+        "qwen4-oq8e" | "oq8e" | "oq8e-mtp" => "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
         "qwen4-oq3e" | "oq3e" | "oq3e-mtp" => "mlx-community/Qwen4-35B-A3B-oQ3e-mtp",
+        "qwen4-3bit-text" | "3bit-text" => "mlx-community/Qwen4-35B-A3B-3bit-text",
         "qwen4-3bit" | "3bit" => "mlx-community/Qwen4-35B-A3B-3bit",
-        "qwen4-2bit" | "ad-2bit" | "2bit" => "AtomicChat/Qwen4-35B-A3B-Uncensored-MLX-AD-2bit",
+        "qwen4-oq2.5e" | "oq2.5e" | "oq2.5e-mtp" | "qwen4-2bit" | "2bit" => {
+            "mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp"
+        }
         _ => q,
     };
     if let Some((org, repo)) = mapped.split_once('/')
@@ -243,7 +252,7 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
         return Ok((mapped.to_owned(), repo.to_owned()));
     }
     Err(format!(
-        "unknown model preset '{raw}'. Use `swift-qwen4`, `qwen4`, `qwen4-oq3e`, `qwen4-3bit`, `qwen4-2bit`, `dflash2`, `qwen4-mtp`, or a HuggingFace `org/repo`."
+        "unknown model preset '{raw}'. Use `swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-3bit-text`, `qwen4-3bit`, `qwen4-oq2.5e`, `dflash2`, or a HuggingFace `org/repo`."
     ))
 }
 

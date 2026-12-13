@@ -85,9 +85,10 @@ fn hardware_tier_classifies_all_apple_silicon_ram_sizes() {
         (47, HardwareTier::Balanced),
         (48, HardwareTier::High),
         (64, HardwareTier::Full),
-        (96, HardwareTier::Full),
-        (128, HardwareTier::Full),
-        (192, HardwareTier::Full),
+        (95, HardwareTier::Full),
+        (96, HardwareTier::Studio),
+        (128, HardwareTier::Studio),
+        (192, HardwareTier::Studio),
     ] {
         assert_eq!(
             HardwareTier::from_ram_gib(ram),
@@ -107,16 +108,26 @@ fn memory_advisor_renders_three_transparent_options_for_36gb_and_24gb() {
 
     let table_24 = render_memory_advisor(24, "Apple M4 Pro");
     assert!(table_24.contains("compact (24 GB)"));
-    assert!(table_24.contains("qwen4-3bit"));
-    assert!(table_24.contains("qwen4-2bit"));
+    assert!(table_24.contains("qwen4-3bit-text"));
+    assert!(table_24.contains("qwen4-oq3e"));
+    assert!(table_24.contains("qwen4-oq2.5e"));
+
+    let table_128 = render_memory_advisor(128, "Apple M3 Ultra");
+    assert!(table_128.contains("studio (96+ GB)"));
+    assert!(table_128.contains("swift-qwen4-8bit"));
 
     let table_16 = render_memory_advisor(16, "Apple M3");
     assert!(table_16.contains("edge (< 24 GB)"));
     assert!(table_16.contains("v0.2"));
 
-    // Verify every ASCII border & cell row across all 5 tiers has identical exact width.
-    for ram in [16u64, 18, 24, 36, 48, 64] {
+    // Verify every ASCII border & cell row across all 6 tiers has identical exact width
+    // and never recommends uncensored / abliterated fine-tunes.
+    for ram in [16u64, 18, 24, 36, 48, 64, 128] {
         let rendered = render_memory_advisor(ram, "Apple M4 Max");
+        assert!(
+            !rendered.to_ascii_lowercase().contains("uncensored"),
+            "advisor for {ram} GB must not recommend uncensored checkpoints"
+        );
         let box_lines: Vec<&str> = rendered.lines().skip(1).collect();
         let expected_w = box_lines[0].chars().count();
         for line in &box_lines {
@@ -164,38 +175,80 @@ fn choice_parser_handles_eof_enter_and_option_selectability() {
     assert_eq!(parse_choice_input(2, "3\n", &valid), Ok(3));
     assert!(parse_choice_input(4, "abc\n", &valid).is_err());
 
-    // Choice 2 is planned v0.2 on Balanced/Compact, selectable on High/Full.
+    // Choice 2 is planned v0.2 on Balanced, selectable on Compact/High/Full/Studio.
     assert!(select_profile_option(HardwareTier::Balanced.options(), 2).is_err());
-    assert!(select_profile_option(HardwareTier::Compact.options(), 2).is_err());
+    assert!(select_profile_option(HardwareTier::Compact.options(), 2).is_ok());
     assert!(select_profile_option(HardwareTier::Balanced.options(), 3).is_ok());
     assert!(select_profile_option(HardwareTier::High.options(), 2).is_ok());
     assert!(select_profile_option(HardwareTier::Full.options(), 2).is_ok());
+    assert!(select_profile_option(HardwareTier::Studio.options(), 1).is_ok());
     assert!(select_profile_option(HardwareTier::Full.options(), 9).is_err());
 }
 
 #[test]
-fn compressed_qwen4_pull_presets_resolve_to_verified_hf_repos() {
-    assert_eq!(
-        models::resolve_pull_spec("qwen4-oq3e").ok(),
-        Some((
-            "mlx-community/Qwen4-35B-A3B-oQ3e-mtp".to_owned(),
-            "Qwen4-35B-A3B-oQ3e-mtp".to_owned()
-        ))
-    );
-    assert_eq!(
-        models::resolve_pull_spec("qwen4-3bit").ok(),
-        Some((
-            "mlx-community/Qwen4-35B-A3B-3bit".to_owned(),
-            "Qwen4-35B-A3B-3bit".to_owned()
-        ))
-    );
-    assert_eq!(
-        models::resolve_pull_spec("qwen4-2bit").ok(),
-        Some((
-            "AtomicChat/Qwen4-35B-A3B-Uncensored-MLX-AD-2bit".to_owned(),
-            "Qwen4-35B-A3B-Uncensored-MLX-AD-2bit".to_owned()
-        ))
-    );
+fn compressed_qwen4_pull_presets_resolve_to_verified_clean_hf_repos() {
+    for (preset, expected_repo, expected_dir) in [
+        (
+            "qwen4-oq2.5e",
+            "mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp",
+            "Qwen4-35B-A3B-oQ2.5e-mtp",
+        ),
+        (
+            "qwen4-2bit",
+            "mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp",
+            "Qwen4-35B-A3B-oQ2.5e-mtp",
+        ),
+        (
+            "qwen4-3bit-text",
+            "mlx-community/Qwen4-35B-A3B-3bit-text",
+            "Qwen4-35B-A3B-3bit-text",
+        ),
+        (
+            "qwen4-3bit",
+            "mlx-community/Qwen4-35B-A3B-3bit",
+            "Qwen4-35B-A3B-3bit",
+        ),
+        (
+            "qwen4-oq3e",
+            "mlx-community/Qwen4-35B-A3B-oQ3e-mtp",
+            "Qwen4-35B-A3B-oQ3e-mtp",
+        ),
+        (
+            "qwen4-oq4e",
+            "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+            "Qwen4-35B-A3B-oQ4e-mtp",
+        ),
+        (
+            "qwen4-mtp",
+            "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+            "Qwen4-35B-A3B-oQ4e-mtp",
+        ),
+        (
+            "swift-qwen4-6bit",
+            "ukisai/Swift-Qwen4-35B-A3B-MLX-6bit",
+            "Swift-Qwen4-35B-A3B-MLX-6bit",
+        ),
+        (
+            "qwen4-oq6e",
+            "mlx-community/Qwen4-35B-A3B-oQ6e-mtp",
+            "Qwen4-35B-A3B-oQ6e-mtp",
+        ),
+        (
+            "swift-qwen4-8bit",
+            "mlx-community/Swift-Qwen4-35B-A3B-oQ8e-mtp",
+            "Swift-Qwen4-35B-A3B-oQ8e-mtp",
+        ),
+    ] {
+        assert!(
+            !expected_repo.to_ascii_lowercase().contains("uncensored"),
+            "preset {preset} must point to a clean repo"
+        );
+        assert_eq!(
+            models::resolve_pull_spec(preset).ok(),
+            Some((expected_repo.to_owned(), expected_dir.to_owned())),
+            "mismatch for preset {preset}"
+        );
+    }
 }
 
 #[test]

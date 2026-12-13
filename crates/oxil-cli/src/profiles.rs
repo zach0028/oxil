@@ -14,15 +14,17 @@ pub const PLE_AUTO_MMAP_THRESHOLD_GIB: u64 = 40;
 /// Coarse Apple Silicon unified-memory tier guiding model and PLE recommendations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HardwareTier {
-    /// 64 GiB+ (full RAM mode, 500K-1M context, 4-slot hot pool).
+    /// 96 GiB+ (Mac Studio / 96-512 GB: near-lossless 8-bit in full RAM + 500K-1M context).
+    Studio,
+    /// 64-95 GiB (4-bit or 6-bit in full RAM, or 8-bit via PLE `mmap`, 500K-1M context).
     Full,
-    /// 48-63 GiB (4-bit RAM mode default, or `mmap` for 500K-1M headroom).
+    /// 48-63 GiB (4-bit full RAM default, or 6-bit / 1M context via PLE `mmap`).
     High,
     /// 32-47 GiB (e.g. 32 / 36 GB: automatic PLE `mmap` unlocks 4-bit Swift-Qwen4 at ~21.3 GiB).
     Balanced,
-    /// 24-31 GiB (24 GB Macs: 3-bit / 2-bit Qwen4 + PLE `mmap` at ~14-19 GiB).
+    /// 24-31 GiB (24 GB Macs: clean 3-bit / 2.5-bit imatrix Qwen4 + PLE `mmap` at ~14-17 GiB).
     Compact,
-    /// Below 24 GiB (8 / 16 GB Macs: Qwen4-35B too large; dedicated smaller models in v0.2).
+    /// Below 24 GiB (8 / 16 / 18 GB Macs: Qwen4-35B too large; dedicated smaller models in v0.2).
     Limited,
 }
 
@@ -51,7 +53,9 @@ impl HardwareTier {
     /// Classifies a Mac's unified RAM capacity in GiB.
     #[must_use]
     pub const fn from_ram_gib(ram_gib: u64) -> Self {
-        if ram_gib >= 64 {
+        if ram_gib >= 96 {
+            Self::Studio
+        } else if ram_gib >= 64 {
             Self::Full
         } else if ram_gib >= 48 {
             Self::High
@@ -68,7 +72,8 @@ impl HardwareTier {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Full => "full (64+ GB)",
+            Self::Studio => "studio (96+ GB)",
+            Self::Full => "full (64 GB)",
             Self::High => "high (48 GB)",
             Self::Balanced => "balanced (32-36 GB)",
             Self::Compact => "compact (24 GB)",
@@ -80,6 +85,7 @@ impl HardwareTier {
     #[must_use]
     pub const fn options(self) -> &'static [ProfileOption] {
         match self {
+            Self::Studio => STUDIO_OPTIONS,
             Self::Full => FULL_OPTIONS,
             Self::High => HIGH_OPTIONS,
             Self::Balanced => BALANCED_OPTIONS,
@@ -89,35 +95,68 @@ impl HardwareTier {
     }
 }
 
-const FULL_OPTIONS: &[ProfileOption] = &[
+const STUDIO_OPTIONS: &[ProfileOption] = &[
     ProfileOption {
         id: 1,
-        title: "4-bit full speed (default)",
+        title: "8-bit near-lossless, full RAM (default)",
+        model_preset: Some("swift-qwen4-8bit"),
+        ple_offload: "ram",
+        est_ram: "~58-68 GiB",
+        trade_off: "500K-1M exact TQ4, 8-bit Swift + Vision + MTP",
+        action_hint: "oxil models pull swift-qwen4-8bit && oxil models pull dflash2",
+        selectable: true,
+    },
+    ProfileOption {
+        id: 2,
+        title: "6-bit Swift full RAM (quality/speed)",
+        model_preset: Some("swift-qwen4-6bit"),
+        ple_offload: "ram",
+        est_ram: "~45-55 GiB",
+        trade_off: "6-bit fused Metal, 500K-1M exact TQ4, faster tok/s",
+        action_hint: "oxil models pull swift-qwen4-6bit && oxil models pull dflash2",
+        selectable: true,
+    },
+    ProfileOption {
+        id: 3,
+        title: "4-bit Swift max tok/s (~2x faster)",
         model_preset: Some("swift-qwen4"),
         ple_offload: "ram",
         est_ram: "~33-43 GiB",
-        trade_off: "500K-1M exact TQ4, 0 quality loss, 102-135 tok/s",
+        trade_off: "Peak decode speed (102-135+ tok/s), 1M exact TQ4",
+        action_hint: "oxil models pull swift-qwen4 && oxil models pull dflash2",
+        selectable: true,
+    },
+];
+
+const FULL_OPTIONS: &[ProfileOption] = &[
+    ProfileOption {
+        id: 1,
+        title: "4-bit Swift max speed, full RAM (def.)",
+        model_preset: Some("swift-qwen4"),
+        ple_offload: "ram",
+        est_ram: "~33-43 GiB",
+        trade_off: "500K-1M exact TQ4, 4-slot pool, 102-135 tok/s",
         action_hint: "oxil models pull swift-qwen4 && oxil models pull dflash2",
         selectable: true,
     },
     ProfileOption {
         id: 2,
-        title: "4-bit low-RAM mode (PLE mmap)",
-        model_preset: Some("swift-qwen4"),
-        ple_offload: "mmap",
-        est_ram: "~22-32 GiB",
-        trade_off: "Same 4-bit exact (KL=0), frees ~11 GiB for apps",
-        action_hint: "oxil config set ple_offload mmap",
+        title: "6-bit Swift full RAM (higher precision)",
+        model_preset: Some("swift-qwen4-6bit"),
+        ple_offload: "ram",
+        est_ram: "~45-50 GiB",
+        trade_off: "6-bit fused Metal, 256K-512K exact TQ4, zero SSD",
+        action_hint: "oxil models pull swift-qwen4-6bit && oxil models pull dflash2",
         selectable: true,
     },
     ProfileOption {
         id: 3,
-        title: "3-bit imatrix + max headroom",
-        model_preset: Some("qwen4-oq3e"),
+        title: "8-bit near-lossless via PLE mmap",
+        model_preset: Some("swift-qwen4-8bit"),
         ple_offload: "mmap",
-        est_ram: "~18-26 GiB",
-        trade_off: "1M exact KV intact, ultra-light weight footprint",
-        action_hint: "oxil models pull qwen4-oq3e && oxil config set ple_offload mmap",
+        est_ram: "~37-44 GiB",
+        trade_off: "8-bit Swift + MTP, frees ~21 GiB PLE via NVMe",
+        action_hint: "oxil models pull swift-qwen4-8bit && oxil config set ple_offload mmap",
         selectable: true,
     },
 ];
@@ -125,32 +164,32 @@ const FULL_OPTIONS: &[ProfileOption] = &[
 const HIGH_OPTIONS: &[ProfileOption] = &[
     ProfileOption {
         id: 1,
-        title: "4-bit max speed, bounded ctx (default)",
+        title: "4-bit Swift max speed, full RAM (def.)",
         model_preset: Some("swift-qwen4"),
         ple_offload: "ram",
         est_ram: "~33-36 GiB",
-        trade_off: "128K-256K exact TQ4, 0 quality loss",
+        trade_off: "128K-256K exact TQ4, zero SSD reads, 0 quality loss",
         action_hint: "oxil models pull swift-qwen4 && oxil config set ple_offload ram",
         selectable: true,
     },
     ProfileOption {
         id: 2,
-        title: "4-bit long context via PLE mmap",
-        model_preset: Some("swift-qwen4"),
+        title: "6-bit Swift via PLE mmap (high qual.)",
+        model_preset: Some("swift-qwen4-6bit"),
         ple_offload: "mmap",
-        est_ram: "~22-33 GiB",
-        trade_off: "500K-1M exact TQ4, frees ~11 GiB RAM (KL=0)",
-        action_hint: "oxil config set ple_offload mmap",
+        est_ram: "~29-34 GiB",
+        trade_off: "6-bit fused Metal + 128K-256K exact TQ4 (KL=0)",
+        action_hint: "oxil models pull swift-qwen4-6bit && oxil config set ple_offload mmap",
         selectable: true,
     },
     ProfileOption {
         id: 3,
-        title: "3-bit imatrix + 1M exact + IDE room",
-        model_preset: Some("qwen4-oq3e"),
+        title: "4-bit Swift + 500K-1M via PLE mmap",
+        model_preset: Some("swift-qwen4"),
         ple_offload: "mmap",
-        est_ram: "~18-26 GiB",
-        trade_off: "3-bit imatrix weights, untouched 1M exact KV",
-        action_hint: "oxil models pull qwen4-oq3e && oxil config set ple_offload mmap",
+        est_ram: "~22-30 GiB",
+        trade_off: "Frees ~11 GiB RAM (KL=0) for 1M exact ctx + IDE",
+        action_hint: "oxil models pull swift-qwen4 && oxil config set ple_offload mmap",
         selectable: true,
     },
 ];
@@ -158,7 +197,7 @@ const HIGH_OPTIONS: &[ProfileOption] = &[
 const BALANCED_OPTIONS: &[ProfileOption] = &[
     ProfileOption {
         id: 1,
-        title: "4-bit exact, bounded ctx (default)",
+        title: "4-bit Swift exact, bounded ctx (def.)",
         model_preset: Some("swift-qwen4"),
         ple_offload: "mmap",
         est_ram: "~21-25 GiB",
@@ -178,11 +217,11 @@ const BALANCED_OPTIONS: &[ProfileOption] = &[
     },
     ProfileOption {
         id: 3,
-        title: "3-bit model + 500K-1M intact ctx",
+        title: "3-bit imatrix + 500K-1M intact ctx",
         model_preset: Some("qwen4-oq3e"),
         ple_offload: "mmap",
-        est_ram: "~18-24 GiB",
-        trade_off: "3-bit imatrix weights, pure untouched TQ4 KV",
+        est_ram: "~17-22 GiB",
+        trade_off: "3-bit fused Metal + MTP, pure untouched TQ4 KV",
         action_hint: "oxil models pull qwen4-oq3e && oxil start",
         selectable: true,
     },
@@ -191,32 +230,32 @@ const BALANCED_OPTIONS: &[ProfileOption] = &[
 const COMPACT_OPTIONS: &[ProfileOption] = &[
     ProfileOption {
         id: 1,
-        title: "3-bit exact, bounded ctx (recommended)",
-        model_preset: Some("qwen4-3bit"),
+        title: "3-bit text-only, safe default (rec.)",
+        model_preset: Some("qwen4-3bit-text"),
         ple_offload: "mmap",
-        est_ram: "~16-18 GiB",
-        trade_off: "32K-64K exact TQ4, fits 24 GB via PLE mmap",
-        action_hint: "oxil models pull qwen4-3bit && oxil start",
+        est_ram: "~14-16 GiB",
+        trade_off: "3-bit fused Metal (no ViT), 64K-128K exact TQ4",
+        action_hint: "oxil models pull qwen4-3bit-text && oxil start",
         selectable: true,
     },
     ProfileOption {
         id: 2,
-        title: "3-bit extended ctx (opt-in KV reduction)",
-        model_preset: Some("qwen4-3bit"),
+        title: "3-bit imatrix + Vision + MTP (quality)",
+        model_preset: Some("qwen4-oq3e"),
         ple_offload: "mmap",
-        est_ram: "~18-19 GiB",
-        trade_off: "128K-256K (bounded recall trade-off, planned v0.2)",
-        action_hint: "Planned for v0.2 (use option 1 or 3 today)",
-        selectable: false,
+        est_ram: "~17-19 GiB",
+        trade_off: "3-bit fused Metal + MTP, 32K-64K exact TQ4",
+        action_hint: "oxil models pull qwen4-oq3e && oxil start",
+        selectable: true,
     },
     ProfileOption {
         id: 3,
-        title: "2-bit uncensored AD + longer intact ctx",
-        model_preset: Some("qwen4-2bit"),
+        title: "2.5-bit imatrix + MTP (128K-256K ctx)",
+        model_preset: Some("qwen4-oq2.5e"),
         ple_offload: "mmap",
         est_ram: "~14-16 GiB",
-        trade_off: "2-bit/8-bit weights, 128K-256K pure TQ4 KV",
-        action_hint: "oxil models pull qwen4-2bit && oxil start",
+        trade_off: "2.5-bit fused Metal + MTP, pure untouched TQ4 KV",
+        action_hint: "oxil models pull qwen4-oq2.5e && oxil start",
         selectable: true,
     },
 ];
