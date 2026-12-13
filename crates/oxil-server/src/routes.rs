@@ -296,3 +296,32 @@ async fn list_models_handler(State(state): State<Arc<AppState>>) -> Json<ModelsL
         data,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::HealthResponse;
+
+    #[test]
+    fn health_response_serializes_ple_offload_variants() -> Result<(), serde_json::Error> {
+        for expected in [Some("mmap"), Some("ram"), None] {
+            let resp = HealthResponse {
+                status: "ok",
+                version: "0.1.1",
+                mlx_version: "0.31.1".to_owned(),
+                loaded_model: expected.map(|_| "Swift-Qwen4".to_owned()),
+                mtp_loaded: false,
+                dflash_loaded: true,
+                vision_loaded: true,
+                kv_mode: expected.map(|_| "tq4"),
+                ple_offload: expected,
+                max_context_tokens: expected.map(|_| 262_144),
+                phys_footprint_bytes: 0,
+                gpu_active_bytes: 0,
+                memory_pressure: "normal",
+            };
+            let v = serde_json::to_value(&resp)?;
+            assert_eq!(v.get("ple_offload").and_then(|x| x.as_str()), expected);
+        }
+        Ok(())
+    }
+}

@@ -78,6 +78,13 @@ impl MmapQuantizedTable {
                 spec.bits, spec.group_size
             )));
         }
+        if weight.cols() == 0 || scales.cols() == 0 {
+            return Err(ModelError::InvalidShape(format!(
+                "quantized table requires non-zero columns: weight={}, scales={}",
+                weight.cols(),
+                scales.cols()
+            )));
+        }
         if weight.num_rows() != scales.num_rows() {
             return Err(ModelError::InvalidShape(format!(
                 "quantized table row mismatch: weight has {}, scales has {}",
@@ -212,7 +219,6 @@ pub fn gather_sharded_rows(
             .ok_or_else(|| ModelError::InvalidShape(format!("table index {tid} out of bounds")))?;
         if tbl.layout() != first_layout {
             homogeneous = false;
-            break;
         }
     }
 
@@ -230,7 +236,9 @@ pub fn gather_sharded_rows(
     let mut inv_perm = vec![0_i32; lookups.len()];
     let mut packed_idx = 0usize;
     for (tid, (positions, rows)) in per_table {
-        let tbl = &tables[tid];
+        let tbl = tables
+            .get(tid)
+            .ok_or_else(|| ModelError::InvalidShape(format!("table index {tid} out of bounds")))?;
         let chunk = match u16::try_from(tid) {
             Ok(tid_u16) => tbl.gather_rows(backend, &rows, cache.as_deref_mut(), tid_u16)?,
             Err(_) => tbl.gather_rows(backend, &rows, None, 0)?,
@@ -331,6 +339,9 @@ fn fetch_misses_pread(
     row_bytes: usize,
     dst: &mut [u8],
 ) -> Result<(), ModelError> {
+    if row_bytes == 0 {
+        return Ok(());
+    }
     if misses.len() < PARALLEL_PREAD_THRESHOLD {
         for (i, &(tid, row)) in misses.iter().enumerate() {
             tables[tid].read_packed_row_pread(row, &mut dst[i * row_bytes..(i + 1) * row_bytes])?;

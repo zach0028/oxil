@@ -18,11 +18,13 @@ pub(super) enum PleBacking {
     Ram {
         shard_offsets: Vec<usize>,
         shards: Vec<EmbeddingWeights>,
+        per_head_layout: bool,
     },
     Mmap {
         shard_offsets: Vec<usize>,
         tables: Vec<MmapQuantizedTable>,
         cache: Mutex<QuantizedRowCache>,
+        per_head_layout: bool,
     },
 }
 
@@ -37,11 +39,11 @@ impl PleBacking {
         backing: ResolvedPleBacking,
         row_cache_bytes: usize,
     ) -> Result<Self, ModelError> {
-        let prefixes = resolve_table_prefixes(store, emb_prefix, config)?;
+        let (prefixes, per_head_layout) = resolve_table_prefixes(store, emb_prefix, config)?;
         let use_mmap = backing == ResolvedPleBacking::Mmap
             && prefixes
-                .first()
-                .is_some_and(|p| store.contains(&format!("{p}.scales")));
+                .iter()
+                .all(|p| store.contains(&format!("{p}.scales")));
 
         if use_mmap {
             let mut tables = Vec::with_capacity(prefixes.len());
@@ -50,7 +52,9 @@ impl PleBacking {
             let mut running = 0usize;
             for prefix in &prefixes {
                 let tbl = store.open_mmap_quantized_table(prefix, quant)?;
-                running += tbl.num_rows();
+                running = running
+                    .checked_add(tbl.num_rows())
+                    .ok_or_else(|| ModelError::InvalidShape("PLE total rows overflow".into()))?;
                 shard_offsets.push(running);
                 tables.push(tbl);
             }
@@ -64,6 +68,7 @@ impl PleBacking {
                 shard_offsets,
                 tables,
                 cache: Mutex::new(cache),
+                per_head_layout,
             });
         }
 
@@ -75,7 +80,9 @@ impl PleBacking {
         for (idx, prefix) in prefixes.iter().enumerate() {
             let shard = store.take_embedding(prefix, quant)?;
             shard.push_eval(&mut ev);
-            running += shard.row_count();
+            running = running
+                .checked_add(shard.row_count())
+                .ok_or_else(|| ModelError::InvalidShape("PLE total rows overflow".into()))?;
             shard_offsets.push(running);
             shards.push(shard);
             if (idx + 1) % 16 == 0 {
@@ -87,11 +94,35 @@ impl PleBacking {
         Ok(Self::Ram {
             shard_offsets,
             shards,
+            per_head_layout,
         })
     }
 
     pub(super) const fn is_mmap(&self) -> bool {
         matches!(self, Self::Mmap { .. })
+    }
+
+    pub(super) fn total_rows(&self) -> usize {
+        let offsets = match self {
+            Self::Ram { shard_offsets, .. } | Self::Mmap { shard_offsets, .. } => shard_offsets,
+        };
+        offsets.last().copied().unwrap_or(0)
+    }
+
+    pub(super) fn per_head_row_counts(&self) -> Option<Vec<usize>> {
+        match self {
+            Self::Ram {
+                shards,
+                per_head_layout: true,
+                ..
+            } => Some(shards.iter().map(EmbeddingWeights::row_count).collect()),
+            Self::Mmap {
+                tables,
+                per_head_layout: true,
+                ..
+            } => Some(tables.iter().map(MmapQuantizedTable::num_rows).collect()),
+            _ => None,
+        }
     }
 
     pub(super) fn cache_stats(&self) -> Option<RowCacheStats> {
@@ -115,6 +146,7 @@ impl PleBacking {
             Self::Ram {
                 shard_offsets,
                 shards,
+                ..
             } => lookup_ram(
                 backend,
                 shard_offsets,
@@ -127,13 +159,12 @@ impl PleBacking {
                 shard_offsets,
                 tables,
                 cache,
+                ..
             } => {
                 let mut lookups = Vec::with_capacity(flat_ids.len());
                 for &global_id in flat_ids {
-                    let tid = shard_offsets
-                        .partition_point(|&off| off <= global_id)
-                        .saturating_sub(1);
-                    let local_id = global_id - shard_offsets[tid];
+                    let (tid, local_id) =
+                        resolve_shard_slot(shard_offsets, tables.len(), global_id)?;
                     lookups.push((tid, local_id));
                 }
                 let flat = {
@@ -150,23 +181,57 @@ fn resolve_table_prefixes(
     store: &WeightStore,
     emb_prefix: &str,
     config: &Qwen4MoeTextConfig,
-) -> Result<Vec<String>, ModelError> {
+) -> Result<(Vec<String>, bool), ModelError> {
     let sharded_0 = format!("{emb_prefix}.ngram_embedding.shards.0.weight");
     if store.contains(&sharded_0) {
-        return Ok((0..config.split_ngram_parts)
+        if config.split_ngram_parts == 0 {
+            return Err(ModelError::InvalidShape(
+                "PLE sharded layout requires split_ngram_parts >= 1".into(),
+            ));
+        }
+        let prefixes = (0..config.split_ngram_parts)
             .map(|idx| format!("{emb_prefix}.ngram_embedding.shards.{idx}"))
-            .collect());
+            .collect();
+        return Ok((prefixes, false));
     }
     let per_head_0 = format!("{emb_prefix}.ngram_embedding.0.weight");
     if store.contains(&per_head_0) {
         let total_heads = config.ngram_size.saturating_sub(1) * config.heads_per_ngram;
-        return Ok((0..total_heads)
+        if total_heads == 0 {
+            return Err(ModelError::InvalidShape(
+                "PLE per-head layout requires ngram_size >= 2 and heads_per_ngram >= 1".into(),
+            ));
+        }
+        let prefixes = (0..total_heads)
             .map(|idx| format!("{emb_prefix}.ngram_embedding.{idx}"))
-            .collect());
+            .collect();
+        return Ok((prefixes, true));
     }
     Err(ModelError::MissingWeight(format!(
         "{sharded_0} (or {per_head_0}); checkpoint appears to have stripped PLE tables"
     )))
+}
+
+fn resolve_shard_slot(
+    shard_offsets: &[usize],
+    shard_count: usize,
+    global_id: usize,
+) -> Result<(usize, usize), ModelError> {
+    let total_rows = shard_offsets.last().copied().unwrap_or(0);
+    if global_id >= total_rows {
+        return Err(ModelError::InvalidShape(format!(
+            "PLE global id {global_id} out of bounds for {total_rows} backing rows"
+        )));
+    }
+    let shard_idx = shard_offsets
+        .partition_point(|&off| off <= global_id)
+        .saturating_sub(1);
+    if shard_idx >= shard_count {
+        return Err(ModelError::InvalidShape(format!(
+            "PLE shard index {shard_idx} out of bounds for {shard_count} shards"
+        )));
+    }
+    Ok((shard_idx, global_id - shard_offsets[shard_idx]))
 }
 
 fn lookup_ram(
@@ -191,10 +256,7 @@ fn lookup_ram(
     }
     let mut per_shard: BTreeMap<usize, (Vec<usize>, Vec<i32>)> = BTreeMap::new();
     for (flat_pos, &global_id) in flat_ids.iter().enumerate() {
-        let shard_idx = shard_offsets
-            .partition_point(|&off| off <= global_id)
-            .saturating_sub(1);
-        let local_id = global_id - shard_offsets[shard_idx];
+        let (shard_idx, local_id) = resolve_shard_slot(shard_offsets, shards.len(), global_id)?;
         let entry = per_shard.entry(shard_idx).or_default();
         entry.0.push(flat_pos);
         entry.1.push(to_i32(local_id)?);
@@ -204,9 +266,12 @@ fn lookup_ram(
     let mut inv_perm = vec![0_i32; flat_ids.len()];
     let mut packed_idx = 0usize;
     for (shard_idx, (positions, local_ids)) in per_shard {
+        let shard = shards.get(shard_idx).ok_or_else(|| {
+            ModelError::InvalidShape(format!("PLE shard index {shard_idx} out of bounds"))
+        })?;
         let count = local_ids.len();
         let idx_t = backend.tensor_from_i32(&local_ids, &TensorShape::new(vec![count]))?;
-        chunks.push(shards[shard_idx].forward(backend, &idx_t)?);
+        chunks.push(shard.forward(backend, &idx_t)?);
         for flat_pos in positions {
             inv_perm[flat_pos] = to_i32(packed_idx)?;
             packed_idx += 1;
@@ -230,23 +295,24 @@ fn lookup_ram_small_batch(
     let mut w_rows = Vec::with_capacity(flat_ids.len());
     let mut s_rows = Vec::with_capacity(flat_ids.len());
     let mut b_rows = Vec::with_capacity(flat_ids.len());
-    let mut spec: Option<(i32, i32, &str)> = None;
+    let mut spec: Option<(i32, i32, &str, bool)> = None;
     for &global_id in flat_ids {
-        let shard_idx = shard_offsets
-            .partition_point(|&off| off <= global_id)
-            .saturating_sub(1);
-        let local_id = to_i32(global_id - shard_offsets[shard_idx])?;
-        let Some((wr, sr, br, gs, bits, mode)) =
-            shards[shard_idx].slice_quantized_row(backend, local_id)?
+        let (shard_idx, local_usize) = resolve_shard_slot(shard_offsets, shards.len(), global_id)?;
+        let shard = shards.get(shard_idx).ok_or_else(|| {
+            ModelError::InvalidShape(format!("PLE shard index {shard_idx} out of bounds"))
+        })?;
+        let local_id = to_i32(local_usize)?;
+        let Some((wr, sr, br, gs, bits, mode)) = shard.slice_quantized_row(backend, local_id)?
         else {
             return Ok(None);
         };
+        let has_bias = br.is_some();
         if let Some(prev) = spec {
-            if prev != (gs, bits, mode) {
+            if prev != (gs, bits, mode, has_bias) {
                 return Ok(None);
             }
         } else {
-            spec = Some((gs, bits, mode));
+            spec = Some((gs, bits, mode, has_bias));
         }
         w_rows.push(wr);
         s_rows.push(sr);
@@ -254,12 +320,12 @@ fn lookup_ram_small_batch(
             b_rows.push(b);
         }
     }
-    let Some((group_size, bits, mode)) = spec else {
+    let Some((group_size, bits, mode, has_bias)) = spec else {
         return Ok(None);
     };
     let w_cat = concat_axis(backend, &w_rows, 0)?;
     let s_cat = concat_axis(backend, &s_rows, 0)?;
-    let b_cat = if b_rows.len() == flat_ids.len() {
+    let b_cat = if has_bias {
         Some(concat_axis(backend, &b_rows, 0)?)
     } else {
         None

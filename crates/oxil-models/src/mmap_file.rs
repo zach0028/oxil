@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 
@@ -19,6 +19,7 @@ const MAX_SAFETENSORS_HEADER_BYTES: usize = 100 * 1024 * 1024;
 
 /// Read-only POSIX `mmap` handle (with retained `File` fd for lock-free concurrent `pread`).
 pub struct MmapFile {
+    path: PathBuf,
     file: File,
     ptr: *const u8,
     len: usize,
@@ -78,8 +79,15 @@ impl MmapFile {
         // Best-effort hint: disable sequential page readahead for sparse hash lookups.
         // SAFETY: `[mapped, mapped + len)` is a valid mapping just created by `mmap`.
         let _ = unsafe { libc::madvise(mapped, len, libc::MADV_RANDOM) };
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: `file.as_raw_fd()` is a valid open descriptor; `F_RDAHEAD = 0` disables
+            // XNU VFS sequential readahead on the `pread` fast path.
+            let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0) };
+        }
 
         Ok(Self {
+            path: path.to_path_buf(),
             file,
             ptr: mapped.cast::<u8>().cast_const(),
             len,
@@ -125,7 +133,7 @@ impl MmapFile {
         self.file
             .read_exact_at(dst, off_u64)
             .map_err(|source| ModelError::ConfigIo {
-                path: Path::new("<safetensors-mmap>").to_path_buf(),
+                path: self.path.clone(),
                 source,
             })
     }

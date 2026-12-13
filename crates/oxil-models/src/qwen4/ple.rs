@@ -6,7 +6,7 @@ use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
 use crate::qwen4::cache::GdnLayerCache;
 use crate::qwen4::ple_backing::PleBacking;
-use crate::qwen4::ple_config::{ResolvedPleBacking, load_or_derive_hash_params};
+use crate::qwen4::ple_config::{PleHashParams, ResolvedPleBacking, load_or_derive_hash_params};
 use crate::row_cache::RowCacheStats;
 use crate::weights::{LinearWeights, WeightStore};
 use crate::weights_fuse::fuse_linears_along_rows;
@@ -57,6 +57,12 @@ impl PleLayer {
         backing_mode: ResolvedPleBacking,
         row_cache_bytes: usize,
     ) -> Result<Self, ModelError> {
+        if config.ngram_size < 2 || config.ple_conv_kernel_size < 1 || config.heads_per_ngram == 0 {
+            return Err(ModelError::InvalidShape(format!(
+                "invalid PLE config: ngram_size={}, ple_conv_kernel_size={}, heads_per_ngram={}",
+                config.ngram_size, config.ple_conv_kernel_size, config.heads_per_ngram
+            )));
+        }
         let emb_prefix = format!("{prefix}.ple_embedding");
         let hash = load_or_derive_hash_params(store, &emb_prefix, config, ple_layer_index)?;
         let backing = PleBacking::load(
@@ -68,6 +74,7 @@ impl PleLayer {
             backing_mode,
             row_cache_bytes,
         )?;
+        validate_hash_params(&hash, config, &backing)?;
 
         let conv_dilation = config.ngram_size;
         let short_conv_state_len = (config.ple_conv_kernel_size - 1) * conv_dilation;
@@ -289,6 +296,69 @@ impl PleLayer {
         }
         out
     }
+}
+
+fn validate_hash_params(
+    hash: &PleHashParams,
+    config: &Qwen4MoeTextConfig,
+    backing: &PleBacking,
+) -> Result<(), ModelError> {
+    let total_heads = (config.ngram_size - 1) * config.heads_per_ngram;
+    if hash.layer_multipliers.len() < config.ngram_size {
+        return Err(ModelError::InvalidShape(format!(
+            "PLE layer_multipliers len {} < ngram_size {}",
+            hash.layer_multipliers.len(),
+            config.ngram_size
+        )));
+    }
+    if hash.head_vocab_sizes.len() != total_heads || hash.head_offsets.len() != total_heads {
+        return Err(ModelError::InvalidShape(format!(
+            "PLE hash head counts mismatch: vocabs={}, offsets={}, expected={total_heads}",
+            hash.head_vocab_sizes.len(),
+            hash.head_offsets.len()
+        )));
+    }
+    let total_rows = backing.total_rows();
+    let per_head_rows = backing.per_head_row_counts();
+    if let Some(ref rows) = per_head_rows
+        && rows.len() != total_heads
+    {
+        return Err(ModelError::InvalidShape(format!(
+            "PLE per-head table count {} != expected {total_heads}",
+            rows.len()
+        )));
+    }
+    for h in 0..total_heads {
+        let vocab_i64 = hash.head_vocab_sizes[h];
+        let offset_i64 = hash.head_offsets[h];
+        if vocab_i64 <= 0 || offset_i64 < 0 {
+            return Err(ModelError::InvalidShape(format!(
+                "invalid PLE head {h} params: vocab={vocab_i64}, offset={offset_i64}"
+            )));
+        }
+        let vocab = usize::try_from(vocab_i64)
+            .map_err(|_| ModelError::InvalidShape(format!("PLE head {h} vocab overflows usize")))?;
+        let offset = usize::try_from(offset_i64).map_err(|_| {
+            ModelError::InvalidShape(format!("PLE head {h} offset overflows usize"))
+        })?;
+        let end = offset
+            .checked_add(vocab)
+            .ok_or_else(|| ModelError::InvalidShape(format!("PLE head {h} range overflows")))?;
+        if end > total_rows {
+            return Err(ModelError::InvalidShape(format!(
+                "PLE head {h} range [{offset}..{end}) exceeds backing rows ({total_rows})"
+            )));
+        }
+        if let Some(ref rows) = per_head_rows
+            && rows[h] != vocab
+        {
+            return Err(ModelError::InvalidShape(format!(
+                "PLE per-head table {h} has {} rows but hash vocab is {vocab}",
+                rows[h]
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn to_i32(v: usize) -> Result<i32, ModelError> {
