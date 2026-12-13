@@ -80,13 +80,15 @@ impl SparseMoeLayer {
 
     /// Runs sparse top-k expert routing and merges with the shared expert branch.
     ///
-    /// Takes the 3-launch fused Metal decode kernel (binding `[:1]` one-expert views to avoid
-    /// MLX's 50 MB command-buffer commits) whenever `B = 1, L = 1` and weights are Q4/Q8 affine.
+    /// Takes the 4-launch fused Metal decode kernel (binding `[:1]` one-expert views to avoid
+    /// MLX's 50 MB command-buffer commits) whenever `B = 1, L = 1..=8` and weights are
+    /// `{2, 3, 4, 5, 6, 8}`-bit affine.
     pub fn forward(&self, backend: &MlxBackend, x: &Tensor) -> Result<Tensor, ModelError> {
         let shape = x.shape();
         let batch_usize = shape.first().copied().unwrap_or(1);
         let seq_usize = shape.get(1).copied().unwrap_or(1);
-        if batch_usize == 1
+        if shape.len() == 3
+            && batch_usize == 1
             && (1..=8).contains(&seq_usize)
             && self.norm_topk_prob
             && let Some(fused_out) = self.try_forward_decode_fused(backend, x)?
@@ -194,16 +196,29 @@ impl SparseMoeLayer {
         }
         let ne = router_w.shape().first().copied().unwrap_or(0);
         let k = x.shape().last().copied().unwrap_or(0);
-        let ni = rgu_w.shape().get(1).copied().unwrap_or(0) / 2;
-        let ns = sgu_w.shape().first().copied().unwrap_or(0) / 2;
+        let rgu_rows = rgu_w.shape().get(1).copied().unwrap_or(0);
+        let sgu_rows = sgu_w.shape().first().copied().unwrap_or(0);
+        let ni = rgu_rows / 2;
+        let ns = sgu_rows / 2;
         let n = rdn_w.shape().get(1).copied().unwrap_or(0);
         let routed_align = if rdn_bits == 8 { 256 } else { 512 };
         let shared_align = if sdn_bits == 8 { 256 } else { 512 };
+        let sh_split = if sdn_bits == 8 && ns >= 512 && ns % 512 == 0 {
+            2
+        } else {
+            1
+        };
         if ne == 0
+            || ne > 4096
             || k == 0
+            || rgu_rows % 2 != 0
+            || sgu_rows % 2 != 0
             || ni == 0
             || ns == 0
             || n == 0
+            || self.top_k == 0
+            || self.top_k > ne
+            || self.top_k + sh_split > 32
             || ne % 128 != 0
             || k % 512 != 0
             || ni % routed_align != 0
