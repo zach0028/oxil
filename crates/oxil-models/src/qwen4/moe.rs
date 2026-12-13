@@ -156,7 +156,9 @@ impl SparseMoeLayer {
         backend: &MlxBackend,
         x: &Tensor,
     ) -> Result<Option<Tensor>, ModelError> {
-        let valid_q = |bits: i32, gs: i32| matches!(bits, 4 | 8) && matches!(gs, 32 | 64 | 128);
+        let valid_q = |bits: i32, gs: i32| {
+            matches!(bits, 2 | 3 | 4 | 5 | 6 | 8) && matches!(gs, 32 | 64 | 128)
+        };
         let (router_w, router_quant) = if let Some(w) = self.router.as_dense() {
             (w, None)
         } else if let Some((w, s, b, bits, gs)) = self.router.as_quantized_affine()
@@ -182,12 +184,10 @@ impl SparseMoeLayer {
         else {
             return Ok(None);
         };
-        if rgu_bits != rdn_bits
-            || routed_gu_gs != routed_dn_gs
-            || sgu_bits != sdn_bits
-            || shared_gu_gs != shared_dn_gs
-            || !valid_q(rgu_bits, routed_gu_gs)
+        if !valid_q(rgu_bits, routed_gu_gs)
+            || !valid_q(rdn_bits, routed_dn_gs)
             || !valid_q(sgu_bits, shared_gu_gs)
+            || !valid_q(sdn_bits, shared_dn_gs)
             || !valid_q(gate_bits, gate_group_size)
         {
             return Ok(None);
@@ -196,8 +196,8 @@ impl SparseMoeLayer {
         let k = x.shape().last().copied().unwrap_or(0);
         let ni = rgu_w.shape().get(1).copied().unwrap_or(0) / 2;
         let ns = sgu_w.shape().first().copied().unwrap_or(0) / 2;
-        let routed_align = if rgu_bits == 4 { 512 } else { 256 };
-        let shared_align = if sgu_bits == 4 { 512 } else { 256 };
+        let routed_align = if rdn_bits == 8 { 256 } else { 512 };
+        let shared_align = if sdn_bits == 8 { 256 } else { 512 };
         if ne % 128 != 0 || k % 512 != 0 || ni % routed_align != 0 || ns % shared_align != 0 {
             return Ok(None);
         }
@@ -226,8 +226,12 @@ impl SparseMoeLayer {
                 top_k,
                 bits_routed: rgu_bits,
                 gs_routed: routed_gu_gs,
+                bits_routed_down: rdn_bits,
+                gs_routed_down: routed_dn_gs,
                 bits_shared: sgu_bits,
                 gs_shared: shared_gu_gs,
+                bits_shared_down: sdn_bits,
+                gs_shared_down: shared_dn_gs,
                 bits_gate: gate_bits,
                 gs_gate: gate_group_size,
             },

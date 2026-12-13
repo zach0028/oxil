@@ -43,15 +43,23 @@ pub struct MoeDecodeWeights<'a> {
     pub shared_gate_b: &'a Tensor,
     /// Number of routed experts selected per token (`8`).
     pub top_k: i32,
-    /// Bit-width of routed experts (`4` or `8`).
+    /// Bit-width of routed `[gate ; up]` projections (`2`, `3`, `4`, `5`, `6`, or `8`).
     pub bits_routed: i32,
-    /// Quantization group size of routed experts (`32`, `64`, or `128`).
+    /// Quantization group size of routed `[gate ; up]` projections (`32`, `64`, or `128`).
     pub gs_routed: i32,
-    /// Bit-width of shared expert projections (`4` or `8`).
+    /// Bit-width of routed `down` projections (`2`, `3`, `4`, `5`, `6`, or `8`).
+    pub bits_routed_down: i32,
+    /// Quantization group size of routed `down` projections (`32`, `64`, or `128`).
+    pub gs_routed_down: i32,
+    /// Bit-width of shared `[gate ; up]` projections (`2`, `3`, `4`, `5`, `6`, or `8`).
     pub bits_shared: i32,
-    /// Quantization group size of shared expert projections (`32`, `64`, or `128`).
+    /// Quantization group size of shared `[gate ; up]` projections (`32`, `64`, or `128`).
     pub gs_shared: i32,
-    /// Bit-width of shared expert gate (`4` or `8`).
+    /// Bit-width of shared `down` projections (`2`, `3`, `4`, `5`, `6`, or `8`).
+    pub bits_shared_down: i32,
+    /// Quantization group size of shared `down` projections (`32`, `64`, or `128`).
+    pub gs_shared_down: i32,
+    /// Bit-width of shared expert gate (`2`, `3`, `4`, `5`, `6`, or `8`).
     pub bits_gate: i32,
     /// Quantization group size of shared expert gate (`32`, `64`, or `128`).
     pub gs_gate: i32,
@@ -123,7 +131,8 @@ pub struct QuantizedAffine {
 
 impl MlxBackend {
     /// Runs the 4-launch fused Metal `MoE` decode (`router_gemv` -> `topk` -> `gate_up_swiglu` ->
-    /// `down_combine`) supporting dense/Q4/Q8 routers and Q4/Q8 routed & shared experts.
+    /// `down_combine`) supporting dense or affine `{2,3,4,5,6,8}`-bit routers and experts,
+    /// including independent `gate_up` vs `down` bit-widths / group sizes.
     pub fn moe_decode_fused(
         &self,
         x: &Tensor,
@@ -139,8 +148,12 @@ impl MlxBackend {
             gs_router,
             w.bits_routed,
             w.gs_routed,
+            w.bits_routed_down,
+            w.gs_routed_down,
             w.bits_shared,
             w.gs_shared,
+            w.bits_shared_down,
+            w.gs_shared_down,
             w.bits_gate,
             w.gs_gate,
         ];

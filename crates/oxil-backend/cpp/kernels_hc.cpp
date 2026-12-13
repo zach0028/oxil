@@ -14,32 +14,6 @@ namespace mx = mlx::core;
 namespace {
 
 const std::string kHcFastHeader = kQmvHeader + R"(
-inline float4 oxil_u8_f4(uint32_t w) {
-  const uchar4 u = as_type<uchar4>(w);
-  return float4(float(u.x), float(u.y), float(u.z), float(u.w));
-}
-inline float4 oxil_u4_lo_f4(uint32_t w) {
-  return float4(float(w & 0xfu), float((w >> 4) & 0xfu),
-                float((w >> 8) & 0xfu), float((w >> 12) & 0xfu));
-}
-inline float4 oxil_u4_hi_f4(uint32_t w) {
-  return float4(float((w >> 16) & 0xfu), float((w >> 20) & 0xfu),
-                float((w >> 24) & 0xfu), float((w >> 28) & 0xfu));
-}
-template <int BITS>
-inline void oxil_load_q16(const device uint8_t* base, size_t idx16,
-                          thread float4& q0, thread float4& q1,
-                          thread float4& q2, thread float4& q3) {
-  if constexpr (BITS == 4) {
-    const uint2 wv2 = ((const device uint2*)base)[idx16];
-    q0 = oxil_u4_lo_f4(wv2.x); q1 = oxil_u4_hi_f4(wv2.x);
-    q2 = oxil_u4_lo_f4(wv2.y); q3 = oxil_u4_hi_f4(wv2.y);
-  } else {
-    const uint4 wv4 = ((const device uint4*)base)[idx16];
-    q0 = oxil_u8_f4(wv4.x); q1 = oxil_u8_f4(wv4.y);
-    q2 = oxil_u8_f4(wv4.z); q3 = oxil_u8_f4(wv4.w);
-  }
-}
 template <typename T>
 inline float4 oxil_tg_f4(const threadgroup T* p) {
   return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));

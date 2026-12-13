@@ -226,7 +226,9 @@ std::unique_ptr<MlxArray> op_moe_decode_fused(
     const MlxArray& sh_d_w, const MlxArray& sh_d_s, const MlxArray& sh_d_b,
     const MlxArray& sh_g_w, const MlxArray& sh_g_s, const MlxArray& sh_g_b,
     rust::Slice<const std::int32_t> qspec) {
-  if (qspec.size() < 9) throw std::invalid_argument("op_moe_decode_fused expects 9 qspec entries");
+  if (qspec.size() < 13) {
+    throw std::invalid_argument("op_moe_decode_fused expects 13 qspec entries");
+  }
   static const auto k_router = mx::fast::metal_kernel(
       "oxil_moe_router_gate_gemv_v2",
       {"x", "router_w", "router_s", "router_b", "g_w", "g_s", "g_b"},
@@ -242,9 +244,11 @@ std::unique_ptr<MlxArray> op_moe_decode_fused(
       {"out"}, kMoeDownCombineSrc, kMoeHeader);
 
   const int tk = int(qspec[0]), bits_rt = int(qspec[1]), gs_rt = int(qspec[2]);
-  const int bits_r = int(qspec[3]), gs_r = int(qspec[4]);
-  const int bits_s = int(qspec[5]), gs_s = int(qspec[6]);
-  const int bits_g = int(qspec[7]), gs_g = int(qspec[8]);
+  const int bits_r_gu = int(qspec[3]), gs_r_gu = int(qspec[4]);
+  const int bits_r_dn = int(qspec[5]), gs_r_dn = int(qspec[6]);
+  const int bits_s_gu = int(qspec[7]), gs_s_gu = int(qspec[8]);
+  const int bits_s_dn = int(qspec[9]), gs_s_dn = int(qspec[10]);
+  const int bits_g = int(qspec[11]), gs_g = int(qspec[12]);
 
   mx::Dtype dt = x.inner.dtype();
   int seq_len = (x.inner.ndim() >= 2) ? x.inner.shape(1) : 1;
@@ -274,10 +278,10 @@ std::unique_ptr<MlxArray> op_moe_decode_fused(
       {mx::Shape{seq_len, tk * ni + ns}}, {dt},
       {32, n_blocks_gu * 2, grid_z}, {32, 2, 1},
       {{"T", dt}, {"K", k}, {"NI", ni}, {"NS", ns}, {"TOPK", tk}, {"SEQ_L", seq_pair},
-       {"BITS_R", bits_r}, {"GS_R", gs_r}, {"BITS_S", bits_s}, {"GS_S", gs_s}},
+       {"BITS_R", bits_r_gu}, {"GS_R", gs_r_gu}, {"BITS_S", bits_s_gu}, {"GS_S", gs_s_gu}},
       std::nullopt, false, {});
 
-  int sh_split = (seq_pair == 1 && bits_s == 8 && ns >= 512 && ns % 512 == 0) ? 2 : 1;
+  int sh_split = (seq_pair == 1 && bits_s_dn == 8 && ns >= 512 && ns % 512 == 0) ? 2 : 1;
   int npart = tk + sh_split;
   auto l3 = k_down(
       {l2.at(0), l1b.at(0), l1b.at(1), l1.at(1), one_expert_view(r_d_w.inner),
@@ -286,7 +290,8 @@ std::unique_ptr<MlxArray> op_moe_decode_fused(
       {mx::Shape{1, seq_len, n}}, {dt},
       {32, (n / 2) * npart, grid_z}, {32, npart, 1},
       {{"T", dt}, {"N", n}, {"NI", ni}, {"NS", ns}, {"TOPK", tk}, {"SEQ_L", seq_pair},
-       {"SH_SPLIT", sh_split}, {"BITS_R", bits_r}, {"GS_R", gs_r}, {"BITS_S", bits_s}, {"GS_S", gs_s}},
+       {"SH_SPLIT", sh_split}, {"BITS_R", bits_r_dn}, {"GS_R", gs_r_dn},
+       {"BITS_S", bits_s_dn}, {"GS_S", gs_s_dn}},
       std::nullopt, false, {});
 
   return std::make_unique<MlxArray>(std::move(l3.at(0)));

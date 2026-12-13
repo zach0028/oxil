@@ -227,8 +227,8 @@ impl GatedResidual {
         ) else {
             return Ok(None);
         };
-        if !matches!(bits_d, 4 | 8)
-            || !matches!(bits_u, 4 | 8)
+        if !matches!(bits_d, 2 | 3 | 4 | 5 | 6 | 8)
+            || !matches!(bits_u, 2 | 3 | 4 | 5 | 6 | 8)
             || !matches!(gs_d, 32 | 64 | 128)
             || !matches!(gs_u, 32 | 64 | 128)
             || (self.hidden_size / 256) > (self.hc_lowrank / 32)
