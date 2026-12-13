@@ -20,8 +20,8 @@ inline float4 oxil_tg_f4(const threadgroup T* p) {
 }
 )";
 
-// Launch 1 (2-launch HC v4): Optional previous hc_inject write + per-stream RMSNorm into TG SRAM +
-// 128-bit uint4 coalesced Q8 split-K=4 down_proj (VPT=16, BLOCK=512 -> only 4 K-iters for H=2048!).
+// Launch 1 (2-launch HC v6): Optional previous hc_inject write + per-stream RMSNorm into TG SRAM +
+// coalesced affine {2,3,4,5,6,8}-bit split-K=4 down_proj (VPT=16, BLOCK=512 -> 4 K-iters for H=2048).
 // Uses RPS=4 (36 TGs) for L=1 and RPS=2 (68 TGs) for L=2 to avoid register spills at SEQ_L=2.
 const std::string kHcNormDownSrc = R"(
   const uint gy = threadgroup_position_in_grid.y;
@@ -172,9 +172,9 @@ const std::string kHcNormDownSrc = R"(
   }
 )";
 
-// Launch 2 (2-launch HC v4, 256 TGs for H=2048, 64 threads/TG = 4 half-SIMDs/TG):
-// Combines split-K parts into 1 KB acts SRAM -> 16-lane half-SIMD reads each full 256-byte row
-// of up_w in ONE single 128-bit uint4 instruction, with hoisted float4 acts registers.
+// Launch 2 (2-launch HC v6, 256 TGs for H=2048, 64 threads/TG = 4 half-SIMDs/TG):
+// Combines split-K parts into 1 KB acts SRAM -> 16-lane half-SIMD reads each full 256-weight row
+// of up_w in one coalesced {2,3,4,5,6,8}-bit load, with hoisted float4 acts registers.
 const std::string kHcUpMixSrc = R"(
   constexpr int HC = 4, VPT = 16, H_ITERS = 2;
   constexpr int PR = HAS_INJ ? (R + HC) : R;
@@ -305,18 +305,46 @@ std::unique_ptr<HcDecodeOut> op_hc_decode_fused(
     throw std::invalid_argument("op_hc_decode_fused expects bits in {2,3,4,5,6,8} and gs in {32,64,128}");
   }
   mx::Dtype dt = hyper_in.inner.dtype();
-  int seq_len = (hyper_in.inner.ndim() >= 2) ? hyper_in.inner.shape(1) : 1;
+  const bool dt_ok = (dt == mx::bfloat16 || dt == mx::float16 || dt == mx::float32);
   int h = int(hidden_size), r = int(lowrank_dim), hc = 4, k = hc * h;
-  if (seq_len <= 0 || h <= 0 || h % 512 != 0 || r != 256) {
-    throw std::invalid_argument("op_hc_decode_fused requires seq_len > 0, H % 512 == 0, and R == 256");
+  if (!dt_ok || hyper_in.inner.ndim() != 3 || hyper_in.inner.shape(0) != 1 ||
+      hyper_in.inner.shape(2) != k) {
+    throw std::invalid_argument("op_hc_decode_fused expects [1, L, 4*H] float hyper_in");
   }
-  if (seq_len >= 3 && seq_len <= 8 && r == 256 && h % 512 == 0) {
+  int seq_len = hyper_in.inner.shape(1);
+  if (seq_len <= 0 || h <= 0 || h % 512 != 0 || h > 2048 || r != 256) {
+    throw std::invalid_argument(
+        "op_hc_decode_fused requires seq_len > 0, 512 <= H <= 2048 (H % 512 == 0), and R == 256");
+  }
+  int pr = has_inject ? (r + hc) : r;
+  auto valid_q2d = [&](const mx::array& w, const mx::array& s, const mx::array& b,
+                       int min_rows, bool exact_rows, int in_dim, int bits, int gs) {
+    const bool rows_ok = exact_rows ? (w.shape(0) == min_rows) : (w.shape(0) >= min_rows);
+    return w.ndim() == 2 && s.ndim() == 2 && b.ndim() == 2 && rows_ok &&
+           s.shape(0) == w.shape(0) && b.shape(0) == w.shape(0) &&
+           w.dtype() == mx::uint32 && s.dtype() == dt && b.dtype() == dt &&
+           w.shape(1) == (in_dim * bits) / 32 &&
+           s.shape(1) == in_dim / gs && b.shape(1) == in_dim / gs;
+  };
+  if (hc_norm.inner.dtype() != dt || hc_norm.inner.size() != size_t(k) ||
+      !valid_q2d(down_w.inner, down_s.inner, down_b.inner, pr, false, k, bits_d, gs_d) ||
+      !valid_q2d(up_w.inner, up_s.inner, up_b.inner, k, true, r, bits_u, gs_u)) {
+    throw std::invalid_argument("op_hc_decode_fused weight/norm dtype or shape mismatch");
+  }
+  if (has_write && (prev_branch.inner.ndim() != 3 || prev_branch.inner.shape(0) != 1 ||
+                    prev_branch.inner.shape(1) != seq_len || prev_branch.inner.shape(2) != h ||
+                    prev_branch.inner.dtype() != dt ||
+                    prev_inj.inner.ndim() != 3 || prev_inj.inner.shape(0) != 1 ||
+                    prev_inj.inner.shape(1) != seq_len || prev_inj.inner.shape(2) != hc ||
+                    prev_inj.inner.dtype() != dt)) {
+    throw std::invalid_argument("op_hc_decode_fused prev_branch/prev_inj dtype or shape mismatch");
+  }
+  if (seq_len >= 3 && seq_len <= 8) {
     return op_hc_decode_fused_l8(
         hyper_in, prev_branch, prev_inj, has_write, emit_updated_hyper, hc_norm,
         down_w, down_s, down_b, up_w, up_s, up_b,
         hidden_size, lowrank_dim, has_inject, eps, qspec);
   }
-  int pr = has_inject ? (r + hc) : r;
   int seq_pair = (seq_len % 2 == 0) ? 2 : 1;
   int grid_z = seq_len / seq_pair;
   int total_g = (r / ((seq_pair == 2) ? 16 : 32)) + (has_inject ? 1 : 0);

@@ -1,4 +1,4 @@
-//! Safe Rust wrappers for Phase 3.1 fused Metal `MoE` (3-launch) and Hyper-Connection (2-launch) decode.
+//! Safe Rust wrappers for fused Metal `MoE` (4-launch) and Hyper-Connection (2/3-launch) decode.
 
 use crate::MlxBackend;
 use crate::error::BackendError;
@@ -67,25 +67,25 @@ pub struct MoeDecodeWeights<'a> {
 
 /// Optional deferred residual write folded into the next Hyper-Connection norm+down launch.
 pub struct HcPendingWrite<'a> {
-    /// Previous sub-block output `[1, 1, hidden_size]`.
+    /// Previous sub-block output `[1, L, hidden_size]`.
     pub branch: &'a Tensor,
-    /// Previous per-stream injection weights `[1, 1, 4]`.
+    /// Previous per-stream injection weights `[1, L, 4]`.
     pub injection_weights: &'a Tensor,
-    /// Whether the updated `hyper` tensor `[1, 1, 4 * hidden_size]` is needed by later blocks.
+    /// Whether the updated `hyper` tensor `[1, L, 4 * hidden_size]` is needed by later blocks.
     pub emit_updated_hyper: bool,
 }
 
-/// Borrowed quantized weight views for 2-launch fused Metal Hyper-Connection decode (`B = 1, L = 1`).
+/// Borrowed quantized weight views for fused Metal Hyper-Connection decode (`B = 1, L >= 1`).
 pub struct HcDecodeWeights<'a> {
     /// Zero-centered RMS norm weight `[4 * hidden_size]`.
     pub hc_norm: &'a Tensor,
-    /// Fused `[down ; inject]` (or standalone `down`) `Q8` packed weight.
+    /// Fused `[down ; inject]` (or standalone `down`) affine packed weight.
     pub down_w: &'a Tensor,
     /// Scales for `down_w`.
     pub down_s: &'a Tensor,
     /// Biases for `down_w`.
     pub down_b: &'a Tensor,
-    /// `input_mix_weight_up` `Q8` packed weight `[4 * hidden_size, lowrank / 4]`.
+    /// `input_mix_weight_up` affine packed weight `[4 * hidden_size, lowrank * bits / 32]`.
     pub up_w: &'a Tensor,
     /// Scales for `up_w`.
     pub up_s: &'a Tensor,
@@ -111,11 +111,11 @@ pub struct HcDecodeWeights<'a> {
 
 /// Outputs produced by [`MlxBackend::hc_decode_fused`].
 pub struct HcDecodeOutput {
-    /// Mixed single-stream input `[1, 1, hidden_size]`.
+    /// Mixed single-stream input `[1, L, hidden_size]`.
     pub mixed_input: Tensor,
-    /// Per-stream injection gates `[1, 1, 4]` (valid when `has_inject = true`).
+    /// Per-stream injection gates `[1, L, 4]` (valid when `has_inject = true`).
     pub injection_weights: Tensor,
-    /// Updated `hyper` streams `[1, 1, 4 * hidden_size]` (or `hyper_in` when no write emitted).
+    /// Updated `hyper` streams `[1, L, 4 * hidden_size]` (or `hyper_in` when no write emitted).
     pub updated_hyper: Tensor,
 }
 

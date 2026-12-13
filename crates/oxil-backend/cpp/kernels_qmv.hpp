@@ -162,22 +162,22 @@ inline float oxil_qdot(
           + dot(float4(xt[8], xt[9], xt[10], xt[11]), q2)
           + dot(float4(xt[12], xt[13], xt[14], xt[15]), q3);
   } else {
-    for (int i = 0; i < VPT; ++i) {
-      accum += xt[i] * float(w[i]);
-    }
+    static_assert(
+        BITS == 2 || BITS == 3 || BITS == 4 || BITS == 5 || BITS == 6 || BITS == 8,
+        "oxil_qdot unsupported (VPT, BITS) specialization");
   }
   return scale * accum + sum * bias;
 }
 
-template <typename T, int K, int NA, int NB, int BITS, int GS>
+template <typename T, int K, int NA, int NB, int BITS, int GS, typename PtrSa, typename PtrSb>
 METAL_FUNC void oxil_qmv_rows(
     const device uint8_t* wa,
-    const device T* sa,
-    const device T* ba,
+    PtrSa sa,
+    PtrSa ba,
     size_t row_a,
     const device uint8_t* wb,
-    const device T* sb,
-    const device T* bb,
+    PtrSb sb,
+    PtrSb bb,
     size_t row_b,
     const device T* x,
     uint lane,
@@ -207,8 +207,8 @@ METAL_FUNC void oxil_qmv_rows(
       const bool a = row < NA;
       const size_t r = size_t(a ? row : row - NA);
       const device uint8_t* wl = (a ? wa : wb) + r * ROW_BYTES;
-      float s = float((a ? sa : sb)[r * ROW_GROUPS]);
-      float b = float((a ? ba : bb)[r * ROW_GROUPS]);
+      float s = a ? float(sa[r * ROW_GROUPS]) : float(sb[r * ROW_GROUPS]);
+      float b = a ? float(ba[r * ROW_GROUPS]) : float(bb[r * ROW_GROUPS]);
       result[row] += oxil_qdot<VPT, BITS>(wl, xt, s, b, sum);
     }
     wa += BLOCK_BYTES;
@@ -319,20 +319,18 @@ inline void oxil_qdot_l2(
        + dot(float4(xt1[8], xt1[9], xt1[10], xt1[11]), q2)
        + dot(float4(xt1[12], xt1[13], xt1[14], xt1[15]), q3);
   } else {
-    for (int i = 0; i < VPT; ++i) {
-      const float wf = float(w[i]);
-      a0 += xt0[i] * wf;
-      a1 += xt1[i] * wf;
-    }
+    static_assert(
+        BITS == 2 || BITS == 3 || BITS == 4 || BITS == 5 || BITS == 6 || BITS == 8,
+        "oxil_qdot_l2 unsupported (VPT, BITS) specialization");
   }
   out0 += scale * a0 + sum0 * bias;
   out1 += scale * a1 + sum1 * bias;
 }
 
-template <typename T, int K, int NA, int NB, int BITS, int GS>
+template <typename T, int K, int NA, int NB, int BITS, int GS, typename PtrSa, typename PtrSb>
 METAL_FUNC void oxil_qmv_rows_l2(
-    const device uint8_t* wa, const device T* sa, const device T* ba, size_t row_a,
-    const device uint8_t* wb, const device T* sb, const device T* bb, size_t row_b,
+    const device uint8_t* wa, PtrSa sa, PtrSa ba, size_t row_a,
+    const device uint8_t* wb, PtrSb sb, PtrSb bb, size_t row_b,
     const device T* x0, const device T* x1, uint lane,
     thread float* res0, thread float* res1) {
   constexpr int VPT = oxil_vpt<BITS>();
@@ -356,8 +354,8 @@ METAL_FUNC void oxil_qmv_rows_l2(
       const bool a = row < NA;
       const size_t r = size_t(a ? row : row - NA);
       const device uint8_t* wl = (a ? wa : wb) + r * ROW_BYTES;
-      float sc = float((a ? sa : sb)[r * ROW_GROUPS]);
-      float bi = float((a ? ba : bb)[r * ROW_GROUPS]);
+      float sc = a ? float(sa[r * ROW_GROUPS]) : float(sb[r * ROW_GROUPS]);
+      float bi = a ? float(ba[r * ROW_GROUPS]) : float(bb[r * ROW_GROUPS]);
       oxil_qdot_l2<VPT, BITS>(wl, xt0, s0, xt1, s1, sc, bi, res0[row], res1[row]);
     }
     wa += BLOCK_BYTES; wb += BLOCK_BYTES;
