@@ -16,13 +16,13 @@ pub const PLE_AUTO_MMAP_THRESHOLD_GIB: u64 = 40;
 pub enum HardwareTier {
     /// 96 GiB+ (Mac Studio / 96-512 GB: near-lossless 8-bit in full RAM + 500K-1M context).
     Studio,
-    /// 64-95 GiB (4-bit or 6-bit in full RAM, or 8-bit via PLE `mmap`, 500K-1M context).
+    /// 64-95 GiB (4-bit in full RAM, or 6-bit / 8-bit via PLE `mmap`, 256K-1M context).
     Full,
-    /// 48-63 GiB (4-bit full RAM default, or 6-bit / 1M context via PLE `mmap`).
+    /// 48-63 GiB (4-bit / 6-bit via PLE `mmap`, or 4-bit full RAM with bounded context).
     High,
     /// 32-47 GiB (e.g. 32 / 36 GB: automatic PLE `mmap` unlocks 4-bit Swift-Qwen4 at ~21.3 GiB).
     Balanced,
-    /// 24-31 GiB (24 GB Macs: clean 3-bit / 2.5-bit imatrix Qwen4 + PLE `mmap` at ~14-17 GiB).
+    /// 24-31 GiB (24 GB Macs: clean 3-bit text-only / 2.5-bit imatrix + PLE `mmap` at ~14.5-14.8 GiB).
     Compact,
     /// Below 24 GiB (8 / 16 / 18 GB Macs: Qwen4-35B too large; dedicated smaller models in v0.2).
     Limited,
@@ -402,8 +402,18 @@ fn select_profile_option(
         ));
     };
     if !opt.selectable {
+        let ready: Vec<String> = options
+            .iter()
+            .filter(|o| o.selectable)
+            .map(|o| format!("--choice {}", o.id))
+            .collect();
+        let hint = if ready.is_empty() {
+            "No ready Qwen4-35B option fits this RAM tier yet.".to_owned()
+        } else {
+            format!("Pick a ready option ({}).", ready.join(" or "))
+        };
         return Err(format!(
-            "option {} ({}) is planned for v0.2. Pick a ready option (e.g. --choice 1 or --choice 3).",
+            "option {} ({}) is planned for v0.2. {hint}",
             opt.id, opt.title
         ));
     }

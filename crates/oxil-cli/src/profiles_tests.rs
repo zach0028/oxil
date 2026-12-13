@@ -183,7 +183,13 @@ fn choice_parser_handles_eof_enter_and_option_selectability() {
     // Choice 3 is planned v0.2 on Compact (smaller models under 15.3 GiB guard).
     assert!(select_profile_option(HardwareTier::Balanced.options(), 2).is_err());
     assert!(select_profile_option(HardwareTier::Compact.options(), 2).is_ok());
-    assert!(select_profile_option(HardwareTier::Compact.options(), 3).is_err());
+    let compact_3_err = select_profile_option(HardwareTier::Compact.options(), 3)
+        .err()
+        .unwrap_or_default();
+    assert!(
+        compact_3_err.contains("--choice 1 or --choice 2") && !compact_3_err.contains("--choice 3"),
+        "Compact option 3 error must suggest only ready choices 1/2, got: {compact_3_err}"
+    );
     assert!(select_profile_option(HardwareTier::Balanced.options(), 3).is_ok());
     assert!(select_profile_option(HardwareTier::High.options(), 2).is_ok());
     assert!(select_profile_option(HardwareTier::Full.options(), 2).is_ok());
@@ -307,10 +313,13 @@ fn compressed_qwen4_pull_presets_resolve_to_verified_clean_hf_repos() {
                     opt.id
                 );
                 if let Ok((repo, _)) = resolved {
-                    assert!(
-                        !repo.to_ascii_lowercase().contains("uncensored"),
-                        "tier {tier:?} preset '{preset}' resolved to uncensored repo {repo}",
-                    );
+                    let lower = repo.to_ascii_lowercase();
+                    for banned in ["uncensored", "abliterat", "atomicchat", "dsif2012"] {
+                        assert!(
+                            !lower.contains(banned),
+                            "tier {tier:?} preset '{preset}' resolved to disallowed repo {repo} ('{banned}')",
+                        );
+                    }
                 }
             }
         }

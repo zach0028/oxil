@@ -146,15 +146,17 @@ fn check_ram() -> CheckRow {
     match HardwareTier::from_ram_gib(gib) {
         HardwareTier::Studio => CheckRow::ok(
             "Unified RAM",
-            format!("{gib} GB (96+ GB Studio: 8-bit Swift-Qwen4 full RAM ~58 GiB + 500K-1M ctx)"),
+            format!("{gib} GB (96+ GB Studio: 8-bit Swift-Qwen4 full RAM ~59 GiB + 500K-1M ctx)"),
         ),
         HardwareTier::Full => CheckRow::ok(
             "Unified RAM",
-            format!("{gib} GB (64 GB sweet spot: 4-bit/6-bit full RAM or 8-bit PLE mmap)"),
+            format!("{gib} GB (64 GB sweet spot: 4-bit full RAM or 6-bit/8-bit via PLE mmap)"),
         ),
         HardwareTier::High => CheckRow::ok(
             "Unified RAM",
-            format!("{gib} GB (fits 4-bit Qwen4 in RAM ~32 GiB, or 6-bit via PLE mmap ~29 GiB)"),
+            format!(
+                "{gib} GB (fits 4-bit/6-bit Swift-Qwen4 via PLE mmap ~21-30 GiB, or 4-bit full RAM ~33 GiB)"
+            ),
         ),
         HardwareTier::Balanced => CheckRow::ok(
             "Unified RAM",
@@ -163,7 +165,7 @@ fn check_ram() -> CheckRow {
         HardwareTier::Compact => CheckRow::warn(
             "Unified RAM",
             format!(
-                "{gib} GB (tight for 4-bit; fits 3-bit / 2.5-bit Qwen4 via auto PLE mmap ~14-17 GiB)"
+                "{gib} GB (tight for 4-bit; fits 3-bit / 2.5-bit Qwen4 via auto PLE mmap ~14.5-14.8 GiB)"
             ),
             "run `oxil setup` or `oxil models pull qwen4-3bit-text`",
         ),

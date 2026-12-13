@@ -1,7 +1,7 @@
 # ADR 0002: Zero-Copy PLE `mmap` Offload and Hardware Memory Profiles (`v0.1.2` -> `v0.2`)
 
 - **Status**: Accepted (shipped in `v0.1.2`, expanded to 6 tiers & full `{2,3,4,5,6,8}`-bit Metal in `v0.1.3`)
-- **Target Hardware**: Apple Silicon unified memory Macs (`64+ GB`, `48 GB`, `32-36 GB`, `24 GB`, with `16 GB` and `8 GB` roadmap tiers)
+- **Target Hardware**: Apple Silicon unified memory Macs (`96+ GB`, `64 GB`, `48 GB`, `32-36 GB`, `24 GB`, with `< 24 GB` roadmap tiers)
 - **Scope**: Memory-mapped safetensors row streaming for Per-Layer Embedding (PLE) tables + transparent per-RAM-tier configuration profiles
 
 ## 1. Context
@@ -14,7 +14,7 @@ Inspecting on-disk safetensors byte budgets reveals that **over one-third of the
 +------------------------------------------+-------------+-------------+---------------+
 | Checkpoint (Qwen4-35B-A3B MLX, clean)    | Total disk  | PLE table   | Non-PLE core  |
 +------------------------------------------+-------------+-------------+---------------+
-| mlx-community/Swift-Qwen4-35B-A3B-oQ8e   | 62.05 GB    | 23.04 GB    | 39.01 GB      |
+| mlx-community/Swift-Qwen4-35B-A3B-oQ8e-mtp | 62.05 GB    | 23.04 GB    | 39.01 GB      |
 | ukisai/Swift-Qwen4-35B-A3B-MLX-6bit      | 47.73 GB    | 16.65 GB    | 31.08 GB      |
 | ukisai/Swift-Qwen4-35B-A3B-MLX-4bit      | 33.85 GB    | 11.52 GB    | 22.33 GB      |
 | mlx-community/Qwen4-35B-A3B-oQ4e-mtp     | 35.19 GB    | 12.77 GB    | 22.42 GB      |
