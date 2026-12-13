@@ -234,14 +234,14 @@ fn mmap_quantized_table_matches_mlx_bit_exact_across_bitwidths_and_scale_dtypes(
         let stats = cache.stats();
         assert_eq!(
             stats.misses, 5,
-            "expected 5 unique rows missed for {prefix}"
+            "expected 5 unique rows missed (intra-batch duplicates deduplicated) for {prefix}"
         );
-        assert_eq!(stats.hits, 2, "expected 2 duplicate rows hit for {prefix}");
+        assert_eq!(stats.entries, 5);
 
         // Second pass over same rows must be 100% cache hits.
         let cached_out = mmap_table.gather_rows(&backend, query_rows, Some(&mut cache), 0)?;
         assert_eq!(cache.stats().misses, 5);
-        assert_eq!(cache.stats().hits, 2 + query_rows.len() as u64);
+        assert_eq!(cache.stats().hits, query_rows.len() as u64);
 
         let w = ram_shard.take(&format!("{prefix}.weight"))?;
         let s = backend.cast_bf16(&ram_shard.take(&format!("{prefix}.scales"))?)?;
