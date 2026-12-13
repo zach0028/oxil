@@ -196,9 +196,20 @@ impl SparseMoeLayer {
         let k = x.shape().last().copied().unwrap_or(0);
         let ni = rgu_w.shape().get(1).copied().unwrap_or(0) / 2;
         let ns = sgu_w.shape().first().copied().unwrap_or(0) / 2;
+        let n = rdn_w.shape().get(1).copied().unwrap_or(0);
         let routed_align = if rdn_bits == 8 { 256 } else { 512 };
         let shared_align = if sdn_bits == 8 { 256 } else { 512 };
-        if ne % 128 != 0 || k % 512 != 0 || ni % routed_align != 0 || ns % shared_align != 0 {
+        if ne == 0
+            || k == 0
+            || ni == 0
+            || ns == 0
+            || n == 0
+            || ne % 128 != 0
+            || k % 512 != 0
+            || ni % routed_align != 0
+            || ns % shared_align != 0
+            || n % 2 != 0
+        {
             return Ok(None);
         }
         let top_k = i32::try_from(self.top_k)

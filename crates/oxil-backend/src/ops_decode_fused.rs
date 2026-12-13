@@ -7,35 +7,35 @@ use crate::tensor::Tensor;
 
 /// Borrowed quantized weight views for 4-launch fused Metal `MoE` decode (`B = 1`, `L >= 1`).
 pub struct MoeDecodeWeights<'a> {
-    /// Dense `BF16` or affine `Q4`/`Q8` router matrix `[num_experts, K_or_packed]`.
+    /// Dense `BF16` or affine `{2,3,4,5,6,8}`-bit router matrix `[num_experts, K_or_packed]`.
     pub router_w: &'a Tensor,
     /// Optional router affine `(scales, biases, bits, group_size)` when router is quantized.
     pub router_quant: Option<(&'a Tensor, &'a Tensor, i32, i32)>,
-    /// Fused routed `[gate ; up]` `Q4`/`Q8` packed weight.
+    /// Fused routed `[gate ; up]` affine packed weight.
     pub routed_gate_up_w: &'a Tensor,
     /// Fused routed `[gate ; up]` scales.
     pub routed_gate_up_s: &'a Tensor,
     /// Fused routed `[gate ; up]` biases.
     pub routed_gate_up_b: &'a Tensor,
-    /// Routed `down` `Q4`/`Q8` packed weight.
+    /// Routed `down` affine packed weight.
     pub routed_down_w: &'a Tensor,
     /// Routed `down` scales.
     pub routed_down_s: &'a Tensor,
     /// Routed `down` biases.
     pub routed_down_b: &'a Tensor,
-    /// Fused shared `[gate ; up]` `Q4`/`Q8` packed weight.
+    /// Fused shared `[gate ; up]` affine packed weight.
     pub shared_gate_up_w: &'a Tensor,
     /// Fused shared `[gate ; up]` scales.
     pub shared_gate_up_s: &'a Tensor,
     /// Fused shared `[gate ; up]` biases.
     pub shared_gate_up_b: &'a Tensor,
-    /// Shared `down` `Q4`/`Q8` packed weight.
+    /// Shared `down` affine packed weight.
     pub shared_down_w: &'a Tensor,
     /// Shared `down` scales.
     pub shared_down_s: &'a Tensor,
     /// Shared `down` biases.
     pub shared_down_b: &'a Tensor,
-    /// Shared expert gate `Q4`/`Q8` packed weight.
+    /// Shared expert gate affine packed weight.
     pub shared_gate_w: &'a Tensor,
     /// Shared expert gate scales.
     pub shared_gate_s: &'a Tensor,
@@ -99,11 +99,11 @@ pub struct HcDecodeWeights<'a> {
     pub has_inject: bool,
     /// RMS norm epsilon.
     pub eps: f32,
-    /// Bit-width of `down_w` (`4` or `8`).
+    /// Bit-width of `down_w` (`2`, `3`, `4`, `5`, `6`, or `8`).
     pub bits_down: i32,
     /// Quantization group size of `down_w` (`32`, `64`, or `128`).
     pub gs_down: i32,
-    /// Bit-width of `up_w` (`4` or `8`).
+    /// Bit-width of `up_w` (`2`, `3`, `4`, `5`, `6`, or `8`).
     pub bits_up: i32,
     /// Quantization group size of `up_w` (`32`, `64`, or `128`).
     pub gs_up: i32,
@@ -181,8 +181,8 @@ impl MlxBackend {
         )?))
     }
 
-    /// Runs the 2-launch fused Metal Hyper-Connection decode (`norm+down` -> `up+mix`),
-    /// supporting Q4 and Q8 affine projections and optional folded residual write.
+    /// Runs the 2-launch (or 3-launch `L = 3..=8`) fused Metal Hyper-Connection decode
+    /// supporting affine `{2,3,4,5,6,8}`-bit projections and optional folded residual write.
     pub fn hc_decode_fused(
         &self,
         hyper_in: &Tensor,

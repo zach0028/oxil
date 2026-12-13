@@ -12,7 +12,7 @@ namespace mx = mlx::core;
 
 namespace {
 
-// Launch 1: Dense BF16 or affine Q4/Q8 router GEMV (1 SG/expert, 8 SG/TG) + parallel shared_gate Q4/Q8 GEMV!
+// Launch 1: Dense BF16 or affine {2,3,4,5,6,8}-bit router GEMV (1 SG/expert, 8 SG/TG) + parallel shared_gate GEMV!
 // Eliminates shared_gate QMV from Launch 1b's 1-TG critical path and shares router_w/g_w for L=2.
 const std::string kRouterGemvSrc = R"(
   const uint gy = threadgroup_position_in_grid.y;
@@ -216,6 +216,16 @@ mx::array one_expert_view(const mx::array& stacked) {
   return mx::slice(stacked, mx::Shape{0, 0, 0}, stop);
 }
 
+void validate_affine_q(int bits, int gs, bool allow_dense, const char* label) {
+  if (allow_dense && bits == 0) return;
+  const bool ok_b = (bits == 2 || bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8);
+  const bool ok_g = (gs == 32 || gs == 64 || gs == 128);
+  if (!ok_b || !ok_g) {
+    throw std::invalid_argument(
+        std::string("op_moe_decode_fused invalid affine spec for ") + label);
+  }
+}
+
 }  // namespace
 
 std::unique_ptr<MlxArray> op_moe_decode_fused(
@@ -249,11 +259,23 @@ std::unique_ptr<MlxArray> op_moe_decode_fused(
   const int bits_s_gu = int(qspec[7]), gs_s_gu = int(qspec[8]);
   const int bits_s_dn = int(qspec[9]), gs_s_dn = int(qspec[10]);
   const int bits_g = int(qspec[11]), gs_g = int(qspec[12]);
+  validate_affine_q(bits_rt, gs_rt, true, "router");
+  validate_affine_q(bits_r_gu, gs_r_gu, false, "routed_gate_up");
+  validate_affine_q(bits_r_dn, gs_r_dn, false, "routed_down");
+  validate_affine_q(bits_s_gu, gs_s_gu, false, "shared_gate_up");
+  validate_affine_q(bits_s_dn, gs_s_dn, false, "shared_down");
+  validate_affine_q(bits_g, gs_g, false, "shared_gate");
 
   mx::Dtype dt = x.inner.dtype();
   int seq_len = (x.inner.ndim() >= 2) ? x.inner.shape(1) : 1;
   int ne = router_w.inner.shape(0), k = x.inner.shape(x.inner.ndim() - 1);
   int ni = r_gu_w.inner.shape(1) / 2, ns = sh_gu_w.inner.shape(0) / 2, n = r_d_w.inner.shape(1);
+  const int r_align = (bits_r_dn == 8) ? 256 : 512;
+  const int s_align = (bits_s_dn == 8) ? 256 : 512;
+  if (seq_len <= 0 || tk <= 0 || tk > ne || ne <= 0 || ne % 128 != 0 || k <= 0 || k % 512 != 0 ||
+      ni <= 0 || ni % r_align != 0 || ns <= 0 || ns % s_align != 0 || n <= 0 || n % 2 != 0) {
+    throw std::invalid_argument("op_moe_decode_fused unaligned or invalid tensor dimensions");
+  }
   mx::array x_c = mx::contiguous(x.inner);
 
   int seq_pair = (seq_len % 2 == 0) ? 2 : 1;

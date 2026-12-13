@@ -214,6 +214,11 @@ fn compressed_qwen4_pull_presets_resolve_to_verified_clean_hf_repos() {
             "Qwen4-35B-A3B-oQ3e-mtp",
         ),
         (
+            "qwen4-4bit-text",
+            "mlx-community/Qwen4-35B-A3B-4bit-text",
+            "Qwen4-35B-A3B-4bit-text",
+        ),
+        (
             "qwen4-oq4e",
             "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
             "Qwen4-35B-A3B-oQ4e-mtp",
@@ -234,6 +239,11 @@ fn compressed_qwen4_pull_presets_resolve_to_verified_clean_hf_repos() {
             "Qwen4-35B-A3B-oQ6e-mtp",
         ),
         (
+            "qwen4-oq8e",
+            "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+            "Qwen4-35B-A3B-oQ8e-mtp",
+        ),
+        (
             "swift-qwen4-8bit",
             "mlx-community/Swift-Qwen4-35B-A3B-oQ8e-mtp",
             "Swift-Qwen4-35B-A3B-oQ8e-mtp",
@@ -248,6 +258,33 @@ fn compressed_qwen4_pull_presets_resolve_to_verified_clean_hf_repos() {
             Some((expected_repo.to_owned(), expected_dir.to_owned())),
             "mismatch for preset {preset}"
         );
+    }
+
+    // Every profile option across all 6 tiers that names a preset must resolve cleanly.
+    for tier in [
+        HardwareTier::Studio,
+        HardwareTier::Full,
+        HardwareTier::High,
+        HardwareTier::Balanced,
+        HardwareTier::Compact,
+        HardwareTier::Limited,
+    ] {
+        for opt in tier.options() {
+            if let Some(preset) = opt.model_preset {
+                let resolved = models::resolve_pull_spec(preset);
+                assert!(
+                    resolved.is_ok(),
+                    "tier {tier:?} option {} preset '{preset}' failed to resolve",
+                    opt.id
+                );
+                if let Ok((repo, _)) = resolved {
+                    assert!(
+                        !repo.to_ascii_lowercase().contains("uncensored"),
+                        "tier {tier:?} preset '{preset}' resolved to uncensored repo {repo}",
+                    );
+                }
+            }
+        }
     }
 }
 

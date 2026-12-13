@@ -297,9 +297,19 @@ std::unique_ptr<HcDecodeOut> op_hc_decode_fused(
 
   const int bits_d = int(qspec[0]), gs_d = int(qspec[1]);
   const int bits_u = int(qspec[2]), gs_u = int(qspec[3]);
+  auto valid_q = [](int b, int g) {
+    return (b == 2 || b == 3 || b == 4 || b == 5 || b == 6 || b == 8) &&
+           (g == 32 || g == 64 || g == 128);
+  };
+  if (!valid_q(bits_d, gs_d) || !valid_q(bits_u, gs_u)) {
+    throw std::invalid_argument("op_hc_decode_fused expects bits in {2,3,4,5,6,8} and gs in {32,64,128}");
+  }
   mx::Dtype dt = hyper_in.inner.dtype();
   int seq_len = (hyper_in.inner.ndim() >= 2) ? hyper_in.inner.shape(1) : 1;
   int h = int(hidden_size), r = int(lowrank_dim), hc = 4, k = hc * h;
+  if (seq_len <= 0 || h <= 0 || h % 512 != 0 || r != 256) {
+    throw std::invalid_argument("op_hc_decode_fused requires seq_len > 0, H % 512 == 0, and R == 256");
+  }
   if (seq_len >= 3 && seq_len <= 8 && r == 256 && h % 512 == 0) {
     return op_hc_decode_fused_l8(
         hyper_in, prev_branch, prev_inj, has_write, emit_updated_hyper, hc_norm,

@@ -66,7 +66,7 @@ pub fn cmd_list(cfg: &ServerConfig) {
     }
 
     println!(
-        "\nSwitch: `oxil models use <name>` | Pull: `oxil models pull swift-qwen4|qwen4-oq3e|qwen4-3bit|qwen4-2bit|dflash2`"
+        "\nSwitch: `oxil models use <name>` | Pull: `oxil models pull swift-qwen4|qwen4-3bit-text|qwen4-oq3e|qwen4-oq2.5e|swift-qwen4-6bit|swift-qwen4-8bit|dflash2`"
     );
 }
 
@@ -222,8 +222,9 @@ pub fn cmd_pull(
     Ok(())
 }
 
-/// Resolves a pull shortcut (`swift-qwen4`, `qwen4`, `qwen4-oq3e`, `qwen4-3bit`, `qwen4-2bit`,
-/// `dflash2`, `qwen4-mtp`) or `org/repo` to `(repo, folder)`.
+/// Resolves a clean pull preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4`,
+/// `qwen4-4bit-text`, `qwen4-oq4e`, `qwen4-oq6e`, `qwen4-oq8e`, `qwen4-oq3e`, `qwen4-3bit-text`,
+/// `qwen4-3bit`, `qwen4-oq2.5e`, `dflash2`) or `org/repo` to `(repo, folder)`.
 pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
     let q = raw.trim();
     let mapped = match q.to_ascii_lowercase().as_str() {
@@ -447,7 +448,7 @@ mod tests {
     fn matches_checkpoint_queries_exact_substring_and_ambiguous() {
         let cands = vec![
             PathBuf::from("/models/Qwen4-35B-A3B-MLX-4bit"),
-            PathBuf::from("/models/Qwen4-35B-A3B-Uncensored-oQ4e-mtp"),
+            PathBuf::from("/models/Qwen4-35B-A3B-oQ4e-mtp"),
             PathBuf::from("/models/Qwen4-35B-A3B-Dflash2"),
         ];
         assert_eq!(

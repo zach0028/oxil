@@ -216,8 +216,9 @@ impl GatedResidual {
         has_inject: bool,
     ) -> Result<Option<HcDecodeWeights<'_>>, ModelError> {
         if self.hc_count != 4
+            || self.hidden_size == 0
             || !self.hidden_size.is_multiple_of(512)
-            || !self.hc_lowrank.is_multiple_of(32)
+            || self.hc_lowrank != 256
         {
             return Ok(None);
         }

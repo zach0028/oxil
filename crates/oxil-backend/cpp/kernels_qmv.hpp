@@ -79,12 +79,16 @@ inline void oxil_unpack_q16(
                 float((w1 >> 28) | ((w2 & 0x3u) << 4)), float((w2 >> 2) & 0x3fu));
     q3 = float4(float((w2 >> 8) & 0x3fu), float((w2 >> 14) & 0x3fu),
                 float((w2 >> 20) & 0x3fu), float(w2 >> 26));
-  } else {
+  } else if constexpr (BITS == 8) {
     const uint4 wv = ((const device uint4*)p)[0];
     q0 = oxil_u8_f4(wv.x);
     q1 = oxil_u8_f4(wv.y);
     q2 = oxil_u8_f4(wv.z);
     q3 = oxil_u8_f4(wv.w);
+  } else {
+    static_assert(
+        BITS == 2 || BITS == 3 || BITS == 4 || BITS == 5 || BITS == 6 || BITS == 8,
+        "oxil_unpack_q16 supports only affine bit-widths {2, 3, 4, 5, 6, 8}");
   }
 }
 
@@ -97,27 +101,6 @@ inline void oxil_load_q16(
 
 template <typename T, int VPT, int BITS>
 inline float oxil_load_vec(const device T* x, thread float* xt) {
-  float sum = 0.0f;
-  if constexpr (BITS == 4) {
-    for (int i = 0; i < VPT; i += 4) {
-      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
-      xt[i] = float(x[i]);
-      xt[i + 1] = float(x[i + 1]) / 16.0f;
-      xt[i + 2] = float(x[i + 2]) / 256.0f;
-      xt[i + 3] = float(x[i + 3]) / 4096.0f;
-    }
-  } else {
-    for (int i = 0; i < VPT; ++i) {
-      float v = float(x[i]);
-      sum += v;
-      xt[i] = v;
-    }
-  }
-  return sum;
-}
-
-template <typename T, int VPT, int BITS>
-inline float oxil_load_vec_tg(const threadgroup T* x, thread float* xt) {
   float sum = 0.0f;
   if constexpr (BITS == 4) {
     for (int i = 0; i < VPT; i += 4) {
