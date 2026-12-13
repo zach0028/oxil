@@ -111,6 +111,8 @@ pub struct HealthResponse {
     pub vision_loaded: bool,
     /// Active live KV quantization mode (`"tq4"` or `"bf16"`).
     pub kv_mode: Option<&'static str>,
+    /// Active PLE n-gram table backing (`"ram"` or `"mmap"`).
+    pub ple_offload: Option<&'static str>,
     /// Maximum native context window of the active loaded model.
     pub max_context_tokens: Option<usize>,
     /// Current Darwin `phys_footprint` in bytes.
@@ -202,25 +204,34 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         MemoryPressureLevel::Soft => "soft",
         MemoryPressureLevel::Hard => "hard",
     };
-    let (loaded_model, mtp_loaded, dflash_loaded, vision_loaded, kv_mode, max_context_tokens) =
-        match state.engine.as_ref() {
-            Some(eng) => {
-                let info = eng.model_info();
-                let kv = match info.kv_mode {
-                    KvQuantMode::TurboQuant4 => "tq4",
-                    KvQuantMode::Bf16 => "bf16",
-                };
-                (
-                    Some(info.model_id.clone()),
-                    info.mtp_loaded,
-                    info.dflash_loaded,
-                    info.vision_loaded,
-                    Some(kv),
-                    Some(info.max_context_tokens),
-                )
-            }
-            None => (None, false, false, false, None, None),
-        };
+    let (
+        loaded_model,
+        mtp_loaded,
+        dflash_loaded,
+        vision_loaded,
+        kv_mode,
+        ple_offload,
+        max_context_tokens,
+    ) = match state.engine.as_ref() {
+        Some(eng) => {
+            let info = eng.model_info();
+            let kv = match info.kv_mode {
+                KvQuantMode::TurboQuant4 => "tq4",
+                KvQuantMode::Bf16 => "bf16",
+            };
+            let ple = info.ple_backing.as_label();
+            (
+                Some(info.model_id.clone()),
+                info.mtp_loaded,
+                info.dflash_loaded,
+                info.vision_loaded,
+                Some(kv),
+                Some(ple),
+                Some(info.max_context_tokens),
+            )
+        }
+        None => (None, false, false, false, None, None, None),
+    };
 
     Json(HealthResponse {
         status: if pressure == MemoryPressureLevel::Hard {
@@ -235,6 +246,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         dflash_loaded,
         vision_loaded,
         kv_mode,
+        ple_offload,
         max_context_tokens,
         phys_footprint_bytes: phys.as_bytes(),
         gpu_active_bytes: gpu.as_bytes(),
