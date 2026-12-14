@@ -338,13 +338,29 @@ impl LinearWeights {
             } => {
                 if let Some(b) = biases.as_ref()
                     && mode == "affine"
-                    && *group_size == 64
-                    && *bits == 6
-                    && let [1, 2, k] = x.shape().as_slice()
+                    && let [1, seq_len, k] = x.shape().as_slice()
                     && k % 512 == 0
-                    && self.out_rows().is_multiple_of(8)
                 {
-                    return Ok(backend.qmv_q6_l2(x, weight, scales, b)?);
+                    if *seq_len == 2
+                        && *group_size == 64
+                        && *bits == 6
+                        && self.out_rows().is_multiple_of(8)
+                    {
+                        return Ok(backend.qmv_q6_l2(x, weight, scales, b)?);
+                    }
+                    if (3..=8).contains(seq_len)
+                        && matches!(*bits, 2 | 3 | 4 | 5 | 6 | 8)
+                        && matches!(*group_size, 32 | 64 | 128)
+                    {
+                        return Ok(backend.qmv_small_batch(
+                            x,
+                            weight,
+                            scales,
+                            b,
+                            *group_size,
+                            *bits,
+                        )?);
+                    }
                 }
                 let q = QuantArgs {
                     group_size: *group_size,

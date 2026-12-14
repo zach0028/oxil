@@ -1,4 +1,5 @@
 #include "kernels_pillar_c.hpp"
+#include "kernels_qmv.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -16,6 +17,59 @@ template <typename T>
 inline float4 oxil_to_f4(vec<T, 4> v) {
   return float4(float(v.x), float(v.y), float(v.z), float(v.w));
 }
+)";
+
+const std::string kSmallBatchQmvHeader = kQmvHeader + R"(
+template <typename T>
+inline float4 oxil_to_f4(vec<T, 4> v) {
+  return float4(float(v.x), float(v.y), float(v.z), float(v.w));
+}
+)";
+
+// Zero-spill Weight-Outer FP32 affine QMV for small batches (`2 <= SEQ_L <= 8`, `K % 512 == 0`,
+// `BITS in {2,3,4,5,6,8}`, `GS in {32,64,128}`). Reads every quantized weight matrix ONCE across
+// all `SEQ_L` tokens without MLX `qmm_t`'s BM=32 tile padding or BF16 weight-dequant truncation,
+// preserving exact FP32 `sc * dot(x, q) + bi * sum(x)` parity with M=1 `qmv_fast`.
+const std::string kQmvSmallBatchSrc = R"(
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint row = threadgroup_position_in_grid.y * 4u + sg;
+  if (row >= uint(N)) return;
+
+  constexpr uint SCALE_SHIFT = (GS == 128) ? 3u : ((GS == 64) ? 2u : 1u);
+  size_t idx16 = size_t(row) * size_t(K / 16) + size_t(lane);
+  size_t g_idx = size_t(row) * size_t(K / GS) + size_t(lane >> SCALE_SHIFT);
+
+  float acc[SEQ_L];
+  for (int t = 0; t < SEQ_L; ++t) acc[t] = 0.0f;
+
+  for (int k = 0; k < K; k += 512) {
+    const float sc = float(scales[g_idx]);
+    const float bi = float(biases[g_idx]);
+    float4 q0, q1, q2, q3;
+    oxil_load_q16<BITS>((const device uint8_t*)w, idx16, q0, q1, q2, q3);
+    const device T* x_base = x + size_t(k) + size_t(lane) * 16u;
+    for (int t = 0; t < SEQ_L; ++t) {
+      const device vec<T, 4>* xp = (const device vec<T, 4>*)(x_base + size_t(t) * size_t(K));
+      const float4 x0 = oxil_to_f4(xp[0]);
+      const float4 x1 = oxil_to_f4(xp[1]);
+      const float4 x2 = oxil_to_f4(xp[2]);
+      const float4 x3 = oxil_to_f4(xp[3]);
+      const float4 sv = x0 + x1 + x2 + x3;
+      const float sx = sv.x + sv.y + sv.z + sv.w;
+      const float d = dot(x0, q0) + dot(x1, q1) + dot(x2, q2) + dot(x3, q3);
+      acc[t] += sc * d + bi * sx;
+    }
+    idx16 += 32u;
+    g_idx += size_t(512 / GS);
+  }
+
+  for (int t = 0; t < SEQ_L; ++t) {
+    const float v = simd_sum(acc[t]);
+    if (lane == 0u) {
+      out[size_t(t) * size_t(N) + size_t(row)] = T(v);
+    }
+  }
 )";
 
 // Compact-register 6-bit affine QMV for L=2 (MTP k=1 verify) sharing the 413 MB lm_head weight
@@ -134,6 +188,64 @@ std::unique_ptr<MlxArray> op_qmv_q6_l2(
       {32, (n / 8) * 2, 1},
       {32, 2, 1},
       {{"T", dt}, {"K", k}, {"N", n}},
+      std::nullopt,
+      false,
+      {});
+  return std::make_unique<MlxArray>(std::move(outs.at(0)));
+}
+
+std::unique_ptr<MlxArray> op_qmv_small_batch(
+    const MlxArray& x,
+    const MlxArray& w,
+    const MlxArray& scales,
+    const MlxArray& biases,
+    std::int32_t group_size,
+    std::int32_t bits) {
+  static const auto k_small = mx::fast::metal_kernel(
+      "oxil_qmv_small_batch",
+      {"x", "w", "scales", "biases"},
+      {"out"},
+      kQmvSmallBatchSrc,
+      kSmallBatchQmvHeader);
+
+  const int gs = static_cast<int>(group_size);
+  const int b = static_cast<int>(bits);
+  const bool valid_b = (b == 2 || b == 3 || b == 4 || b == 5 || b == 6 || b == 8);
+  const bool valid_gs = (gs == 32 || gs == 64 || gs == 128);
+  if (!valid_b || !valid_gs) {
+    throw std::invalid_argument("op_qmv_small_batch expects bits in {2,3,4,5,6,8} and gs in {32,64,128}");
+  }
+  if (x.inner.ndim() != 3 || x.inner.shape(0) != 1 || x.inner.shape(1) < 1 || x.inner.shape(1) > 8) {
+    throw std::invalid_argument("op_qmv_small_batch expects x shape [1, 1..=8, K]");
+  }
+  const int seq_len = x.inner.shape(1);
+  const int k = x.inner.shape(2);
+  const int n = w.inner.shape(0);
+  if (k <= 0 || k % 512 != 0 || n <= 0) {
+    throw std::invalid_argument("op_qmv_small_batch requires K > 0 (K % 512 == 0) and N > 0");
+  }
+  mx::Dtype dt = x.inner.dtype();
+  const bool dt_ok = (dt == mx::bfloat16 || dt == mx::float16 || dt == mx::float32);
+  if (!dt_ok || dt != scales.inner.dtype() || dt != biases.inner.dtype() ||
+      w.inner.ndim() != 2 || scales.inner.ndim() != 2 || biases.inner.ndim() != 2 ||
+      w.inner.dtype() != mx::uint32 || w.inner.shape(1) != (k * b) / 32 ||
+      scales.inner.shape(0) != n || scales.inner.shape(1) != k / gs ||
+      biases.inner.shape(0) != n || biases.inner.shape(1) != k / gs) {
+    return std::make_unique<MlxArray>(mx::quantized_matmul(
+        x.inner, w.inner, scales.inner, biases.inner, true, gs, b, "affine"));
+  }
+  mx::array x_c = mx::contiguous(x.inner);
+  mx::array w_c = mx::contiguous(w.inner);
+  mx::array s_c = mx::contiguous(scales.inner);
+  mx::array b_c = mx::contiguous(biases.inner);
+  const int n_grid = ((n + 3) / 4) * 4;
+  auto outs = k_small(
+      {x_c, w_c, s_c, b_c},
+      {mx::Shape{1, seq_len, n}},
+      {dt},
+      {32, n_grid, 1},
+      {32, 4, 1},
+      {{"T", dt}, {"K", k}, {"N", n}, {"BITS", b}, {"GS", gs}, {"SEQ_L", seq_len}},
       std::nullopt,
       false,
       {});
