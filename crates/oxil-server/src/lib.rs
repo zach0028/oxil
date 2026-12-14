@@ -139,4 +139,153 @@ mod tests {
         );
         assert!((greedy.temperature - 0.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn openai_reasoning_supports_chat_template_kwargs_and_reasoning_object()
+    -> Result<(), serde_json::Error> {
+        use oxil_models::ReasoningEffort;
+
+        let defs = ServerDefaults::default();
+        let resolve = |json: &str| -> Result<ReasoningEffort, serde_json::Error> {
+            let req: ChatCompletionRequest = serde_json::from_str(json)?;
+            Ok(defs.resolve_effort(
+                req.effective_enable_thinking(),
+                req.effective_reasoning_effort()
+                    .and_then(ReasoningEffort::from_label),
+            ))
+        };
+
+        // `pi-ai` / vLLM / SGLang style: chat_template_kwargs.reasoning_effort
+        assert_eq!(
+            resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"reasoning_effort":"high","extra_ignored":true}}"#
+            )?,
+            ReasoningEffort::High
+        );
+        assert_eq!(
+            resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":true}}"#
+            )?,
+            ReasoningEffort::High
+        );
+        assert_eq!(
+            resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false,"reasoning_effort":"high"}}"#
+            )?,
+            ReasoningEffort::Off
+        );
+        // Top-level reasoning_effort takes precedence over chat_template_kwargs.
+        assert_eq!(
+            resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low","chat_template_kwargs":{"reasoning_effort":"high"}}"#
+            )?,
+            ReasoningEffort::Low
+        );
+        // OpenRouter / Responses-style `reasoning` object and boolean.
+        assert_eq!(
+            resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"reasoning":{"effort":"minimal"}}"#
+            )?,
+            ReasoningEffort::Low
+        );
+        assert_eq!(
+            resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"reasoning":{"effort":"max"}}"#
+            )?,
+            ReasoningEffort::XHigh
+        );
+        assert_eq!(
+            resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"reasoning":true}"#
+            )?,
+            ReasoningEffort::High
+        );
+        // Anthropic-style `thinking` forwarded on OpenAI route + unflattened `extra_body` fallback.
+        assert_eq!(
+            resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":4096}}"#
+            )?,
+            ReasoningEffort::High
+        );
+        assert_eq!(
+            resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":0}}"#
+            )?,
+            ReasoningEffort::Off
+        );
+        assert_eq!(
+            resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"extra_body":{"chat_template_kwargs":{"reasoning_effort":"high"}}}"#
+            )?,
+            ReasoningEffort::High
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn openai_and_anthropic_accept_null_fields_and_dual_token_or_reasoning_keys()
+    -> Result<(), serde_json::Error> {
+        use oxil_models::ReasoningEffort;
+
+        // Python SDK / LiteLLM / router payloads with explicit `null` fields and both
+        // `max_tokens` + `max_completion_tokens` and `reasoning` + `reasoning_content`.
+        let oa_json = r#"{
+            "model": null,
+            "stream": null,
+            "tools": null,
+            "max_tokens": 512,
+            "max_completion_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "hi", "tool_calls": null},
+                {
+                    "role": "assistant",
+                    "content": "hello",
+                    "reasoning": "old",
+                    "reasoning_content": "primary",
+                    "tool_calls": [{"id": null, "function": {"name": "ping", "arguments": null}}]
+                }
+            ]
+        }"#;
+        let oa: ChatCompletionRequest = serde_json::from_str(oa_json)?;
+        assert_eq!(oa.effective_max_tokens(), 1024);
+        assert!(!oa.stream);
+        assert_eq!(oa.tools.len(), 0);
+        assert_eq!(oa.messages[1].reasoning_content.as_deref(), Some("primary"));
+        assert_eq!(oa.messages[1].reasoning.as_deref(), Some("old"));
+        assert_eq!(oa.messages[1].tool_calls[0].id, "");
+        assert_eq!(oa.messages[1].tool_calls[0].function.arguments, "");
+
+        let an_json = r#"{
+            "model": null,
+            "stream": null,
+            "tools": null,
+            "stop_sequences": null,
+            "max_tokens": null,
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"effort": "high"}
+        }"#;
+        let an: AnthropicMessagesRequest = serde_json::from_str(an_json)?;
+        assert_eq!(an.max_tokens, 1024);
+        assert!(!an.stream);
+        assert_eq!(
+            crate::anthropic::resolve_anthropic_effort(
+                an.thinking.as_ref(),
+                an.output_config.as_ref(),
+                None
+            ),
+            ReasoningEffort::High
+        );
+        let an_zero: AnthropicMessagesRequest = serde_json::from_str(
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":0}}"#,
+        )?;
+        assert_eq!(
+            crate::anthropic::resolve_anthropic_effort(
+                an_zero.thinking.as_ref(),
+                an_zero.output_config.as_ref(),
+                Some(ReasoningEffort::High)
+            ),
+            ReasoningEffort::Off
+        );
+        Ok(())
+    }
 }

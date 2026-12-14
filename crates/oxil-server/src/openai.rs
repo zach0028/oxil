@@ -44,17 +44,17 @@ pub(crate) async fn chat_completions_handler(
     let cancel = CancellationToken::new();
 
     let messages = convert_messages(&req.messages)?;
+    let effort = state.defaults.resolve_effort(
+        req.effective_enable_thinking(),
+        req.effective_reasoning_effort()
+            .and_then(ReasoningEffort::from_label),
+    );
+    let max_tokens = req.effective_max_tokens();
     let tools = if req.tool_choice.as_ref().and_then(Value::as_str) == Some("none") {
         Vec::new()
     } else {
         req.tools
     };
-    let effort = state.defaults.resolve_effort(
-        req.enable_thinking,
-        req.reasoning_effort
-            .as_deref()
-            .and_then(ReasoningEffort::from_label),
-    );
     let stop_sequences = match req.stop {
         Some(StopParam::Single(s)) => vec![s],
         Some(StopParam::List(v)) => v,
@@ -74,7 +74,7 @@ pub(crate) async fn chat_completions_handler(
             messages,
             tools,
             reasoning_effort: effort,
-            max_tokens: req.max_tokens.unwrap_or(16_384),
+            max_tokens,
             sampling,
             cancel: cancel.clone(),
         })
@@ -166,7 +166,7 @@ fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, ApiError
             role,
             content,
             parts,
-            reasoning_content: m.reasoning_content.clone(),
+            reasoning_content: m.reasoning_content.clone().or_else(|| m.reasoning.clone()),
             tool_calls,
             tool_call_id: m.tool_call_id.clone(),
         });
