@@ -129,7 +129,11 @@ pub(crate) fn init_runtime(
         mtp,
         dflash,
         store,
-        hot_pool: HotSessionPool::with_budget(cfg.hot_pool_bytes),
+        hot_pool: HotSessionPool::with_limits(
+            cfg.hot_pool_bytes,
+            cfg.hot_pool_max_slots,
+            cfg.hot_pool_max_checkpoints,
+        ),
         media_cache: MediaCache::new(cached_visual_keys),
         media_cfg: MediaConfig {
             allow_local_paths: cfg.allow_local_media,

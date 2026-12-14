@@ -8,8 +8,8 @@ use std::sync::Arc;
 use clap::{Parser, ValueEnum};
 use oxil_backend::{ByteBudget, ComputeBackend, MlxBackend};
 use oxil_engine::{
-    EngineConfig, InferenceEngine, MemoryGuard, MemoryGuardConfig, default_hot_pool_bytes,
-    default_memory_ceiling, physical_memory_bytes,
+    EngineConfig, InferenceEngine, MemoryGuard, MemoryGuardConfig, default_hot_checkpoints,
+    default_hot_pool_bytes, default_hot_pool_slots, default_memory_ceiling, physical_memory_bytes,
 };
 use oxil_models::{
     KvQuantMode, ModelArchitecture, ModelConfig, PleOffloadMode, ReasoningEffort,
@@ -199,6 +199,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None => default_memory_ceiling(phys_ram),
     };
     let hot_pool_bytes = default_hot_pool_bytes(phys_ram);
+    let hot_pool_max_slots = default_hot_pool_slots(phys_ram);
+    let hot_pool_max_checkpoints = default_hot_checkpoints(phys_ram);
     let loopback = is_loopback_host(&cli.host);
     let allow_local_media = loopback || cli.allow_local_media;
     if !loopback {
@@ -244,7 +246,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             ?ssd_cache_dir,
             system_ram_gib = phys_ram / (1024 * 1024 * 1024),
             memory_ceiling_gib = ceiling.as_bytes() / (1024 * 1024 * 1024),
-            hot_pool_gib = hot_pool_bytes / (1024 * 1024 * 1024),
+            hot_pool_mib = hot_pool_bytes / (1024 * 1024),
+            hot_pool_slots = hot_pool_max_slots,
+            hot_pool_checkpoints = hot_pool_max_checkpoints,
             allow_local_media,
             "loading Qwen4 model + Metal shader warmup"
         );
@@ -266,6 +270,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             dflash_q8: !cli.no_dflash_q8,
             allow_local_media,
             hot_pool_bytes,
+            hot_pool_max_slots,
+            hot_pool_max_checkpoints,
             memory_guard,
         })?;
         let info_meta = eng.model_info();

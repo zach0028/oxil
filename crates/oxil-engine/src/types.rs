@@ -72,6 +72,10 @@ pub struct EngineConfig {
     pub allow_local_media: bool,
     /// Maximum RAM budget for `HotSessionPool` in bytes (`0` = default 6 GiB).
     pub hot_pool_bytes: u64,
+    /// Maximum concurrent hot session slots retained in RAM (`0` = default 4).
+    pub hot_pool_max_slots: usize,
+    /// Maximum rewind checkpoints retained per hot session (`0` = default 4).
+    pub hot_pool_max_checkpoints: usize,
     /// Process / GPU memory guard enforced before admitting requests.
     pub memory_guard: MemoryGuard,
 }

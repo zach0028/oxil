@@ -15,7 +15,8 @@ mod worker;
 
 pub use memory::{
     MemoryGuard, MemoryGuardConfig, MemoryPressureLevel, current_phys_footprint,
-    default_hot_pool_bytes, default_memory_ceiling, physical_memory_bytes,
+    default_hot_checkpoints, default_hot_pool_bytes, default_hot_pool_slots,
+    default_memory_ceiling, physical_memory_bytes,
 };
 pub use sampler::{SamplingParams, StopSequenceFilter, ThinkStreamSplitter, TokenSampler};
 pub use types::{
