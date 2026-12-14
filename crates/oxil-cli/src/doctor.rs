@@ -98,7 +98,7 @@ pub fn cmd_doctor(cfg: &ServerConfig) -> Result<(), String> {
             sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".to_owned());
         print!("{}", render_memory_advisor(gib, &chip));
         println!(
-            "Configure interactively: `oxil setup` | Override PLE: `oxil config set ple_offload auto|ram|mmap`\n"
+            "Configure interactively: `oxil setup` | PLE: `oxil config set ple_offload auto|ram|mmap` | DFlash2-only (-1.58 GiB): `oxil config set no_mtp true`\n"
         );
     }
 
@@ -162,12 +162,11 @@ fn check_ram() -> CheckRow {
             "Unified RAM",
             format!("{gib} GB (fits 4-bit Swift-Qwen4 via auto PLE mmap ~21.3 GiB boot RAM)"),
         ),
-        HardwareTier::Compact => CheckRow::warn(
+        HardwareTier::Compact => CheckRow::ok(
             "Unified RAM",
             format!(
-                "{gib} GB (tight for 4-bit; fits 3-bit / 2.5-bit Qwen4 via auto PLE mmap ~14.5-14.8 GiB)"
+                "{gib} GB (fits Qwen4 oQ2.5e + DFlash2 via auto PLE mmap: 14.5 GiB boot, 90.9% HumanEval, 136 tok/s)"
             ),
-            "run `oxil setup` or `oxil models pull qwen4-3bit-text`",
         ),
         HardwareTier::Limited => CheckRow::fail(
             "Unified RAM",

@@ -66,7 +66,7 @@ pub fn cmd_list(cfg: &ServerConfig) {
     }
 
     println!(
-        "\nSwitch: `oxil models use <name>` | Pull: `oxil models pull swift-qwen4|qwen4-3bit-text|qwen4-oq3e|qwen4-oq2.5e|qwen4-oq4e|swift-qwen4-6bit|swift-qwen4-8bit|dflash2`"
+        "\nSwitch: `oxil models use <name>` | Pull: `oxil models pull swift-qwen4|qwen4-oq3e|qwen4-oq2.5e|qwen4-oq4e|swift-qwen4-6bit|swift-qwen4-8bit|dflash2`"
     );
 }
 

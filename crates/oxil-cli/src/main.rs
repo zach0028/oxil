@@ -241,12 +241,12 @@ enum ModelsAction {
         #[arg(long)]
         no_restart: bool,
     },
-    /// Download a clean preset (`swift-qwen4`, `qwen4-3bit-text`, `qwen4-oq3e`, `qwen4-oq2.5e`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `dflash2`) or `org/repo`.
+    /// Download a clean preset (`swift-qwen4`, `qwen4-oq3e`, `qwen4-oq2.5e`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `dflash2`) or `org/repo`.
     #[command(
-        about = "Download a preset (swift-qwen4, qwen4-3bit-text, qwen4-oq3e, qwen4-oq2.5e, swift-qwen4-6bit/8bit, dflash2) or org/repo"
+        about = "Download a preset (swift-qwen4, qwen4-oq3e, qwen4-oq2.5e, swift-qwen4-6bit/8bit, dflash2) or org/repo"
     )]
     Pull {
-        /// Preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-3bit-text`, `qwen4-oq2.5e`, `dflash2`) or `org/repo`.
+        /// Preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `qwen4-3bit-text`, `dflash2`) or `org/repo`.
         target: String,
         /// Destination directory override (defaults to `~/models/<repo>`).
         #[arg(long)]

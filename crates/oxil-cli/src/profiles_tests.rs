@@ -104,12 +104,13 @@ fn memory_advisor_renders_three_transparent_options_for_36gb_and_24gb() {
     assert!(table_36.contains("balanced (32-36 GB)"));
     assert!(table_36.contains("swift-qwen4"));
     assert!(table_36.contains("qwen4-oq3e"));
-    assert!(table_36.contains("Planned for v0.2"));
+    assert!(table_36.contains("qwen4-oq2.5e"));
+    assert!(!table_36.contains("Planned for v0.2"));
 
     let table_24 = render_memory_advisor(24, "Apple M4 Pro");
     assert!(table_24.contains("compact (24 GB)"));
-    assert!(table_24.contains("qwen4-3bit-text"));
     assert!(table_24.contains("qwen4-oq2.5e"));
+    assert!(!table_24.contains("qwen4-3bit-text"));
     assert!(!table_24.contains("qwen4-oq3e"));
     assert!(table_24.contains("Planned for v0.2"));
 
@@ -179,9 +180,12 @@ fn choice_parser_handles_eof_enter_and_option_selectability() {
     assert_eq!(parse_choice_input(2, "3\n", &valid), Ok(3));
     assert!(parse_choice_input(4, "abc\n", &valid).is_err());
 
-    // Choice 2 is planned v0.2 on Balanced, selectable on Compact/High/Full/Studio;
+    // All 3 Balanced choices (Swift 4-bit, oQ3e, oQ2.5e) are ready today;
     // Choice 3 is planned v0.2 on Compact (smaller models under 15.3 GiB guard).
-    assert!(select_profile_option(HardwareTier::Balanced.options(), 2).is_err());
+    assert!(select_profile_option(HardwareTier::Balanced.options(), 1).is_ok());
+    assert!(select_profile_option(HardwareTier::Balanced.options(), 2).is_ok());
+    assert!(select_profile_option(HardwareTier::Balanced.options(), 3).is_ok());
+    assert!(select_profile_option(HardwareTier::Compact.options(), 1).is_ok());
     assert!(select_profile_option(HardwareTier::Compact.options(), 2).is_ok());
     let compact_3_err = select_profile_option(HardwareTier::Compact.options(), 3)
         .err()
@@ -190,7 +194,18 @@ fn choice_parser_handles_eof_enter_and_option_selectability() {
         compact_3_err.contains("--choice 1 or --choice 2") && !compact_3_err.contains("--choice 3"),
         "Compact option 3 error must suggest only ready choices 1/2, got: {compact_3_err}"
     );
-    assert!(select_profile_option(HardwareTier::Balanced.options(), 3).is_ok());
+    // Verify Compact choice 1 enables DFlash2 and choice 2 disables DFlash2 in UserConfig.
+    let mut cfg = user_config::UserConfig::default();
+    if let Ok(opt2) = select_profile_option(HardwareTier::Compact.options(), 2) {
+        apply_profile_option(&mut cfg, opt2);
+        assert_eq!(cfg.ple_offload.as_deref(), Some("mmap"));
+        assert_eq!(cfg.no_dflash, Some(true));
+    }
+    if let Ok(opt1) = select_profile_option(HardwareTier::Compact.options(), 1) {
+        apply_profile_option(&mut cfg, opt1);
+        assert_eq!(cfg.ple_offload.as_deref(), Some("mmap"));
+        assert_eq!(cfg.no_dflash, Some(false));
+    }
     assert!(select_profile_option(HardwareTier::High.options(), 2).is_ok());
     assert!(select_profile_option(HardwareTier::Full.options(), 2).is_ok());
     assert!(select_profile_option(HardwareTier::Studio.options(), 1).is_ok());
