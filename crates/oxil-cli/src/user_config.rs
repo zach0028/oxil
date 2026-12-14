@@ -23,6 +23,9 @@ pub struct UserConfig {
     /// Disable `DFlash2` auto-discovery.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_dflash: Option<bool>,
+    /// Disable bundled `MTP` head (`--no-mtp`; enables `DFlash2`-only mode saving ~1.58 GiB RAM).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_mtp: Option<bool>,
     /// Bind host (default `127.0.0.1`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -159,6 +162,11 @@ fn build_server_rows(
             src("OXIL_NO_DFLASH", file_cfg.no_dflash.is_some()),
         ),
         (
+            "no_mtp",
+            active.no_mtp.to_string(),
+            src("OXIL_NO_MTP", file_cfg.no_mtp.is_some()),
+        ),
+        (
             "host",
             active.host.clone(),
             src("OXIL_HOST", file_cfg.host.is_some()),
@@ -271,6 +279,7 @@ pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
         "model_dir" => cfg.model_dir = Some(validate_checkpoint_dir(value)?),
         "dflash_dir" => cfg.dflash_dir = Some(validate_checkpoint_dir(value)?),
         "no_dflash" => cfg.no_dflash = Some(parse_bool(value)?),
+        "no_mtp" => cfg.no_mtp = Some(parse_bool(value)?),
         "host" => cfg.host = Some(value.trim().to_owned()),
         "port" => cfg.port = Some(parse_num(value, "port")?),
         "kv_quant" => cfg.kv_quant = Some(parse_enum(value, "kv_quant", &["tq4", "bf16"])?),
@@ -332,6 +341,7 @@ pub fn cmd_unset(key: &str) -> Result<(), String> {
         "model_dir" => cfg.model_dir = None,
         "dflash_dir" => cfg.dflash_dir = None,
         "no_dflash" => cfg.no_dflash = None,
+        "no_mtp" => cfg.no_mtp = None,
         "host" => cfg.host = None,
         "port" => cfg.port = None,
         "kv_quant" => cfg.kv_quant = None,

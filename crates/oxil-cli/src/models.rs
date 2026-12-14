@@ -109,8 +109,14 @@ pub fn cmd_use(cfg: &ServerConfig, query: &str, no_restart: bool) -> Result<(), 
         let was_opencode_linked =
             configs::inspect_opencode(&cfg.base_url(), None).0 != "not connected";
         server::cmd_stop(cfg);
-        let reloaded =
-            ServerConfig::from_env(Some(cfg.host.clone()), Some(cfg.port), None, None, false);
+        let reloaded = ServerConfig::from_env(
+            Some(cfg.host.clone()),
+            Some(cfg.port),
+            None,
+            None,
+            false,
+            false,
+        );
         server::cmd_start(&reloaded, &[], false)?;
         if was_opencode_linked
             && let Ok(ep) = client::resolve_endpoint(&reloaded.host, reloaded.port)
@@ -153,10 +159,14 @@ pub fn cmd_pull(
         args.extend(["--exclude".to_owned(), "*.gguf".to_owned()]);
     }
 
+    let disable_xet = should_disable_xet();
     if dry_run {
         println!("Repo : {repo}");
         println!("Dest : {}", dest.display());
         println!("Cmd  : {bin_label} {}", args.join(" "));
+        if disable_xet {
+            println!("Env  : HF_HUB_DISABLE_XET=1 (HTTP(S)_PROXY detected)");
+        }
         if bin_path.is_none() {
             println!(
                 "Note : install `hf` first (`brew install huggingface-cli` or `uv tool install huggingface_hub`)."
@@ -180,10 +190,10 @@ pub fn cmd_pull(
     println!("Downloading {repo} -> {}...", dest.display());
     let mut cmd = Command::new(&bin_path);
     cmd.args(&args);
-    let behind_proxy = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
-        .into_iter()
-        .any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
-    if behind_proxy && std::env::var_os("HF_HUB_DISABLE_XET").is_none() {
+    if disable_xet {
+        println!(
+            "Note: HTTP(S)_PROXY detected; setting HF_HUB_DISABLE_XET=1 for reliable download."
+        );
         cmd.env("HF_HUB_DISABLE_XET", "1");
     }
     let status = cmd
@@ -386,6 +396,15 @@ fn format_caps(m: &CheckpointMeta) -> String {
     } else {
         tags.join(",")
     }
+}
+
+/// Returns `true` when an `HTTP(S)_PROXY` is configured and `HF_HUB_DISABLE_XET` is unset,
+/// avoiding `hf-xet` CAS middleware failures behind local or corporate proxies.
+pub(crate) fn should_disable_xet() -> bool {
+    let behind_proxy = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
+        .into_iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
+    behind_proxy && std::env::var_os("HF_HUB_DISABLE_XET").is_none()
 }
 
 fn find_hf_cli() -> Option<(&'static str, PathBuf, &'static [&'static str])> {

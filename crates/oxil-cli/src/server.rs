@@ -27,6 +27,8 @@ pub struct ServerConfig {
     pub dflash_dir: Option<PathBuf>,
     /// Disable `DFlash2` auto-discovery.
     pub no_dflash: bool,
+    /// Disable bundled `MTP` speculative head (`--no-mtp`, saves ~1.58 GiB RAM in `DFlash2`-only mode).
+    pub no_mtp: bool,
     /// Live KV cache quantization mode (`tq4` or `bf16`).
     pub kv_quant: String,
     /// PLE n-gram table storage (`auto`, `ram`, or `mmap`).
@@ -61,6 +63,7 @@ impl ServerConfig {
         model_dir: Option<PathBuf>,
         dflash_dir: Option<PathBuf>,
         no_dflash: bool,
+        no_mtp: bool,
     ) -> Self {
         let saved = user_config::load();
         let env_str = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
@@ -81,6 +84,16 @@ impl ServerConfig {
         let no_dflash = no_dflash
             || env_str("OXIL_NO_DFLASH").as_deref() == Some("1")
             || saved.no_dflash.unwrap_or(false);
+        let no_mtp = no_mtp
+            || match env_str("OXIL_NO_MTP")
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("1" | "true" | "yes" | "on") => true,
+                Some("0" | "false" | "no" | "off") => false,
+                _ => saved.no_mtp.unwrap_or(false),
+            };
         let kv_quant = env_str("OXIL_KV_QUANT")
             .or(saved.kv_quant)
             .unwrap_or_else(|| "tq4".to_owned());
@@ -126,6 +139,7 @@ impl ServerConfig {
             model_dir,
             dflash_dir,
             no_dflash,
+            no_mtp,
             kv_quant,
             ple_offload,
             ple_cache_mb,
@@ -383,10 +397,14 @@ pub(crate) fn build_server_args(
         args.extend(["--ple-cache-mb".to_owned(), cfg.ple_cache_mb.to_string()]);
     }
     if !cfg.no_dflash
+        && !has_cli_flag(extra_args, "--dflash-dir")
         && let Some(df) = resolve_dflash_dir(cfg)
     {
         args.push("--dflash-dir".to_owned());
         args.push(df.to_string_lossy().into_owned());
+    }
+    if cfg.no_mtp && !has_cli_flag(extra_args, "--no-mtp") {
+        args.push("--no-mtp".to_owned());
     }
     if cfg.allow_local_media {
         args.push("--allow-local-media".to_owned());

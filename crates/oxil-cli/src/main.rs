@@ -64,6 +64,9 @@ struct CommonOpts {
     /// Disable `DFlash2` auto-discovery.
     #[arg(long)]
     no_dflash: bool,
+    /// Disable bundled `MTP` head (`--no-mtp`; enables `DFlash2`-only mode saving ~1.58 GiB RAM).
+    #[arg(long)]
+    no_mtp: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -306,6 +309,7 @@ fn main() -> ExitCode {
         cli.common.model_dir,
         cli.common.dflash_dir,
         cli.common.no_dflash,
+        cli.common.no_mtp,
     );
 
     let res = dispatch(&cfg, cli.command);

@@ -287,9 +287,14 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
     } else {
         "no DFlash2 (optional: `oxil models pull dflash2`)".to_owned()
     };
+    let mtp_note = if cfg.no_mtp {
+        " | MTP disabled (DFlash2-only, -1.58 GiB)"
+    } else {
+        ""
+    };
     CheckRow::ok(
         "Checkpoints",
-        format!("{total} Qwen4 model(s) (active: {active_name}) | {dflash_note}"),
+        format!("{total} Qwen4 model(s) (active: {active_name}) | {dflash_note}{mtp_note}"),
     )
 }
 
