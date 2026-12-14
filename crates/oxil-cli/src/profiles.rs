@@ -362,7 +362,7 @@ pub fn render_memory_advisor(ram_gib: u64, chip: &str) -> String {
 
 /// Interactive or scripted profile selector (`oxil setup [--choice 1|2|3] [--pull] [--dry-run]`).
 pub fn cmd_setup(
-    _cfg: &ServerConfig,
+    cfg: &ServerConfig,
     choice: Option<u8>,
     pull: bool,
     dry_run: bool,
@@ -392,7 +392,8 @@ pub fn cmd_setup(
     };
     let opt = select_profile_option(options, picked_id)?;
 
-    let needs_dflash_pull = opt.pull_dflash && list_dflash_checkpoints().is_empty();
+    let needs_dflash_pull =
+        opt.pull_dflash && cfg.dflash_dir.is_none() && list_dflash_checkpoints().is_empty();
     if dry_run {
         println!(
             "\n[dry-run] Would set ple_offload = {} (profile: {})",
@@ -452,7 +453,7 @@ pub fn cmd_setup(
             };
             if already_local {
                 println!(
-                    "Model '{folder}' is already downloaded locally. Activate it with: `oxil models use {folder}`{dflash_hint} (then `oxil start` or `oxil restart`)."
+                    "Model '{folder}' is already downloaded locally. Activate it with: `oxil models use {folder}{dflash_hint}` (then `oxil start` or `oxil restart`)."
                 );
             } else {
                 println!(

@@ -118,7 +118,7 @@ Every optimization is gated against unquantized BF16 reference logits and offici
 | **`mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp`** (`PLE mmap` + `DFlash2`) | `4.06 s` | **`14.47 GiB`** | **`18.09 GiB`** | **`149/164` (`90.85%`)** | **`136.0 tok/s`** | **Best `24 GB` default (`+24.4 pp` HumanEval vs `3bit-text` at same RAM)** |
 | `mlx-community/Qwen4-35B-A3B-3bit-text` (`PLE mmap`, no spec) | `2.55 s` | `14.37 GiB` | `16.30 GiB` (`64K`) | `109/164` (`66.46%`) | `58.6 tok/s` | Uniform 3-bit (no imatrix, no MTP/DFlash); `oQ2.5e` strongly preferred |
 
-*(Speculative ablation on `Swift-Qwen4 4-bit`: `L=1` `60.9` -> `MTP only` `79.9` -> `Dual-Drafter` `99.8` -> **`DFlash2 only` `102.2 tok/s` (`+68%` vs `L=1`)** on coding greedy, and `60.5` -> `88.6 tok/s` (`+46%` vs `L=1`) at official Qwen4 `temp=1.0`. Setting `oxil config set no_mtp true` saves **`1.58 GiB`** on BF16-MTP checkpoints like `Swift-Qwen4` (`~0.5 GiB` on quantized `oQ*e-mtp`) while keeping peak coding/math speed; server-side `MTP` telemetry wins on technical prose (`+12.3%` vs `L=1`, `+6.5%` vs `DFlash2-only`) and tool calls (`+28.5%` vs `L=1`, `+15.5%` vs `DFlash2-only`).)*
+*(Speculative ablation on `Swift-Qwen4 4-bit`: `L=1` `60.9` -> `MTP only` `79.9` -> `Dual-Drafter` `99.8` -> **`DFlash2 only` `102.2 tok/s` (`+68%` vs `L=1`)** on coding greedy, and `60.5` -> `88.6 tok/s` (`+46%` vs `L=1`) at official Qwen4 `temp=1.0`. Setting `oxil config set no_mtp true` saves **`1.58 GiB`** on BF16-MTP checkpoints like `Swift-Qwen4` (`~0.5 GiB` on quantized `oQ*e-mtp`) while keeping peak coding/math speed; server-side `MTP` telemetry wins on technical prose (`+11.9%` vs `L=1`, `+6.6%` vs `DFlash2-only`) and tool calls (`+28.5%` vs `L=1`, `+15.5%` vs `DFlash2-only`).)*
 
 ---
 
