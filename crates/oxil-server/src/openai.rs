@@ -90,7 +90,7 @@ pub(crate) async fn chat_completions_handler(
     }
 }
 
-fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, ApiError> {
+pub(crate) fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, ApiError> {
     let mut out = Vec::with_capacity(msgs.len());
     for m in msgs {
         let role = match m.role.as_str() {
@@ -98,7 +98,7 @@ fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, ApiError
             "developer" => ChatRole::Developer,
             "user" => ChatRole::User,
             "assistant" => ChatRole::Assistant,
-            "tool" => ChatRole::Tool,
+            "tool" | "function" => ChatRole::Tool,
             other => {
                 return Err(ApiError(EngineError::Model(
                     oxil_models::ModelError::InvalidShape(format!(

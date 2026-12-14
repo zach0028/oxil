@@ -17,6 +17,58 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OptionalNonNegUsize {
+    Pos(usize),
+    Neg(i64),
+}
+
+/// Deserializes `top_k`, mapping negative sentinels (`-1` used by vLLM/llama.cpp clients) to `Some(0)` (disabled).
+pub(crate) fn deserialize_optional_top_k<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<OptionalNonNegUsize>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(OptionalNonNegUsize::Pos(k)) => Ok(Some(k)),
+        Some(OptionalNonNegUsize::Neg(k)) if k <= 0 => Ok(Some(0)),
+        Some(OptionalNonNegUsize::Neg(k)) => Ok(usize::try_from(k).ok()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OptionalNonNegU64 {
+    Pos(u64),
+    Neg(i64),
+}
+
+/// Deserializes `seed`, treating negative sentinels (`-1` = random) as `None`.
+pub(crate) fn deserialize_optional_seed<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<OptionalNonNegU64>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(OptionalNonNegU64::Pos(s)) => Ok(Some(s)),
+        Some(OptionalNonNegU64::Neg(s)) if s < 0 => Ok(None),
+        Some(OptionalNonNegU64::Neg(s)) => Ok(u64::try_from(s).ok()),
+    }
+}
+
+/// Deserializes `tool_calls[].function.arguments` accepting string, JSON object/array, or `null`.
+fn deserialize_tool_arguments<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s),
+        Some(other) => Ok(serde_json::to_string(&other).unwrap_or_default()),
+    }
+}
+
 /// `OpenAI` `/v1/chat/completions` request payload.
 #[derive(Debug, Deserialize)]
 pub struct ChatCompletionRequest {
@@ -44,8 +96,8 @@ pub struct ChatCompletionRequest {
     /// Nucleus sampling threshold.
     #[serde(default)]
     pub top_p: Option<f32>,
-    /// Top-K truncation count.
-    #[serde(default)]
+    /// Top-K truncation count (`-1` or `0` disables top-K truncation).
+    #[serde(default, deserialize_with = "deserialize_optional_top_k")]
     pub top_k: Option<usize>,
     /// Optional literal stop string(s).
     #[serde(default)]
@@ -53,8 +105,8 @@ pub struct ChatCompletionRequest {
     /// Enable Server-Sent Events streaming.
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stream: bool,
-    /// Optional PRNG seed.
-    #[serde(default)]
+    /// Optional PRNG seed (`-1` treated as random / unset).
+    #[serde(default, deserialize_with = "deserialize_optional_seed")]
     pub seed: Option<u64>,
     /// Optional `Qwen4` reasoning effort (`"off"`, `"low"`, `"high"`, `"xhigh"`).
     #[serde(default)]
@@ -302,13 +354,13 @@ pub struct OpenAiToolCallIn {
     pub function: OpenAiFunctionCallIn,
 }
 
-/// Incoming `OpenAI` function call name + JSON arguments string.
+/// Incoming `OpenAI` function call name + JSON arguments string (or JSON object normalized to string).
 #[derive(Debug, Deserialize)]
 pub struct OpenAiFunctionCallIn {
     /// Function name.
     pub name: String,
-    /// JSON-encoded argument string.
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    /// JSON-encoded argument string (accepts raw JSON objects from router/Ollama bridges too).
+    #[serde(default, deserialize_with = "deserialize_tool_arguments")]
     pub arguments: String,
 }
 

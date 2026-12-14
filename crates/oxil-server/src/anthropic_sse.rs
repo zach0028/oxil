@@ -141,7 +141,20 @@ fn close_active_block(
     tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
     active: &mut Option<(usize, &'static str)>,
 ) -> bool {
-    if let Some((prev_i, _)) = active.take() {
+    if let Some((prev_i, kind)) = active.take() {
+        if kind == "thinking"
+            && !send_evt(
+                tx,
+                "content_block_delta",
+                &serde_json::json!({
+                    "type": "content_block_delta",
+                    "index": prev_i,
+                    "delta": { "type": "signature_delta", "signature": "" }
+                }),
+            )
+        {
+            return false;
+        }
         return send_evt(
             tx,
             "content_block_stop",
@@ -198,7 +211,7 @@ fn emit_text_delta(
             let start = if block_type == "thinking" {
                 serde_json::json!({
                     "type": "content_block_start", "index": i,
-                    "content_block": { "type": "thinking", "thinking": "" }
+                    "content_block": { "type": "thinking", "thinking": "", "signature": "" }
                 })
             } else {
                 serde_json::json!({
