@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::anthropic_sse::{anthropic_stop_reason, build_anthropic_sse};
+use crate::compat::CompatJson;
 use crate::routes::{ApiError, AppState};
 use crate::schema::{
     AnthropicContent, AnthropicMessage, AnthropicMessageResponse, AnthropicMessagesRequest,
@@ -23,7 +24,7 @@ use crate::sse::{OxilMetricsJson, next_request_id};
 /// Handles `POST /v1/messages` in JSON or Anthropic SSE streaming mode.
 pub(crate) async fn messages_handler(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<AnthropicMessagesRequest>,
+    CompatJson(req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
     let engine = state
         .engine
@@ -85,7 +86,7 @@ pub(crate) async fn messages_handler(
 /// Uses a fast lock-free character estimate so concurrent token-count probes never block
 /// active Metal generation on the single-threaded inference worker.
 pub(crate) async fn count_tokens_handler(
-    Json(req): Json<AnthropicMessagesRequest>,
+    CompatJson(req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
     let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
     let mut bytes = 0usize;

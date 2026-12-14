@@ -13,6 +13,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::compat::CompatJson;
 use crate::routes::{ApiError, AppState};
 use crate::schema::{
     AssistantMessageOut, ChatChoice, ChatChunkChoice, ChatChunkResponse, ChatCompletionRequest,
@@ -24,7 +25,7 @@ use crate::sse::{CancelOnDropSseStream, OxilMetricsJson, next_request_id, unix_t
 /// Handles `POST /v1/chat/completions` in JSON or SSE streaming mode.
 pub(crate) async fn chat_completions_handler(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<ChatCompletionRequest>,
+    CompatJson(req): CompatJson<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
     let engine = state
         .engine
