@@ -109,14 +109,7 @@ pub fn cmd_use(cfg: &ServerConfig, query: &str, no_restart: bool) -> Result<(), 
         let was_opencode_linked =
             configs::inspect_opencode(&cfg.base_url(), None).0 != "not connected";
         server::cmd_stop(cfg);
-        let reloaded = ServerConfig::from_env(
-            Some(cfg.host.clone()),
-            Some(cfg.port),
-            None,
-            None,
-            false,
-            false,
-        );
+        let reloaded = reload_config_for_use(cfg, is_draft);
         server::cmd_start(&reloaded, &[], false)?;
         if was_opencode_linked
             && let Ok(ep) = client::resolve_endpoint(&reloaded.host, reloaded.port)
@@ -223,7 +216,7 @@ pub fn cmd_pull(
         "Activated {role} = {display_path} (saved to {}).",
         user_config::config_path().display()
     );
-    if !is_draft && list_dflash_checkpoints().is_empty() {
+    if !is_draft && !saved.no_dflash.unwrap_or(false) && list_dflash_checkpoints().is_empty() {
         println!(
             "Tip: pull optional DFlash2 (~790 MB) for ~2x lossless decode: `oxil models pull dflash2`"
         );
@@ -396,6 +389,18 @@ fn format_caps(m: &CheckpointMeta) -> String {
     } else {
         tags.join(",")
     }
+}
+
+/// Reloads server config after `oxil models use` while preserving explicit CLI `--no-dflash`/`--no-mtp` flags.
+pub(crate) fn reload_config_for_use(cfg: &ServerConfig, is_draft: bool) -> ServerConfig {
+    ServerConfig::from_env(
+        Some(cfg.host.clone()),
+        Some(cfg.port),
+        None,
+        None,
+        !is_draft && cfg.no_dflash,
+        cfg.no_mtp,
+    )
 }
 
 /// Returns `true` when an `HTTP(S)_PROXY` is configured and `HF_HUB_DISABLE_XET` is unset,

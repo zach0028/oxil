@@ -27,7 +27,7 @@ pub struct ServerConfig {
     pub dflash_dir: Option<PathBuf>,
     /// Disable `DFlash2` auto-discovery.
     pub no_dflash: bool,
-    /// Disable bundled `MTP` speculative head (`--no-mtp`, saves ~1.58 GiB RAM in `DFlash2`-only mode).
+    /// Disable bundled `MTP` speculative head (`--no-mtp`, saves ~0.5-1.6 GiB RAM in `DFlash2`-only mode).
     pub no_mtp: bool,
     /// Live KV cache quantization mode (`tq4` or `bf16`).
     pub kv_quant: String,
@@ -82,18 +82,9 @@ impl ServerConfig {
             .or_else(|| env_str("OXIL_DFLASH_DIR").map(|s| expand_tilde(&s)))
             .or_else(|| saved.dflash_dir.map(|s| expand_tilde(&s)));
         let no_dflash = no_dflash
-            || env_str("OXIL_NO_DFLASH").as_deref() == Some("1")
-            || saved.no_dflash.unwrap_or(false);
+            || parse_env_bool("OXIL_NO_DFLASH").unwrap_or_else(|| saved.no_dflash.unwrap_or(false));
         let no_mtp = no_mtp
-            || match env_str("OXIL_NO_MTP")
-                .as_deref()
-                .map(str::to_ascii_lowercase)
-                .as_deref()
-            {
-                Some("1" | "true" | "yes" | "on") => true,
-                Some("0" | "false" | "no" | "off") => false,
-                _ => saved.no_mtp.unwrap_or(false),
-            };
+            || parse_env_bool("OXIL_NO_MTP").unwrap_or_else(|| saved.no_mtp.unwrap_or(false));
         let kv_quant = env_str("OXIL_KV_QUANT")
             .or(saved.kv_quant)
             .unwrap_or_else(|| "tq4".to_owned());
@@ -121,8 +112,8 @@ impl ServerConfig {
         let memory_ceiling_gib = env_str("OXIL_MEMORY_CEILING_GIB")
             .and_then(|s| s.parse().ok())
             .or(saved.memory_ceiling_gib);
-        let allow_local_media = env_str("OXIL_ALLOW_LOCAL_MEDIA").as_deref() == Some("1")
-            || saved.allow_local_media.unwrap_or(false);
+        let allow_local_media = parse_env_bool("OXIL_ALLOW_LOCAL_MEDIA")
+            .unwrap_or_else(|| saved.allow_local_media.unwrap_or(false));
         let default_reasoning = env_str("OXIL_DEFAULT_REASONING").or(saved.reasoning);
         let default_temperature = env_str("OXIL_DEFAULT_TEMPERATURE")
             .and_then(|s| s.parse().ok())
@@ -358,6 +349,16 @@ pub fn cmd_serve(cfg: &ServerConfig, extra_args: &[String]) -> Result<(), String
     let args = build_server_args(cfg, extra_args)?;
     let err = Command::new(&bin).args(&args).exec();
     Err(format!("failed to exec {}: {err}", bin.display()))
+}
+
+/// Parses a boolean environment variable (`1|true|yes|on` / `0|false|no|off`), trimming whitespace.
+pub(crate) fn parse_env_bool(key: &str) -> Option<bool> {
+    let raw = std::env::var(key).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 fn has_cli_flag(extra_args: &[String], flag: &str) -> bool {

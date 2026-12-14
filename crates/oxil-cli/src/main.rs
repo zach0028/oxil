@@ -64,7 +64,7 @@ struct CommonOpts {
     /// Disable `DFlash2` auto-discovery.
     #[arg(long)]
     no_dflash: bool,
-    /// Disable bundled `MTP` head (`--no-mtp`; enables `DFlash2`-only mode saving ~1.58 GiB RAM).
+    /// Disable bundled `MTP` head (`--no-mtp`; enables `DFlash2`-only mode saving ~0.5-1.6 GiB RAM).
     #[arg(long)]
     no_mtp: bool,
 }

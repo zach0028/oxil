@@ -98,7 +98,7 @@ pub fn cmd_doctor(cfg: &ServerConfig) -> Result<(), String> {
             sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".to_owned());
         print!("{}", render_memory_advisor(gib, &chip));
         println!(
-            "Configure interactively: `oxil setup` | PLE: `oxil config set ple_offload auto|ram|mmap` | DFlash2-only (-1.58 GiB): `oxil config set no_mtp true`\n"
+            "Configure interactively: `oxil setup` | PLE: `oxil config set ple_offload auto|ram|mmap` | DFlash2-only (-0.5..1.6 GiB): `oxil config set no_mtp true`\n"
         );
     }
 
@@ -279,22 +279,35 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
         .unwrap_or("qwen4");
-    let dflash_note = if cfg.no_dflash {
-        "DFlash2 disabled".to_owned()
-    } else if cfg.dflash_dir.is_some() || !dflash_models.is_empty() {
-        "DFlash2 ready".to_owned()
-    } else {
-        "no DFlash2 (optional: `oxil models pull dflash2`)".to_owned()
-    };
-    let mtp_note = if cfg.no_mtp {
-        " | MTP disabled (DFlash2-only, -1.58 GiB)"
-    } else {
-        ""
-    };
+    let dflash_present = cfg.dflash_dir.is_some() || !dflash_models.is_empty();
+    let spec_note = format_speculative_notes(cfg.no_dflash, dflash_present, cfg.no_mtp);
     CheckRow::ok(
         "Checkpoints",
-        format!("{total} Qwen4 model(s) (active: {active_name}) | {dflash_note}{mtp_note}"),
+        format!("{total} Qwen4 model(s) (active: {active_name}) | {spec_note}"),
     )
+}
+
+pub(crate) fn format_speculative_notes(
+    no_dflash: bool,
+    dflash_present: bool,
+    no_mtp: bool,
+) -> String {
+    let dflash_active = !no_dflash && dflash_present;
+    let dflash_note = if no_dflash {
+        "DFlash2 disabled"
+    } else if dflash_present {
+        "DFlash2 ready"
+    } else {
+        "no DFlash2 (optional: `oxil models pull dflash2`)"
+    };
+    let mtp_note = if !no_mtp {
+        ""
+    } else if dflash_active {
+        " | MTP disabled (DFlash2-only)"
+    } else {
+        " | MTP disabled (L=1, no speculative decoding)"
+    };
+    format!("{dflash_note}{mtp_note}")
 }
 
 fn check_ffmpeg() -> CheckRow {

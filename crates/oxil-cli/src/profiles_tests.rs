@@ -536,3 +536,69 @@ fn pull_disables_xet_behind_proxy_unless_explicitly_configured() {
     env.set("HF_HUB_DISABLE_XET", std::ffi::OsStr::new("0"));
     assert!(!models::should_disable_xet());
 }
+
+#[test]
+fn env_bool_overrides_saved_no_dflash_and_ignores_invalid_source() {
+    let _lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = std::env::temp_dir().join(format!("oxil_cli_envbool_{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let env = EnvGuard::new(
+        &["OXIL_CONFIG_PATH", "OXIL_NO_DFLASH", "OXIL_NO_MTP"],
+        Some(tmp.clone()),
+    );
+    env.set("OXIL_CONFIG_PATH", tmp.as_os_str());
+    env.remove("OXIL_NO_DFLASH");
+    env.remove("OXIL_NO_MTP");
+
+    assert!(user_config::cmd_set("no_dflash", "true").is_ok());
+    let srv_saved = ServerConfig::from_env(None, None, None, None, false, false);
+    assert!(srv_saved.no_dflash);
+
+    // Trimmed `0`/`false` env var overrides saved config=true.
+    env.set("OXIL_NO_DFLASH", std::ffi::OsStr::new(" false "));
+    let srv_off = ServerConfig::from_env(None, None, None, None, false, false);
+    assert!(!srv_off.no_dflash);
+    assert_eq!(user_config::src_bool("OXIL_NO_DFLASH", true), "env");
+
+    // Invalid env value falls back to config and reports SOURCE = config (not env).
+    env.set("OXIL_NO_MTP", std::ffi::OsStr::new("bogus"));
+    assert_eq!(user_config::src_bool("OXIL_NO_MTP", true), "config");
+    assert_eq!(user_config::src_bool("OXIL_NO_MTP", false), "default");
+
+    // `reload_config_for_use` preserves CLI --no-mtp and --no-dflash for base models,
+    // while clearing --no-dflash when switching to a DFlash2 drafter.
+    env.remove("OXIL_NO_DFLASH");
+    env.remove("OXIL_NO_MTP");
+    let mut cli_cfg = ServerConfig::from_env(None, None, None, None, true, true);
+    cli_cfg.no_dflash = true;
+    cli_cfg.no_mtp = true;
+    let base_reloaded = models::reload_config_for_use(&cli_cfg, false);
+    assert!(base_reloaded.no_mtp);
+    assert!(base_reloaded.no_dflash);
+    assert!(user_config::cmd_set("no_dflash", "false").is_ok());
+    let draft_reloaded = models::reload_config_for_use(&cli_cfg, true);
+    assert!(draft_reloaded.no_mtp);
+    assert!(!draft_reloaded.no_dflash);
+}
+
+#[test]
+fn doctor_speculative_notes_distinguish_dflash_only_from_l1() {
+    assert_eq!(
+        crate::doctor::format_speculative_notes(false, true, true),
+        "DFlash2 ready | MTP disabled (DFlash2-only)"
+    );
+    assert_eq!(
+        crate::doctor::format_speculative_notes(true, true, true),
+        "DFlash2 disabled | MTP disabled (L=1, no speculative decoding)"
+    );
+    assert_eq!(
+        crate::doctor::format_speculative_notes(false, false, true),
+        "no DFlash2 (optional: `oxil models pull dflash2`) | MTP disabled (L=1, no speculative decoding)"
+    );
+    assert_eq!(
+        crate::doctor::format_speculative_notes(false, true, false),
+        "DFlash2 ready"
+    );
+}
