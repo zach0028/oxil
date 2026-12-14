@@ -147,7 +147,11 @@ pub struct AnthropicContentBlock {
 #[derive(Debug, Deserialize)]
 pub struct AnthropicMediaSource {
     /// Source encoding kind (`"base64"` or `"url"`).
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub kind: String,
     /// MIME type such as `"image/png"`, `"image/jpeg"`, `"video/mp4"`.
     #[serde(default)]

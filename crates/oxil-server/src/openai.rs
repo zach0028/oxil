@@ -149,7 +149,7 @@ pub(crate) fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage
             }
             None => (String::new(), Vec::new()),
         };
-        let tool_calls = m
+        let mut tool_calls: Vec<ChatToolCall> = m
             .tool_calls
             .iter()
             .map(|tc| ChatToolCall {
@@ -158,6 +158,15 @@ pub(crate) fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage
                 arguments: tc.function.arguments.clone(),
             })
             .collect();
+        if tool_calls.is_empty()
+            && let Some(fc) = m.function_call.as_ref()
+        {
+            tool_calls.push(ChatToolCall {
+                id: String::new(),
+                name: fc.name.clone(),
+                arguments: fc.arguments.clone(),
+            });
+        }
         out.push(ChatMessage {
             role,
             content,

@@ -17,31 +17,46 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum OptionalNonNegUsize {
-    Pos(usize),
-    Neg(i64),
-}
-
 /// Deserializes `top_k`, mapping negative sentinels (`-1` used by vLLM/llama.cpp clients) to `Some(0)` (disabled).
 pub(crate) fn deserialize_optional_top_k<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    match Option::<OptionalNonNegUsize>::deserialize(deserializer)? {
-        None => Ok(None),
-        Some(OptionalNonNegUsize::Pos(k)) => Ok(Some(k)),
-        Some(OptionalNonNegUsize::Neg(k)) if k <= 0 => Ok(Some(0)),
-        Some(OptionalNonNegUsize::Neg(k)) => Ok(usize::try_from(k).ok()),
-    }
-}
+    struct TopKVisitor;
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum OptionalNonNegU64 {
-    Pos(u64),
-    Neg(i64),
+    impl<'de> serde::de::Visitor<'de> for TopKVisitor {
+        type Value = Option<usize>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an integer or null")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            if v <= 0 {
+                Ok(Some(0))
+            } else {
+                usize::try_from(v).map(Some).map_err(E::custom)
+            }
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            usize::try_from(v).map(Some).map_err(E::custom)
+        }
+    }
+
+    deserializer.deserialize_option(TopKVisitor)
 }
 
 /// Deserializes `seed`, treating negative sentinels (`-1` = random) as `None`.
@@ -49,12 +64,41 @@ pub(crate) fn deserialize_optional_seed<'de, D>(deserializer: D) -> Result<Optio
 where
     D: Deserializer<'de>,
 {
-    match Option::<OptionalNonNegU64>::deserialize(deserializer)? {
-        None => Ok(None),
-        Some(OptionalNonNegU64::Pos(s)) => Ok(Some(s)),
-        Some(OptionalNonNegU64::Neg(s)) if s < 0 => Ok(None),
-        Some(OptionalNonNegU64::Neg(s)) => Ok(u64::try_from(s).ok()),
+    struct SeedVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for SeedVisitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an integer or null")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            if v < 0 {
+                Ok(None)
+            } else {
+                u64::try_from(v).map(Some).map_err(E::custom)
+            }
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
     }
+
+    deserializer.deserialize_option(SeedVisitor)
 }
 
 /// Deserializes `tool_calls[].function.arguments` accepting string, JSON object/array, or `null`.
@@ -324,7 +368,7 @@ impl OpenAiReasoning {
 /// Single `OpenAI` chat message supporting string, multi-part content, and tool calls/results.
 #[derive(Debug, Deserialize)]
 pub struct OpenAiMessage {
-    /// Speaker role (`"system"`, `"developer"`, `"user"`, `"assistant"`, `"tool"`).
+    /// Speaker role (`"system"`, `"developer"`, `"user"`, `"assistant"`, `"tool"`, `"function"`).
     pub role: String,
     /// Text string or content-part array.
     #[serde(default)]
@@ -339,6 +383,9 @@ pub struct OpenAiMessage {
     /// Optional historical tool invocations on an assistant turn.
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tool_calls: Vec<OpenAiToolCallIn>,
+    /// Optional legacy `OpenAI` single `function_call` on an assistant turn.
+    #[serde(default)]
+    pub function_call: Option<OpenAiFunctionCallIn>,
     /// Optional tool call ID on a `role: "tool"` turn.
     #[serde(default)]
     pub tool_call_id: Option<String>,

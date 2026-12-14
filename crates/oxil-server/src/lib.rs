@@ -337,7 +337,7 @@ mod tests {
     -> Result<(), serde_json::Error> {
         use oxil_models::{ChatRole, ContentPart, MediaKind};
 
-        // 1. Negative top_k / seed sentinels + object tool arguments + legacy `function` role.
+        // 1. Negative top_k / seed sentinels + object tool arguments + legacy `function_call` & `function` role.
         let oa: ChatCompletionRequest = serde_json::from_str(
             r#"{
                 "top_k": -1,
@@ -347,6 +347,7 @@ mod tests {
                         "role": "assistant",
                         "tool_calls": [{"id": "c1", "function": {"name": "read", "arguments": {"path": "a.rs"}}}]
                     },
+                    {"role": "assistant", "function_call": {"name": "legacy_fn", "arguments": {"x": 1}}},
                     {"role": "function", "tool_call_id": "c1", "content": "ok"}
                 ]
             }"#,
@@ -360,8 +361,11 @@ mod tests {
         let converted = crate::openai::convert_messages(&oa.messages);
         assert!(converted.is_ok());
         if let Ok(msgs) = converted {
-            assert_eq!(msgs[1].role, ChatRole::Tool);
-            assert_eq!(msgs[1].content, "ok");
+            assert_eq!(msgs[1].tool_calls.len(), 1);
+            assert_eq!(msgs[1].tool_calls[0].name, "legacy_fn");
+            assert_eq!(msgs[1].tool_calls[0].arguments, r#"{"x":1}"#);
+            assert_eq!(msgs[2].role, ChatRole::Tool);
+            assert_eq!(msgs[2].content, "ok");
         }
 
         // Large u64 seed (> i64::MAX) and positive top_k stay exact.

@@ -92,6 +92,12 @@ pub(crate) async fn count_tokens_handler(
     let mut bytes = 0usize;
     for msg in &messages {
         bytes = bytes.saturating_add(msg.content.len() + 16);
+        for part in &msg.parts {
+            match part {
+                ContentPart::Text(t) => bytes = bytes.saturating_add(t.len()),
+                ContentPart::Media(_) => bytes = bytes.saturating_add(2_048),
+            }
+        }
         for tc in &msg.tool_calls {
             bytes = bytes.saturating_add(tc.name.len() + tc.arguments.len() + 16);
         }
@@ -198,7 +204,12 @@ fn extract_anthropic_media(
     }
     let raw = if src.kind == "base64" {
         src.data.as_deref().map(|d| {
-            let mime = src.media_type.as_deref().unwrap_or("image/png");
+            let default_mime = if kind == "video" {
+                "video/mp4"
+            } else {
+                "image/png"
+            };
+            let mime = src.media_type.as_deref().unwrap_or(default_mime);
             format!("data:{mime};base64,{d}")
         })
     } else {

@@ -350,16 +350,23 @@ async fn get_model_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<ModelSummary>, ApiError> {
-    let requested = id.trim_start_matches('/');
-    let models = collect_model_summaries(&state);
-    if let Some(found) = models
-        .into_iter()
-        .find(|m| m.id == requested || requested.rsplit('/').next() == Some(m.id.as_str()))
-    {
-        Ok(Json(found))
-    } else {
-        Err(ApiError(EngineError::ModelNotFound(requested.to_owned())))
+    let requested = id.trim_matches('/');
+    if requested.is_empty() {
+        return Err(ApiError(EngineError::ModelNotFound(String::new())));
     }
+    let mut models = collect_model_summaries(&state);
+    if let Some(exact) = models.iter().position(|m| m.id == requested) {
+        return Ok(Json(models.swap_remove(exact)));
+    }
+    if let Some((org, name)) = requested.split_once('/')
+        && !org.is_empty()
+        && !name.is_empty()
+        && !name.contains('/')
+        && let Some(found) = models.into_iter().find(|m| m.id == name)
+    {
+        return Ok(Json(found));
+    }
+    Err(ApiError(EngineError::ModelNotFound(requested.to_owned())))
 }
 
 #[cfg(test)]

@@ -235,3 +235,78 @@ fn emit_text_delta(
         }),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use oxil_engine::{FinishReason, GenerationEvent, InferenceMetrics, UsageStats};
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    use super::build_anthropic_sse;
+
+    #[tokio::test]
+    async fn anthropic_sse_emits_thinking_signature_delta_before_text() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(GenerationEvent::Delta {
+            content: String::new(),
+            reasoning: "step 1".to_owned(),
+        });
+        let _ = tx.send(GenerationEvent::Delta {
+            content: "answer".to_owned(),
+            reasoning: String::new(),
+        });
+        let _ = tx.send(GenerationEvent::Finished {
+            finish_reason: FinishReason::Stop,
+            usage: UsageStats {
+                prompt_tokens: 10,
+                cached_tokens: 0,
+                completion_tokens: 4,
+            },
+            metrics: InferenceMetrics::default(),
+        });
+        drop(tx);
+
+        let resp = build_anthropic_sse(
+            rx,
+            CancellationToken::new(),
+            "msg_1".to_owned(),
+            "qwen4".to_owned(),
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap_or_default();
+        let body = String::from_utf8_lossy(&bytes);
+        let events: Vec<serde_json::Value> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|raw| serde_json::from_str(raw).ok())
+            .collect();
+        let pos = |pred: &dyn Fn(&serde_json::Value) -> bool| events.iter().position(pred);
+        let p_start = pos(&|e| {
+            e["type"] == "content_block_start"
+                && e["content_block"]["type"] == "thinking"
+                && e["content_block"]["signature"] == ""
+        });
+        let p_think = pos(&|e| {
+            e["type"] == "content_block_delta"
+                && e["delta"]["type"] == "thinking_delta"
+                && e["delta"]["thinking"] == "step 1"
+        });
+        let p_sig = pos(&|e| {
+            e["type"] == "content_block_delta"
+                && e["delta"]["type"] == "signature_delta"
+                && e["delta"]["signature"] == ""
+        });
+        let p_stop = pos(&|e| e["type"] == "content_block_stop" && e["index"] == 0);
+        let p_text = pos(&|e| {
+            e["type"] == "content_block_delta"
+                && e["delta"]["type"] == "text_delta"
+                && e["delta"]["text"] == "answer"
+        });
+        assert!(p_start.is_some());
+        assert!(p_think > p_start);
+        assert!(p_sig > p_think);
+        assert!(p_stop > p_sig);
+        assert!(p_text > p_stop);
+    }
+}
