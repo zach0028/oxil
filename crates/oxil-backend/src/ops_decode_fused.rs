@@ -312,7 +312,7 @@ impl MlxBackend {
     }
 
     /// Exact FP32-accumulating Weight-Outer affine QMV for small batches (`1 <= L <= 8`,
-    /// `K % 512 == 0`, `bits in {2,3,4,5,6,8}`, `group_size in {32,64,128}`), preserving exact
+    /// `K % 256 == 0`, `bits in {2,3,4,5,6,8}`, `group_size in {32,64,128}`), preserving exact
     /// parity with `M = 1` `qmv_fast` while reading weights once across all `L` tokens.
     pub fn qmv_small_batch(
         &self,

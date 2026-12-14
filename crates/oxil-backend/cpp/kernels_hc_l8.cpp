@@ -143,7 +143,7 @@ const std::string kHcUpMixL8Src = R"(
   constexpr size_t ROW_U16B = size_t(R / 16), ROW_GROUPS = size_t(R / GS_U);
   constexpr uint SCALE_SHIFT = (GS_U == 128) ? 3u : ((GS_U == 64) ? 2u : 1u);
 
-  alignas(8) threadgroup T tg_acts[SEQ_L * R];
+  alignas(16) threadgroup T tg_acts[SEQ_L * R];
   const uint gy = threadgroup_position_in_grid.y;
   const uint sg = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
