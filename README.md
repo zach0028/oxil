@@ -152,7 +152,7 @@ Every optimization is gated against unquantized BF16 reference logits and offici
   </picture>
 </p>
 
-- **Tier 1 (`HotSessionPool` RAM)**: Retains up to 4 concurrent `OpenCode` sessions/sub-agents hot in RAM (auto-sized `10%` of system RAM, `[4..32] GiB`), parks sessions during title side-calls, keeps a 4-checkpoint rewind ring (`0` KV copy) for `< 1 ms` `Esc` recovery, and caches per-turn tokens (`10x` faster tokenization).
+- **Tier 1 (`HotSessionPool` RAM)**: Retains concurrent `OpenCode` sessions/sub-agents hot in RAM scaled by unified RAM tier (`1` slot / `1.5 GiB` on 24 GB, `2` slots / `2–3 GiB` on 32–36 GB, `3–4` slots / `4–32 GiB` on 48–512 GB), parks sessions during title side-calls, keeps a `3–4`-checkpoint rewind ring (`0` KV copy) for `< 1 ms` `Esc` recovery, and caches per-turn tokens (`10x` faster tokenization).
 - **Tier 2 (`HYPIC-Qwen4`)**: Composes `Gated DeltaNet` states algebraically (`M_full = M_seam @ M_body`) on long half-life heads, shifts Pre-RoPE QSA keys (`EPIC` `LegoLink` `w = 64` seam), and enforces fail-closed `DriftGuard`.
 - **Tier 3 (`NVMe SSD Store`)**: Streams `.safetensors` chunks asynchronously with zero-copy `mmap`, parallel `Blake3` checks, adaptive chunking, and strict `--ssd-max-gb` LRU eviction.
 - **Custom Metal Core**: `TurboQuant TQ4` (`Block-H64` Walsh-Hadamard + Lloyd-Max 4-bit, `6.20 MB / 1K` total KV + index), 2-stage `Quest-RoPE` Cauchy-Schwarz sparse attention, adaptive lossless `DFlash2` (`L = 8`) <-> `MTP` / `L = 1` switching, 64-bin GPU top-k logit pruning, and hand-written `HC L=8`, `GDN`, `Q6 lm_head`, and `MoE` Metal kernels.

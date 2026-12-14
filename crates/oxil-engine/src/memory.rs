@@ -9,7 +9,7 @@ use crate::EngineError;
 pub enum MemoryPressureLevel {
     /// Usage is safely below the soft threshold.
     Ok,
-    /// Usage crossed the soft watermark (default 85 %): evict idle cache and pause new admissions.
+    /// Usage crossed the soft watermark (default 85 %): actively reclaim caches without rejecting admissions.
     Soft,
     /// Usage crossed the hard watermark (default 95 %): reject new work immediately.
     Hard,

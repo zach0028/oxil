@@ -68,7 +68,12 @@ impl ServerConfig {
         no_mtp: bool,
     ) -> Self {
         let saved = user_config::load();
-        let env_str = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let env_str = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
         let host = host
             .or_else(|| env_str("OXIL_HOST"))
             .or(saved.host)

@@ -46,13 +46,14 @@ impl ServerDefaults {
         enable_thinking: Option<bool>,
         req_effort: Option<ReasoningEffort>,
     ) -> ReasoningEffort {
-        if enable_thinking.is_none()
-            && req_effort.is_none()
-            && let Some(default_effort) = self.reasoning_effort
-        {
-            return default_effort;
+        match (enable_thinking, req_effort) {
+            (None, None) => self.reasoning_effort.unwrap_or(ReasoningEffort::Off),
+            (Some(true), None) => self
+                .reasoning_effort
+                .filter(|&e| e != ReasoningEffort::Off)
+                .unwrap_or(ReasoningEffort::High),
+            _ => ReasoningEffort::resolve(enable_thinking, req_effort),
         }
-        ReasoningEffort::resolve(enable_thinking, req_effort)
     }
 
     /// Resolves `SamplingParams` using client overrides -> server defaults -> `Qwen4` official presets.

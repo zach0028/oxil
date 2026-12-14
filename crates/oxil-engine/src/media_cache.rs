@@ -124,22 +124,28 @@ pub(crate) fn prepare_multimodal_inputs(
         ))
     })?;
 
-    let mut expansions = Vec::with_capacity(media_list.len());
-    let mut visual_spans = Vec::new();
-    for item in &media_list {
+    // Pass 1: gather every `MediaCache` hit before any miss can invoke `guard_before_vision_load`
+    // (which may clear stale cache entries to make room for lazy `VisionTower` loading).
+    let mut resolved: Vec<Option<(MediaExpansion, Vec<VisualSpan>)>> = vec![None; media_list.len()];
+    let mut misses: Vec<(usize, [u8; 32], ProcessedMedia)> = Vec::new();
+    for (idx, item) in media_list.iter().enumerate() {
         let key = media_input_key(item);
-        if let Some((exp, spans)) = rt.media_cache.get(&key) {
-            expansions.push(exp);
-            visual_spans.extend(spans);
-            continue;
+        if let Some(hit) = rt.media_cache.get(&key) {
+            resolved[idx] = Some(hit);
+        } else {
+            let proc_media = match predecoded.remove(&key) {
+                Some(p) => p,
+                None => preprocess_media(item, &vision_cfg, &rt.media_cfg)?,
+            };
+            misses.push((idx, key, proc_media));
         }
-        let proc_media = match predecoded.remove(&key) {
-            Some(p) => p,
-            None => preprocess_media(item, &vision_cfg, &rt.media_cfg)?,
-        };
-        if !rt.model.vision_resident() {
-            guard_before_vision_load(rt)?;
-        }
+    }
+
+    // Pass 2: lazily load `Qwen4VisionTower` once (with projected OOM guard) and encode misses.
+    if !misses.is_empty() && !rt.model.vision_resident() {
+        guard_before_vision_load(rt)?;
+    }
+    for (idx, key, proc_media) in misses {
         let vt = rt.model.ensure_vision_loaded(&rt.backend, &rt.model_dir)?;
         rt.vision_resident.store(true, Ordering::Release);
         rt.gpu_active_bytes.store(
@@ -180,8 +186,14 @@ pub(crate) fn prepare_multimodal_inputs(
             frame_timestamps: proc_media.frame_timestamps,
         };
         rt.media_cache.insert(key, exp.clone(), item_spans.clone());
+        resolved[idx] = Some((exp, item_spans));
+    }
+
+    let mut expansions = Vec::with_capacity(media_list.len());
+    let mut visual_spans = Vec::new();
+    for (exp, spans) in resolved.into_iter().flatten() {
         expansions.push(exp);
-        visual_spans.extend(item_spans);
+        visual_spans.extend(spans);
     }
 
     let chunks = chunk_qwen4_chat_multimodal(

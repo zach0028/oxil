@@ -8,9 +8,7 @@ use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use oxil_engine::{ChatInferenceRequest, EngineError, FinishReason, GenerationEvent, UsageStats};
-use oxil_models::{
-    ChatMessage, ChatRole, ChatToolCall, ContentPart, MediaInput, MediaKind, ReasoningEffort,
-};
+use oxil_models::{ChatMessage, ChatRole, ChatToolCall, ContentPart, MediaInput, MediaKind};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -44,11 +42,8 @@ pub(crate) async fn chat_completions_handler(
     let cancel = CancellationToken::new();
 
     let messages = convert_messages(&req.messages)?;
-    let effort = state.defaults.resolve_effort(
-        req.effective_enable_thinking(),
-        req.effective_reasoning_effort()
-            .and_then(ReasoningEffort::from_label),
-    );
+    let (enable_thinking, req_effort) = req.resolve_reasoning_controls();
+    let effort = state.defaults.resolve_effort(enable_thinking, req_effort);
     let max_tokens = req.effective_max_tokens();
     let tools = if req.tool_choice.as_ref().and_then(Value::as_str) == Some("none") {
         Vec::new()

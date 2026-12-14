@@ -3,7 +3,7 @@
 //! active Soft/Hard memory reclamation, lazy vision lifecycle, and structured telemetry.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,7 +19,8 @@ use crate::media_cache::{prepare_multimodal_inputs, run_multimodal_prefill};
 use crate::media_predecode::predecode_uncached_media;
 use crate::memory::{MemoryGuard, MemoryPressureLevel, current_phys_footprint};
 use crate::reclaim::{
-    evict_vision_if_tight_after_encode, finish_turn_housekeeping, reclaim_memory,
+    evict_vision_if_tight_after_encode, finish_turn_housekeeping, measure_and_publish,
+    reclaim_memory,
 };
 use crate::runtime::{InitResult, WorkerJoinGuard, WorkerRuntime, WorkerShared, init_runtime};
 use crate::sampler::TokenSampler;
@@ -47,11 +48,23 @@ enum WorkerCmd {
     },
 }
 
-struct BusyGuard(Arc<AtomicBool>);
+struct QueueGuard {
+    queued_chats: Arc<AtomicUsize>,
+    released: bool,
+}
 
-impl Drop for BusyGuard {
+impl QueueGuard {
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.queued_chats.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for QueueGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.release();
     }
 }
 
@@ -67,7 +80,7 @@ pub struct InferenceEngine {
     memory_guard: MemoryGuard,
     gpu_active_bytes: Arc<AtomicU64>,
     vision_resident: Arc<AtomicBool>,
-    worker_busy: Arc<AtomicBool>,
+    queued_chats: Arc<AtomicUsize>,
     reclaim_pending: Arc<AtomicBool>,
     _worker: Arc<WorkerJoinGuard>,
 }
@@ -81,13 +94,13 @@ impl InferenceEngine {
             std::sync::mpsc::sync_channel::<Result<InitResult, EngineError>>(1);
         let gpu_active_bytes = Arc::new(AtomicU64::new(0));
         let vision_resident = Arc::new(AtomicBool::new(false));
-        let worker_busy = Arc::new(AtomicBool::new(false));
+        let queued_chats = Arc::new(AtomicUsize::new(0));
         let reclaim_pending = Arc::new(AtomicBool::new(false));
         let cached_visual_keys = Arc::new(Mutex::new(HashSet::new()));
         let shared = WorkerShared {
             gpu_active_bytes: Arc::clone(&gpu_active_bytes),
             vision_resident: Arc::clone(&vision_resident),
-            worker_busy: Arc::clone(&worker_busy),
+            queued_chats: Arc::clone(&queued_chats),
             reclaim_pending: Arc::clone(&reclaim_pending),
             cached_visual_keys: Arc::clone(&cached_visual_keys),
         };
@@ -120,7 +133,7 @@ impl InferenceEngine {
             memory_guard: guard_clone,
             gpu_active_bytes,
             vision_resident,
-            worker_busy,
+            queued_chats,
             reclaim_pending,
             _worker: Arc::new(WorkerJoinGuard {
                 handle: Some(handle),
@@ -185,7 +198,7 @@ impl InferenceEngine {
                 Ok(())
             }
             MemoryPressureLevel::Hard => {
-                if self.worker_busy.load(Ordering::Acquire) {
+                if self.queued_chats.load(Ordering::Acquire) > 0 {
                     self.reclaim_pending.store(true, Ordering::Release);
                     return self.memory_guard.check_admission(gpu, phys);
                 }
@@ -228,14 +241,20 @@ impl InferenceEngine {
         self.memory_guard.check_admission(gpu, phys)?;
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        self.tx
+        self.queued_chats.fetch_add(1, Ordering::AcqRel);
+        if self
+            .tx
             .send(WorkerCmd::Chat(Box::new(WorkerJob {
                 req,
                 submitted_at,
                 predecoded_media,
                 events_tx,
             })))
-            .map_err(|_| EngineError::Cancelled(RequestId(0)))?;
+            .is_err()
+        {
+            self.queued_chats.fetch_sub(1, Ordering::AcqRel);
+            return Err(EngineError::Cancelled(RequestId(0)));
+        }
         Ok(events_rx)
     }
 }
@@ -261,17 +280,35 @@ fn worker_main(
     while let Some(cmd) = cmd_rx.blocking_recv() {
         match cmd {
             WorkerCmd::Reclaim { hard, reply } => {
-                let stats = reclaim_memory(&mut rt, hard, false);
+                if reply.is_closed() {
+                    let (gpu, phys) = measure_and_publish(&rt);
+                    if rt.memory_guard.evaluate(gpu, phys) == MemoryPressureLevel::Ok {
+                        continue;
+                    }
+                }
+                let stats = reclaim_memory(&mut rt, hard, false, 0);
                 let _ = reply.send((stats.gpu_after, stats.phys_after));
             }
             WorkerCmd::Chat(mut job) => {
-                rt.worker_busy.store(true, Ordering::Release);
-                let _busy = BusyGuard(Arc::clone(&rt.worker_busy));
+                let mut queue_guard = QueueGuard {
+                    queued_chats: Arc::clone(&rt.queued_chats),
+                    released: false,
+                };
                 let mut turn_had_media = false;
-                if let Err(err) = execute_chat_job(&mut rt, &mut job, &mut turn_had_media) {
+                let mut housekeeping_done = false;
+                if let Err(err) = execute_chat_job(
+                    &mut rt,
+                    &mut job,
+                    &mut turn_had_media,
+                    &mut housekeeping_done,
+                    &mut queue_guard,
+                ) {
+                    if !housekeeping_done {
+                        finish_turn_housekeeping(&mut rt, turn_had_media, false);
+                    }
+                    queue_guard.release();
                     let _ = job.events_tx.send(GenerationEvent::Error(err));
                 }
-                finish_turn_housekeeping(&mut rt, turn_had_media);
             }
         }
     }
@@ -283,6 +320,8 @@ fn execute_chat_job(
     rt: &mut WorkerRuntime,
     job: &mut WorkerJob,
     turn_had_media: &mut bool,
+    housekeeping_done: &mut bool,
+    queue_guard: &mut QueueGuard,
 ) -> Result<(), EngineError> {
     let (req, tx) = (&job.req, &job.events_tx);
     if req.cancel.is_cancelled() {
@@ -294,8 +333,9 @@ fn execute_chat_job(
     let has_req_media = !collect_message_media(&req.messages).is_empty();
     let (gpu_now, phys_now) = (rt.backend.memory_stats().active, current_phys_footprint());
     let pre_level = rt.memory_guard.evaluate(gpu_now, phys_now);
-    if rt.reclaim_pending.swap(false, Ordering::AcqRel) || pre_level != MemoryPressureLevel::Ok {
-        let _ = reclaim_memory(rt, pre_level == MemoryPressureLevel::Hard, has_req_media);
+    let pending = rt.reclaim_pending.swap(false, Ordering::AcqRel);
+    if pending || pre_level != MemoryPressureLevel::Ok {
+        let _ = reclaim_memory(rt, pre_level == MemoryPressureLevel::Hard, has_req_media, 0);
     }
 
     let (phys_before, gpu_before) = (
@@ -481,13 +521,22 @@ fn execute_chat_job(
         return Err(EngineError::Cancelled(req.id));
     }
 
-    let _ = tx.send(TelemetrySink::build_finished_event(
+    let finished_ev = TelemetrySink::build_finished_event(
         cache_summary,
         ttft_ms,
         decode_secs,
         emitter.completion_tokens,
         mtp_stats.as_ref(),
         finish_reason,
-    ));
+    );
+
+    // Complete post-turn housekeeping (SSD drain, idle vision eviction, pressure reclaim, and
+    // `gpu_active_bytes` publish) BEFORE signalling stream completion so back-to-back clients
+    // and immediate `/health` probes never observe stale residency or race against `queued_chats`.
+    finish_turn_housekeeping(rt, *turn_had_media, true);
+    *housekeeping_done = true;
+    queue_guard.release();
+
+    let _ = tx.send(finished_ev);
     Ok(())
 }

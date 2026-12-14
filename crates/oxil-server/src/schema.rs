@@ -1,6 +1,7 @@
 //! Wire DTO schemas for `OpenAI` `/v1/chat/completions` and Anthropic `/v1/messages`
 //! including full function / tool calling (`tools`, `tool_calls`, `tool_use`, `tool_result`).
 
+use oxil_models::ReasoningEffort;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -84,40 +85,45 @@ impl ChatCompletionRequest {
             .unwrap_or(16_384)
     }
 
-    /// Resolves `enable_thinking` across top-level, `chat_template_kwargs`, `reasoning`, `thinking`, and `extra_body`.
+    /// Resolves `(enable_thinking, reasoning_effort)` using strict tier precedence:
+    /// top-level > `chat_template_kwargs` > `reasoning` > `thinking` > `extra_body`.
+    ///
+    /// Resolving both controls within the first matching tier guarantees a lower-priority field
+    /// can never invert or override a higher-priority setting, and empty/unrecognized labels
+    /// never shadow a valid lower-priority control.
     #[must_use]
-    pub fn effective_enable_thinking(&self) -> Option<bool> {
-        self.enable_thinking
+    pub fn resolve_reasoning_controls(&self) -> (Option<bool>, Option<ReasoningEffort>) {
+        tier_controls(self.enable_thinking, self.reasoning_effort.as_deref())
             .or_else(|| {
                 self.chat_template_kwargs
                     .as_ref()
-                    .and_then(ChatTemplateKwargs::effective_enable_thinking)
+                    .and_then(ChatTemplateKwargs::controls)
             })
-            .or_else(|| self.reasoning.as_ref().and_then(OpenAiReasoning::enabled))
-            .or_else(|| self.thinking.as_ref().and_then(OpenAiThinking::enabled))
+            .or_else(|| self.reasoning.as_ref().and_then(OpenAiReasoning::controls))
+            .or_else(|| {
+                self.thinking
+                    .as_ref()
+                    .and_then(OpenAiThinking::enabled)
+                    .map(|b| (Some(b), None))
+            })
             .or_else(|| {
                 self.extra_body
                     .as_ref()
-                    .and_then(ChatExtraBody::effective_enable_thinking)
+                    .and_then(ChatExtraBody::resolve_reasoning_controls)
             })
+            .unwrap_or((None, None))
     }
+}
 
-    /// Resolves `reasoning_effort` across top-level, `chat_template_kwargs`, `reasoning`, and `extra_body`.
-    #[must_use]
-    pub fn effective_reasoning_effort(&self) -> Option<&str> {
-        self.reasoning_effort
-            .as_deref()
-            .or_else(|| {
-                self.chat_template_kwargs
-                    .as_ref()
-                    .and_then(|k| k.reasoning_effort.as_deref())
-            })
-            .or_else(|| self.reasoning.as_ref().and_then(OpenAiReasoning::effort))
-            .or_else(|| {
-                self.extra_body
-                    .as_ref()
-                    .and_then(ChatExtraBody::effective_reasoning_effort)
-            })
+fn tier_controls(
+    toggle: Option<bool>,
+    raw_effort: Option<&str>,
+) -> Option<(Option<bool>, Option<ReasoningEffort>)> {
+    let effort = raw_effort.and_then(ReasoningEffort::from_label);
+    if toggle.is_some() || effort.is_some() {
+        Some((toggle, effort))
+    } else {
+        None
     }
 }
 
@@ -127,21 +133,20 @@ pub struct ChatTemplateKwargs {
     /// Optional boolean thinking toggle (`chat_template_kwargs.enable_thinking`).
     #[serde(default)]
     pub enable_thinking: Option<bool>,
-    /// Optional alternate boolean toggle (`chat_template_kwargs.thinking`).
+    /// Optional alternate thinking control (`chat_template_kwargs.thinking`: bool or object).
     #[serde(default)]
-    pub thinking: Option<bool>,
+    pub thinking: Option<OpenAiThinking>,
     /// Optional reasoning effort (`chat_template_kwargs.reasoning_effort`).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
 }
 
 impl ChatTemplateKwargs {
-    const fn effective_enable_thinking(&self) -> Option<bool> {
-        if self.enable_thinking.is_some() {
-            self.enable_thinking
-        } else {
-            self.thinking
-        }
+    fn controls(&self) -> Option<(Option<bool>, Option<ReasoningEffort>)> {
+        let toggle = self
+            .enable_thinking
+            .or_else(|| self.thinking.as_ref().and_then(OpenAiThinking::enabled));
+        tier_controls(toggle, self.reasoning_effort.as_deref())
     }
 }
 
@@ -154,7 +159,11 @@ pub enum OpenAiThinking {
     /// Structured object (`"thinking": {"type": "enabled" | "adaptive" | "disabled", "budget_tokens": ...}`).
     Obj {
         /// Mode label (`"enabled"`, `"adaptive"`, `"disabled"`).
-        #[serde(rename = "type", default)]
+        #[serde(
+            rename = "type",
+            default,
+            deserialize_with = "deserialize_null_default"
+        )]
         kind: String,
         /// Optional token budget (`Some(0)` disables thinking).
         #[serde(default)]
@@ -204,26 +213,20 @@ pub struct ChatExtraBody {
 }
 
 impl ChatExtraBody {
-    fn effective_enable_thinking(&self) -> Option<bool> {
-        self.enable_thinking
+    fn resolve_reasoning_controls(&self) -> Option<(Option<bool>, Option<ReasoningEffort>)> {
+        tier_controls(self.enable_thinking, self.reasoning_effort.as_deref())
             .or_else(|| {
                 self.chat_template_kwargs
                     .as_ref()
-                    .and_then(ChatTemplateKwargs::effective_enable_thinking)
+                    .and_then(ChatTemplateKwargs::controls)
             })
-            .or_else(|| self.reasoning.as_ref().and_then(OpenAiReasoning::enabled))
-            .or_else(|| self.thinking.as_ref().and_then(OpenAiThinking::enabled))
-    }
-
-    fn effective_reasoning_effort(&self) -> Option<&str> {
-        self.reasoning_effort
-            .as_deref()
+            .or_else(|| self.reasoning.as_ref().and_then(OpenAiReasoning::controls))
             .or_else(|| {
-                self.chat_template_kwargs
+                self.thinking
                     .as_ref()
-                    .and_then(|k| k.reasoning_effort.as_deref())
+                    .and_then(OpenAiThinking::enabled)
+                    .map(|b| (Some(b), None))
             })
-            .or_else(|| self.reasoning.as_ref().and_then(OpenAiReasoning::effort))
     }
 }
 
@@ -235,7 +238,7 @@ pub enum OpenAiReasoning {
     Enabled(bool),
     /// Effort label (`"reasoning": "high"`).
     Effort(String),
-    /// Structured object (`"reasoning": {"effort": "high", "enabled": true}`).
+    /// Structured object (`"reasoning": {"effort": "high", "enabled": true, "max_tokens": 4096}`).
     Obj {
         /// Optional effort label (`"off"`, `"low"`, `"minimal"`, `"medium"`, `"high"`, `"xhigh"`).
         #[serde(default)]
@@ -243,27 +246,25 @@ pub enum OpenAiReasoning {
         /// Optional boolean thinking toggle.
         #[serde(default)]
         enabled: Option<bool>,
+        /// Optional OpenRouter reasoning token budget (`0` disables, `> 0` enables).
+        #[serde(default)]
+        max_tokens: Option<usize>,
     },
 }
 
 impl OpenAiReasoning {
-    /// Extracts an explicit reasoning effort label, if present.
-    #[must_use]
-    pub fn effort(&self) -> Option<&str> {
+    fn controls(&self) -> Option<(Option<bool>, Option<ReasoningEffort>)> {
         match self {
-            Self::Effort(s) => Some(s.as_str()),
-            Self::Obj { effort, .. } => effort.as_deref(),
-            Self::Enabled(_) => None,
-        }
-    }
-
-    /// Extracts an explicit boolean thinking toggle, if present.
-    #[must_use]
-    pub const fn enabled(&self) -> Option<bool> {
-        match self {
-            Self::Enabled(b) => Some(*b),
-            Self::Obj { enabled, .. } => *enabled,
-            Self::Effort(_) => None,
+            Self::Enabled(b) => Some((Some(*b), None)),
+            Self::Effort(s) => tier_controls(None, Some(s.as_str())),
+            Self::Obj {
+                effort,
+                enabled,
+                max_tokens,
+            } => {
+                let toggle = (*enabled).or_else(|| max_tokens.map(|n| n > 0));
+                tier_controls(toggle, effort.as_deref())
+            }
         }
     }
 }

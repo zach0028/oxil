@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -24,7 +24,7 @@ use crate::types::{EngineConfig, EngineError, LoadedModelInfo};
 pub(crate) struct WorkerShared {
     pub(crate) gpu_active_bytes: Arc<AtomicU64>,
     pub(crate) vision_resident: Arc<AtomicBool>,
-    pub(crate) worker_busy: Arc<AtomicBool>,
+    pub(crate) queued_chats: Arc<AtomicUsize>,
     pub(crate) reclaim_pending: Arc<AtomicBool>,
     pub(crate) cached_visual_keys: Arc<Mutex<HashSet<[u8; 32]>>>,
 }
@@ -52,7 +52,7 @@ pub(crate) struct WorkerRuntime {
     pub(crate) text_turns_since_vision: usize,
     pub(crate) gpu_active_bytes: Arc<AtomicU64>,
     pub(crate) vision_resident: Arc<AtomicBool>,
-    pub(crate) worker_busy: Arc<AtomicBool>,
+    pub(crate) queued_chats: Arc<AtomicUsize>,
     pub(crate) reclaim_pending: Arc<AtomicBool>,
 }
 
@@ -193,7 +193,7 @@ pub(crate) fn init_runtime(
         text_turns_since_vision: 0,
         gpu_active_bytes: shared.gpu_active_bytes,
         vision_resident: shared.vision_resident,
-        worker_busy: shared.worker_busy,
+        queued_chats: shared.queued_chats,
         reclaim_pending: shared.reclaim_pending,
     };
     Ok((runtime, InitResult { info, vision_cfg }))

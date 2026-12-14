@@ -148,11 +148,8 @@ mod tests {
         let defs = ServerDefaults::default();
         let resolve = |json: &str| -> Result<ReasoningEffort, serde_json::Error> {
             let req: ChatCompletionRequest = serde_json::from_str(json)?;
-            Ok(defs.resolve_effort(
-                req.effective_enable_thinking(),
-                req.effective_reasoning_effort()
-                    .and_then(ReasoningEffort::from_label),
-            ))
+            let (toggle, effort) = req.resolve_reasoning_controls();
+            Ok(defs.resolve_effort(toggle, effort))
         };
 
         // `pi-ai` / vLLM / SGLang style: chat_template_kwargs.reasoning_effort
@@ -174,14 +171,38 @@ mod tests {
             )?,
             ReasoningEffort::Off
         );
-        // Top-level reasoning_effort takes precedence over chat_template_kwargs.
+        assert_eq!(
+            resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"thinking":{"type":"enabled"}}}"#
+            )?,
+            ReasoningEffort::High
+        );
+        // Strict tier precedence: higher tier wins and cannot be inverted by a lower tier!
         assert_eq!(
             resolve(
                 r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low","chat_template_kwargs":{"reasoning_effort":"high"}}"#
             )?,
             ReasoningEffort::Low
         );
-        // OpenRouter / Responses-style `reasoning` object and boolean.
+        assert_eq!(
+            resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":false}}"#
+            )?,
+            ReasoningEffort::High
+        );
+        assert_eq!(
+            resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"enable_thinking":true,"chat_template_kwargs":{"reasoning_effort":"off"}}"#
+            )?,
+            ReasoningEffort::High
+        );
+        assert_eq!(
+            resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"","chat_template_kwargs":{"reasoning_effort":"high"}}"#
+            )?,
+            ReasoningEffort::High
+        );
+        // OpenRouter / Responses-style `reasoning` object (effort, enabled, max_tokens) and boolean.
         assert_eq!(
             resolve(
                 r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"reasoning":{"effort":"minimal"}}"#
@@ -196,11 +217,23 @@ mod tests {
         );
         assert_eq!(
             resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"reasoning":{"max_tokens":4096}}"#
+            )?,
+            ReasoningEffort::High
+        );
+        assert_eq!(
+            resolve(
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"reasoning":{"max_tokens":0}}"#
+            )?,
+            ReasoningEffort::Off
+        );
+        assert_eq!(
+            resolve(
                 r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"reasoning":true}"#
             )?,
             ReasoningEffort::High
         );
-        // Anthropic-style `thinking` forwarded on OpenAI route + unflattened `extra_body` fallback.
+        // Anthropic-style `thinking` (including null `type`) + unflattened `extra_body` fallback.
         assert_eq!(
             resolve(
                 r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":4096}}"#
@@ -209,7 +242,7 @@ mod tests {
         );
         assert_eq!(
             resolve(
-                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":0}}"#
+                r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"thinking":{"type":null,"budget_tokens":0}}"#
             )?,
             ReasoningEffort::Off
         );
@@ -218,6 +251,15 @@ mod tests {
                 r#"{"model":"qwen4","messages":[{"role":"user","content":"hi"}],"extra_body":{"chat_template_kwargs":{"reasoning_effort":"high"}}}"#
             )?,
             ReasoningEffort::High
+        );
+        // Boolean-only `enable_thinking: true` preserves non-Off server default effort (e.g. XHigh).
+        let xhigh_defs = ServerDefaults {
+            reasoning_effort: Some(ReasoningEffort::XHigh),
+            ..ServerDefaults::default()
+        };
+        assert_eq!(
+            xhigh_defs.resolve_effort(Some(true), None),
+            ReasoningEffort::XHigh
         );
         Ok(())
     }

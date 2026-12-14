@@ -38,11 +38,29 @@ impl ReclaimStats {
     }
 }
 
-fn measure_and_publish(rt: &WorkerRuntime) -> (ByteBudget, ByteBudget) {
+pub(crate) fn measure_and_publish(rt: &WorkerRuntime) -> (ByteBudget, ByteBudget) {
     let gpu = rt.backend.memory_stats().active;
     let phys = current_phys_footprint();
     rt.gpu_active_bytes.store(gpu.as_bytes(), Ordering::Relaxed);
     (gpu, phys)
+}
+
+fn eval_with_headroom(
+    rt: &WorkerRuntime,
+    gpu: ByteBudget,
+    phys: ByteBudget,
+    headroom_bytes: u64,
+) -> MemoryPressureLevel {
+    if headroom_bytes == 0 {
+        rt.memory_guard.evaluate(gpu, phys)
+    } else {
+        let projected = ByteBudget(
+            gpu.as_bytes()
+                .max(phys.as_bytes())
+                .saturating_add(headroom_bytes),
+        );
+        rt.memory_guard.evaluate(projected, projected)
+    }
 }
 
 fn finish_reclaim(rt: &WorkerRuntime, hard: bool, mut stats: ReclaimStats) -> ReclaimStats {
@@ -66,40 +84,51 @@ fn finish_reclaim(rt: &WorkerRuntime, hard: bool, mut stats: ReclaimStats) -> Re
 }
 
 /// Runs tiered memory reclamation in ascending disruption order, stopping as soon as
-/// `max(gpu_active, phys_footprint)` drops below the soft watermark (`< 85%`).
+/// `max(gpu_active, phys_footprint) + headroom_bytes` drops below the soft watermark (`< 85%`).
 ///
 /// Order:
-/// 1. Drain completed `NVMe` shards + evict RAM-resident `HYPIC` chunks (`preserve SSD matcher`).
-/// 2. Clear cached `ViT` visual spans (`MediaCache`) when `!preserve_vision || hard`.
+/// 0. Drain completed `NVMe` write handles + flush MLX Metal allocator cache (`0` eviction loss);
+///    exit immediately if already `Ok` so warm caches are never wiped unnecessarily.
+/// 1. Evict RAM-resident `HYPIC` chunks (`preserve SSD matcher` when tiered).
+/// 2. Clear cached `ViT` visual spans (`MediaCache`) when `!preserve_vision`.
 /// 3. Evict lazily loaded `Qwen4VisionTower` (`~893 MB`) when `!preserve_vision` and not `Eager`.
 /// 4. Trim unshared rewind checkpoints (`~72 MiB` each) while keeping `HotLive` intact.
 /// 5. Evict older LRU `HotSession` slots while preserving the MRU active conversation.
-/// 6. Flush MLX Metal cache allocator.
-/// 7. (`hard` only) Last-resort eviction of the final MRU slot if still at `Hard` (`>= 95%`).
+/// 6. (`hard` only) Last-resort eviction of the final MRU slot if projected usage is still `Hard`.
 pub(crate) fn reclaim_memory(
     rt: &mut WorkerRuntime,
     hard: bool,
     preserve_vision: bool,
+    headroom_bytes: u64,
 ) -> ReclaimStats {
     let mut stats = ReclaimStats::default();
     let is_ok = |rt: &WorkerRuntime| {
         let (gpu, phys) = measure_and_publish(rt);
-        rt.memory_guard.evaluate(gpu, phys) == MemoryPressureLevel::Ok
+        eval_with_headroom(rt, gpu, phys, headroom_bytes) == MemoryPressureLevel::Ok
     };
 
-    // Step 1: drain completed SSD writes and evict RAM-tier HYPIC chunks.
+    // Step 0: drain completed SSD handles & flush MLX Metal cache before dropping any live cache.
+    let drained_ssd = rt.store.drain_completed_ssd_writes();
+    stats.hypic_entries_dropped = drained_ssd;
+    rt.backend.clear_cache();
+    if is_ok(rt) {
+        return finish_reclaim(rt, hard, stats);
+    }
+
+    // Step 1: evict RAM-tier HYPIC chunks (retaining SSD matcher index when tiered).
     let hypic_before = rt.store.total_bytes();
-    stats.hypic_entries_dropped = rt.store.evict_ram_for_pressure();
+    let dropped_hypic = rt.store.evict_ram_for_pressure();
+    stats.hypic_entries_dropped += dropped_hypic;
     stats.hypic_ram_freed_bytes = hypic_before.saturating_sub(rt.store.total_bytes());
-    if stats.hypic_entries_dropped > 0 || stats.hypic_ram_freed_bytes > 0 {
+    if dropped_hypic > 0 || stats.hypic_ram_freed_bytes > 0 {
         rt.backend.clear_cache();
         if is_ok(rt) {
             return finish_reclaim(rt, hard, stats);
         }
     }
 
-    // Step 2: drop encoded visual embeddings (preserves active multimodal prefill when requested).
-    if !preserve_vision || hard {
+    // Step 2: drop encoded visual embeddings unless an active multimodal request needs them.
+    if !preserve_vision {
         stats.media_entries_cleared = rt.media_cache.clear();
         if stats.media_entries_cleared > 0 {
             rt.backend.clear_cache();
@@ -140,20 +169,18 @@ pub(crate) fn reclaim_memory(
         }
     }
 
-    // Step 6: flush MLX Metal cache allocator even if previous steps found nothing to drop.
-    rt.backend.clear_cache();
+    // Step 6: Hard-only last resort — drop the final hot slot if projected usage is still >= Hard.
     let (gpu, phys) = measure_and_publish(rt);
-
-    // Step 7: Hard-only last resort — drop the final hot slot if still >= Hard (>= 95%).
-    if hard && rt.memory_guard.evaluate(gpu, phys) == MemoryPressureLevel::Hard {
-        if rt.vision_mode != Some(ResolvedVisionMode::Eager)
+    if hard && eval_with_headroom(rt, gpu, phys, headroom_bytes) == MemoryPressureLevel::Hard {
+        if !preserve_vision
+            && rt.vision_mode != Some(ResolvedVisionMode::Eager)
             && rt.model.evict_vision_tower(&rt.backend)
         {
             rt.vision_resident.store(false, Ordering::Release);
             rt.text_turns_since_vision = 0;
             stats.vision_evicted = true;
             let (gpu2, phys2) = measure_and_publish(rt);
-            if rt.memory_guard.evaluate(gpu2, phys2) != MemoryPressureLevel::Hard {
+            if eval_with_headroom(rt, gpu2, phys2, headroom_bytes) != MemoryPressureLevel::Hard {
                 return finish_reclaim(rt, hard, stats);
             }
         }
@@ -167,25 +194,17 @@ pub(crate) fn reclaim_memory(
 }
 
 /// Ensures there is enough unified-memory headroom to load `Qwen4VisionTower` (`~940 MiB`)
-/// without tripping macOS Jetsam; reclaims caches first if needed.
+/// without tripping macOS Jetsam; reclaims caches against projected (`observed + ViT`) memory.
 pub(crate) fn guard_before_vision_load(rt: &mut WorkerRuntime) -> Result<(), EngineError> {
     let ceiling = rt.memory_guard.ceiling().as_bytes();
     if ceiling == 0 {
         return Ok(());
     }
     let (gpu, phys) = measure_and_publish(rt);
-    let projected = gpu
-        .as_bytes()
-        .max(phys.as_bytes())
-        .saturating_add(VISION_TOWER_EST_BYTES);
-    if rt
-        .memory_guard
-        .evaluate(ByteBudget(projected), ByteBudget(projected))
-        == MemoryPressureLevel::Ok
-    {
+    if eval_with_headroom(rt, gpu, phys, VISION_TOWER_EST_BYTES) == MemoryPressureLevel::Ok {
         return Ok(());
     }
-    let stats = reclaim_memory(rt, true, false);
+    let stats = reclaim_memory(rt, true, false, VISION_TOWER_EST_BYTES);
     let observed_after = stats.gpu_after.as_bytes().max(stats.phys_after.as_bytes());
     let projected_after = observed_after.saturating_add(VISION_TOWER_EST_BYTES);
     if projected_after > ceiling {
@@ -218,12 +237,17 @@ pub(crate) fn evict_vision_if_tight_after_encode(rt: &mut WorkerRuntime) {
 }
 
 /// Updates post-turn idle vision eviction counter and releases stale GPU memory / NVMe handles.
-pub(crate) fn finish_turn_housekeeping(rt: &mut WorkerRuntime, turn_had_media: bool) {
-    rt.store.drain_completed_ssd_writes();
+pub(crate) fn finish_turn_housekeeping(
+    rt: &mut WorkerRuntime,
+    turn_had_media: bool,
+    turn_completed: bool,
+) {
+    let _ = rt.store.drain_completed_ssd_writes();
 
     if turn_had_media {
         rt.text_turns_since_vision = 0;
-    } else if rt.model.vision_resident()
+    } else if turn_completed
+        && rt.model.vision_resident()
         && rt.vision_mode != Some(ResolvedVisionMode::Eager)
         && let Some(limit) = rt.vision_idle_turns
     {
@@ -241,9 +265,9 @@ pub(crate) fn finish_turn_housekeeping(rt: &mut WorkerRuntime, turn_had_media: b
     rt.backend.clear_cache();
     let (gpu, phys) = measure_and_publish(rt);
     let level = rt.memory_guard.evaluate(gpu, phys);
-    let pending = rt.reclaim_pending.swap(false, Ordering::AcqRel);
-    if pending || level != MemoryPressureLevel::Ok {
-        let _ = reclaim_memory(rt, level == MemoryPressureLevel::Hard, false);
+    let _ = rt.reclaim_pending.swap(false, Ordering::AcqRel);
+    if level != MemoryPressureLevel::Ok {
+        let _ = reclaim_memory(rt, level == MemoryPressureLevel::Hard, false, 0);
     }
 }
 
