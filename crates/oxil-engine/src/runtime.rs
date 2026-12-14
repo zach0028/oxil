@@ -72,6 +72,7 @@ pub(crate) fn init_runtime(
         Qwen4LoadOptions {
             ple_backing,
             ple_row_cache_bytes: cfg.ple_row_cache_bytes,
+            ..Qwen4LoadOptions::default()
         },
     )?;
     let max_context_tokens = model.config().max_position_embeddings;
