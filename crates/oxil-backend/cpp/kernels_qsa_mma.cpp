@@ -84,7 +84,7 @@ const std::string kTq4MmaSrc = R"(
       tile_blks[tid] = is_tail ? 0 : ((bi >= n_blks) ? -1
           : ((HAS_SPARSE == 1) ? top_blocks[blk_base + size_t(bi)] : bi));
     }
-    // Synchronize all 4 simdgroups from the previous iteration's line-206 `need_rescale` read
+    // Synchronize all 4 simdgroups from the previous iteration's line-209 `need_rescale` read
     // BEFORE tid 0 clears `need_rescale` for this tile (eliminating the WAR race on sg 1..3).
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) atomic_store_explicit(&need_rescale, 0u, memory_order_relaxed);

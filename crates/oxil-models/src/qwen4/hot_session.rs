@@ -166,12 +166,16 @@ impl Qwen4MoeModel {
                 backend.clear_cache();
                 last_hidden = Some(hidden);
             } else {
-                // Keep the trailing `<= 8`-token generation prompt chunk (e.g. `<|im_start|>assistant\n<think>`)
+                // Keep the trailing `1..=8`-token generation prompt chunk (e.g. `<|im_start|>assistant\n<think>`)
                 // on its own `L <= 8` pass (matching cold `serving.rs`), so char-0 logits always run
                 // exact FP32 TQ4 attention + FP32 QSA indexer + `moe_decode_fused` on both cold and warm paths.
                 let slice_start = matched_tokens.saturating_sub(chunk_start);
-                if is_last && slice_start == 0 && chunk.len() <= 8 && !pending_toks.is_empty() {
-                    let _ = self.flush_pending_delta(
+                if is_last
+                    && slice_start == 0
+                    && (1..=8).contains(&chunk.len())
+                    && !pending_toks.is_empty()
+                {
+                    last_hidden = Some(self.flush_pending_delta(
                         backend,
                         &mut pending_toks,
                         pending_start,
@@ -179,7 +183,7 @@ impl Qwen4MoeModel {
                         &mut mtp_ctx,
                         &mut dflash_ctx,
                         dflash_tap_start,
-                    )?;
+                    )?);
                 }
                 // Coalesce consecutive unrecorded delta chunks into a contiguous forward pass.
                 if pending_toks.is_empty() {

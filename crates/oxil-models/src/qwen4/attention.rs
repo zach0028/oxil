@@ -328,11 +328,10 @@ impl FullAttentionLayer {
                 _ => None,
             };
             if l > 1 && top_blocks.is_none() {
-                // Always attend over unpacked TQ4 `[0..offset+l)` so dense prefill (< 2,052 tok)
+                // Always attend over unpacked TQ4 `[0..cache.offset)` so dense prefill (< 2,052 tok)
                 // matches TQ4 decode (`l == 1`) and sparse prefill (`>= 2,052 tok`) consistently
                 // regardless of chunk boundaries or hot_rewind checkpoints.
-                let end = usize::try_from(offset + l)
-                    .map_err(|_| ModelError::InvalidShape("negative cache end offset".into()))?;
+                let end = cache.offset;
                 let fk = backend.tq4_unpack(&slice_tq4_prefix(backend, k_buf, end)?, 0, true)?;
                 let fv = backend.tq4_unpack(&slice_tq4_prefix(backend, v_buf, end)?, 0, true)?;
                 return Ok((backend.sdpa(queries, &fk, &fv, self.scale, true)?, cap_v));
