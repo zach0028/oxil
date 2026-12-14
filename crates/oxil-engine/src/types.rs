@@ -6,7 +6,7 @@ use oxil_backend::{BackendError, ByteBudget, TokenId};
 use oxil_kv::KvError;
 use oxil_models::{
     ChatMessage, KvQuantMode, ModelError, ParsedToolCall, PleOffloadMode, ReasoningEffort,
-    ResolvedPleBacking,
+    ResolvedPleBacking, ResolvedVisionMode, VisionMode,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -54,6 +54,8 @@ pub struct EngineConfig {
     pub kv_mode: KvQuantMode,
     /// Policy for Qwen4 PLE n-gram table storage (`Auto`, `Ram`, or `Mmap`).
     pub ple_offload: PleOffloadMode,
+    /// Policy for `Qwen4VisionTower` (`~893 MB` BF16 ViT) GPU residency (`Auto`, `Eager`, `Lazy`, `Off`).
+    pub vision_mode: VisionMode,
     /// RAM budget in bytes for the compact quantized PLE row LRU cache when `Mmap` is active.
     pub ple_row_cache_bytes: usize,
     /// Optional `NVMe` SSD directory enabling tiered cold-RAM `HYPIC` persistence.
@@ -95,8 +97,10 @@ pub struct LoadedModelInfo {
     pub mtp_loaded: bool,
     /// Whether `DFlash2` (`L = 8`) block-diffusion draft model is loaded.
     pub dflash_loaded: bool,
-    /// Whether native `Qwen4VisionTower` (image + video) is loaded.
+    /// Whether native `Qwen4VisionTower` (image + video) capability is enabled (eager or lazy).
     pub vision_loaded: bool,
+    /// Resolved `Qwen4VisionTower` residency mode (`None` for text-only checkpoints).
+    pub vision_mode: Option<ResolvedVisionMode>,
     /// Active live KV quantization mode.
     pub kv_mode: KvQuantMode,
     /// Active PLE n-gram table backing (`Ram` or `Mmap`).

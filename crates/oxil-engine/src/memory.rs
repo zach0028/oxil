@@ -54,6 +54,18 @@ impl MemoryGuard {
         Self { config }
     }
 
+    /// Returns the configured process memory ceiling.
+    #[must_use]
+    pub const fn ceiling(&self) -> ByteBudget {
+        self.config.ceiling
+    }
+
+    /// Returns the configured `Retry-After` hint in seconds for HTTP 503 responses.
+    #[must_use]
+    pub const fn retry_after_secs(&self) -> u64 {
+        self.config.retry_after_secs
+    }
+
     /// Evaluates pressure using `max(gpu_active, phys_footprint)`.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
@@ -77,21 +89,22 @@ impl MemoryGuard {
         }
     }
 
-    /// Rejects incoming work with [`EngineError::MemoryPressure`] when saturated.
+    /// Rejects incoming work with [`EngineError::MemoryPressure`] only on `Hard` saturation.
+    ///
+    /// `Soft` pressure (`85%..95%`) is intentionally admitted so the worker can actively reclaim
+    /// caches before prefill instead of trapping the server in a permanent 503 deadlock.
     pub fn check_admission(
         &self,
         gpu_active: ByteBudget,
         phys_footprint: ByteBudget,
     ) -> Result<(), EngineError> {
         match self.evaluate(gpu_active, phys_footprint) {
-            MemoryPressureLevel::Ok => Ok(()),
-            MemoryPressureLevel::Soft | MemoryPressureLevel::Hard => {
-                Err(EngineError::MemoryPressure {
-                    observed: ByteBudget(gpu_active.as_bytes().max(phys_footprint.as_bytes())),
-                    ceiling: self.config.ceiling,
-                    retry_after_secs: self.config.retry_after_secs,
-                })
-            }
+            MemoryPressureLevel::Ok | MemoryPressureLevel::Soft => Ok(()),
+            MemoryPressureLevel::Hard => Err(EngineError::MemoryPressure {
+                observed: ByteBudget(gpu_active.as_bytes().max(phys_footprint.as_bytes())),
+                ceiling: self.config.ceiling,
+                retry_after_secs: self.config.retry_after_secs,
+            }),
         }
     }
 }

@@ -93,7 +93,7 @@ impl HotSessionPool {
         self.max_checkpoints
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.len()
     }
@@ -172,7 +172,6 @@ impl HotSessionPool {
     ///
     /// Preserves `HotLive` continuity on every slot while immediately releasing `~72 MiB` per
     /// dropped GDN checkpoint under `Soft` / `Hard` memory pressure.
-    #[allow(dead_code)]
     pub(crate) fn trim_checkpoints_all(&mut self) -> usize {
         let mut dropped = 0usize;
         for slot in &mut self.slots {
@@ -188,7 +187,6 @@ impl HotSessionPool {
     }
 
     /// Evicts all older LRU slots while keeping the single MRU active session warm.
-    #[allow(dead_code)]
     pub(crate) fn evict_lru_keeping_mru(&mut self) -> usize {
         let mut dropped = 0usize;
         while self.slots.len() > 1 {
@@ -199,7 +197,6 @@ impl HotSessionPool {
     }
 
     /// Evicts every resident hot session slot (last-resort `Hard` pressure reclamation).
-    #[allow(dead_code)]
     pub(crate) fn evict_all(&mut self) -> usize {
         let dropped = self.slots.len();
         self.slots.clear();

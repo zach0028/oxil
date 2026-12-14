@@ -7,6 +7,7 @@ mod hot_prefill;
 mod media_cache;
 mod media_predecode;
 mod memory;
+mod reclaim;
 mod runtime;
 mod sampler;
 mod telemetry;
@@ -56,7 +57,14 @@ mod tests {
             MemoryPressureLevel::Hard
         );
 
-        let admission = guard.check_admission(ByteBudget::from_gib(9), ByteBudget::from_gib(1));
+        // Soft pressure (90%) is admitted so the worker can reclaim caches instead of deadlocking.
+        assert!(
+            guard
+                .check_admission(ByteBudget::from_gib(9), ByteBudget::from_gib(1))
+                .is_ok()
+        );
+        // Hard pressure (>= 95%) rejects immediately with HTTP 503 + Retry-After.
+        let admission = guard.check_admission(ByteBudget::from_gib(10), ByteBudget::from_gib(1));
         assert!(matches!(
             admission,
             Err(EngineError::MemoryPressure {

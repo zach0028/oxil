@@ -1,24 +1,27 @@
 //! Dedicated single-thread Metal inference worker bridging async HTTP handlers to `libmlx`,
 //! multi-checkpoint hot-session RAM cache, tiered `NVMe` `HYPIC-Qwen4`, `TurboQuant4`,
-//! lossless `Lightning MTP`, and exhaustive structured telemetry.
+//! active Soft/Hard memory reclamation, lazy vision lifecycle, and structured telemetry.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use oxil_backend::{ByteBudget, ComputeBackend};
-use oxil_models::{MediaConfig, ProcessedMedia, VisionConfig};
-use tokio::sync::{Semaphore, mpsc};
+use oxil_models::{MediaConfig, ProcessedMedia, VisionConfig, collect_message_media};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::decode_dispatch::run_decode_loop;
 use crate::emitter::StreamEmitter;
 use crate::hot_prefill::{run_adaptive_prefill, save_hot_session};
 use crate::media_cache::{prepare_multimodal_inputs, run_multimodal_prefill};
 use crate::media_predecode::predecode_uncached_media;
-use crate::memory::{MemoryGuard, current_phys_footprint};
-use crate::runtime::{InitResult, WorkerJoinGuard, WorkerRuntime, init_runtime};
+use crate::memory::{MemoryGuard, MemoryPressureLevel, current_phys_footprint};
+use crate::reclaim::{
+    evict_vision_if_tight_after_encode, finish_turn_housekeeping, reclaim_memory,
+};
+use crate::runtime::{InitResult, WorkerJoinGuard, WorkerRuntime, WorkerShared, init_runtime};
 use crate::sampler::TokenSampler;
 use crate::telemetry::{CacheSummary, MemorySnapshot, OutputSummary, PhaseTimings, TelemetrySink};
 use crate::types::{
@@ -27,6 +30,7 @@ use crate::types::{
 };
 
 const MAX_CONCURRENT_MEDIA_DECODES: usize = 2;
+const HARD_RECLAIM_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct WorkerJob {
     req: ChatInferenceRequest,
@@ -35,10 +39,26 @@ struct WorkerJob {
     events_tx: mpsc::UnboundedSender<GenerationEvent>,
 }
 
+enum WorkerCmd {
+    Chat(Box<WorkerJob>),
+    Reclaim {
+        hard: bool,
+        reply: oneshot::Sender<(ByteBudget, ByteBudget)>,
+    },
+}
+
+struct BusyGuard(Arc<AtomicBool>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Thread-safe handle to the single-threaded Metal inference worker.
 #[derive(Clone)]
 pub struct InferenceEngine {
-    tx: mpsc::UnboundedSender<WorkerJob>,
+    tx: mpsc::UnboundedSender<WorkerCmd>,
     info: LoadedModelInfo,
     vision_cfg: Option<VisionConfig>,
     media_cfg: MediaConfig,
@@ -46,6 +66,9 @@ pub struct InferenceEngine {
     media_sem: Arc<Semaphore>,
     memory_guard: MemoryGuard,
     gpu_active_bytes: Arc<AtomicU64>,
+    vision_resident: Arc<AtomicBool>,
+    worker_busy: Arc<AtomicBool>,
+    reclaim_pending: Arc<AtomicBool>,
     _worker: Arc<WorkerJoinGuard>,
 }
 
@@ -53,19 +76,27 @@ impl InferenceEngine {
     /// Spawns the dedicated `oxil-mlx-worker` thread, loads weights + tokenizer + optional MTP,
     /// pre-warms `Quest` Metal shaders, and returns once ready to serve traffic.
     pub fn start(cfg: EngineConfig) -> Result<Self, EngineError> {
-        let (job_tx, job_rx) = mpsc::unbounded_channel::<WorkerJob>();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
         let (init_tx, init_rx) =
             std::sync::mpsc::sync_channel::<Result<InitResult, EngineError>>(1);
         let gpu_active_bytes = Arc::new(AtomicU64::new(0));
+        let vision_resident = Arc::new(AtomicBool::new(false));
+        let worker_busy = Arc::new(AtomicBool::new(false));
+        let reclaim_pending = Arc::new(AtomicBool::new(false));
         let cached_visual_keys = Arc::new(Mutex::new(HashSet::new()));
-        let gpu_ref = Arc::clone(&gpu_active_bytes);
-        let keys_ref = Arc::clone(&cached_visual_keys);
+        let shared = WorkerShared {
+            gpu_active_bytes: Arc::clone(&gpu_active_bytes),
+            vision_resident: Arc::clone(&vision_resident),
+            worker_busy: Arc::clone(&worker_busy),
+            reclaim_pending: Arc::clone(&reclaim_pending),
+            cached_visual_keys: Arc::clone(&cached_visual_keys),
+        };
         let guard_clone = cfg.memory_guard;
         let allow_local_media = cfg.allow_local_media;
 
         let handle = thread::Builder::new()
             .name("oxil-mlx-worker".into())
-            .spawn(move || worker_main(&cfg, job_rx, &init_tx, &gpu_ref, keys_ref))
+            .spawn(move || worker_main(&cfg, cmd_rx, &init_tx, shared))
             .map_err(|e| {
                 EngineError::Model(oxil_models::ModelError::InvalidShape(e.to_string()))
             })?;
@@ -77,7 +108,7 @@ impl InferenceEngine {
         })??;
 
         Ok(Self {
-            tx: job_tx,
+            tx: cmd_tx,
             info: init.info,
             vision_cfg: init.vision_cfg,
             media_cfg: MediaConfig {
@@ -88,6 +119,9 @@ impl InferenceEngine {
             media_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_MEDIA_DECODES)),
             memory_guard: guard_clone,
             gpu_active_bytes,
+            vision_resident,
+            worker_busy,
+            reclaim_pending,
             _worker: Arc::new(WorkerJoinGuard {
                 handle: Some(handle),
             }),
@@ -106,6 +140,12 @@ impl InferenceEngine {
         ByteBudget(self.gpu_active_bytes.load(Ordering::Relaxed))
     }
 
+    /// Returns `true` when `Qwen4VisionTower` weights (`~893 MB` BF16) are currently in GPU RAM.
+    #[must_use]
+    pub fn vision_resident(&self) -> bool {
+        self.vision_resident.load(Ordering::Acquire)
+    }
+
     /// Admits and queues a streaming chat generation request onto the Metal worker.
     pub fn submit_chat(
         &self,
@@ -114,15 +154,15 @@ impl InferenceEngine {
         self.enqueue_chat(req, Instant::now(), HashMap::new())
     }
 
-    /// Admits a chat request, offloads any cache-miss CPU media decode (`PNG`/`JPEG`/`ffmpeg`)
-    /// onto Tokio's blocking pool without stalling Metal decode, then queues onto the worker.
+    /// Admits a chat request (actively reclaiming stale caches when idle at `Hard` pressure),
+    /// offloads any cache-miss CPU media decode (`PNG`/`JPEG`/`ffmpeg`) onto Tokio's blocking
+    /// pool without stalling Metal decode, then queues onto the worker.
     pub async fn submit_chat_async(
         &self,
         req: ChatInferenceRequest,
     ) -> Result<mpsc::UnboundedReceiver<GenerationEvent>, EngineError> {
         let submitted_at = Instant::now();
-        self.memory_guard
-            .check_admission(self.gpu_active_bytes(), current_phys_footprint())?;
+        self.admit_or_reclaim_async(req.id).await?;
         let predecoded = predecode_uncached_media(
             req.id,
             &req.messages,
@@ -136,23 +176,65 @@ impl InferenceEngine {
         self.enqueue_chat(req, submitted_at, predecoded)
     }
 
+    async fn admit_or_reclaim_async(&self, req_id: RequestId) -> Result<(), EngineError> {
+        let (gpu, phys) = (self.gpu_active_bytes(), current_phys_footprint());
+        match self.memory_guard.evaluate(gpu, phys) {
+            MemoryPressureLevel::Ok => Ok(()),
+            MemoryPressureLevel::Soft => {
+                self.reclaim_pending.store(true, Ordering::Release);
+                Ok(())
+            }
+            MemoryPressureLevel::Hard => {
+                if self.worker_busy.load(Ordering::Acquire) {
+                    self.reclaim_pending.store(true, Ordering::Release);
+                    return self.memory_guard.check_admission(gpu, phys);
+                }
+                let (reply_tx, reply_rx) = oneshot::channel();
+                self.tx
+                    .send(WorkerCmd::Reclaim {
+                        hard: true,
+                        reply: reply_tx,
+                    })
+                    .map_err(|_| EngineError::Cancelled(req_id))?;
+                match tokio::time::timeout(HARD_RECLAIM_TIMEOUT, reply_rx).await {
+                    Ok(Ok((gpu_after, phys_after))) => {
+                        if self.memory_guard.evaluate(gpu_after, phys_after)
+                            == MemoryPressureLevel::Soft
+                        {
+                            self.reclaim_pending.store(true, Ordering::Release);
+                        }
+                        self.memory_guard.check_admission(gpu_after, phys_after)
+                    }
+                    Ok(Err(_)) => Err(EngineError::Cancelled(req_id)),
+                    Err(_) => {
+                        self.reclaim_pending.store(true, Ordering::Release);
+                        self.memory_guard.check_admission(gpu, phys)
+                    }
+                }
+            }
+        }
+    }
+
     fn enqueue_chat(
         &self,
         req: ChatInferenceRequest,
         submitted_at: Instant,
         predecoded_media: HashMap<[u8; 32], ProcessedMedia>,
     ) -> Result<mpsc::UnboundedReceiver<GenerationEvent>, EngineError> {
-        self.memory_guard
-            .check_admission(self.gpu_active_bytes(), current_phys_footprint())?;
+        let (gpu, phys) = (self.gpu_active_bytes(), current_phys_footprint());
+        if self.memory_guard.evaluate(gpu, phys) == MemoryPressureLevel::Soft {
+            self.reclaim_pending.store(true, Ordering::Release);
+        }
+        self.memory_guard.check_admission(gpu, phys)?;
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         self.tx
-            .send(WorkerJob {
+            .send(WorkerCmd::Chat(Box::new(WorkerJob {
                 req,
                 submitted_at,
                 predecoded_media,
                 events_tx,
-            })
+            })))
             .map_err(|_| EngineError::Cancelled(RequestId(0)))?;
         Ok(events_rx)
     }
@@ -160,12 +242,11 @@ impl InferenceEngine {
 
 fn worker_main(
     cfg: &EngineConfig,
-    mut job_rx: mpsc::UnboundedReceiver<WorkerJob>,
+    mut cmd_rx: mpsc::UnboundedReceiver<WorkerCmd>,
     init_tx: &std::sync::mpsc::SyncSender<Result<InitResult, EngineError>>,
-    gpu_active_bytes: &Arc<AtomicU64>,
-    cached_visual_keys: Arc<Mutex<HashSet<[u8; 32]>>>,
+    shared: WorkerShared,
 ) {
-    let init_res = init_runtime(cfg, Arc::clone(gpu_active_bytes), cached_visual_keys);
+    let init_res = init_runtime(cfg, shared);
     let mut rt = match init_res {
         Ok((runtime, init)) => {
             let _ = init_tx.send(Ok(init));
@@ -177,27 +258,46 @@ fn worker_main(
         }
     };
 
-    while let Some(mut job) = job_rx.blocking_recv() {
-        if let Err(err) = execute_chat_job(&mut rt, &mut job) {
-            let _ = job.events_tx.send(GenerationEvent::Error(err));
+    while let Some(cmd) = cmd_rx.blocking_recv() {
+        match cmd {
+            WorkerCmd::Reclaim { hard, reply } => {
+                let stats = reclaim_memory(&mut rt, hard, false);
+                let _ = reply.send((stats.gpu_after, stats.phys_after));
+            }
+            WorkerCmd::Chat(mut job) => {
+                rt.worker_busy.store(true, Ordering::Release);
+                let _busy = BusyGuard(Arc::clone(&rt.worker_busy));
+                let mut turn_had_media = false;
+                if let Err(err) = execute_chat_job(&mut rt, &mut job, &mut turn_had_media) {
+                    let _ = job.events_tx.send(GenerationEvent::Error(err));
+                }
+                finish_turn_housekeeping(&mut rt, turn_had_media);
+            }
         }
-        rt.backend.clear_cache();
-        rt.gpu_active_bytes.store(
-            rt.backend.memory_stats().active.as_bytes(),
-            Ordering::Relaxed,
-        );
     }
     let _ = rt.store.flush_ssd();
 }
 
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-fn execute_chat_job(rt: &mut WorkerRuntime, job: &mut WorkerJob) -> Result<(), EngineError> {
+fn execute_chat_job(
+    rt: &mut WorkerRuntime,
+    job: &mut WorkerJob,
+    turn_had_media: &mut bool,
+) -> Result<(), EngineError> {
     let (req, tx) = (&job.req, &job.events_tx);
     if req.cancel.is_cancelled() {
         return Err(EngineError::Cancelled(req.id));
     }
     let t_start = Instant::now();
     let queue_wait_ms = t_start.duration_since(job.submitted_at).as_secs_f64() * 1_000.0;
+
+    let has_req_media = !collect_message_media(&req.messages).is_empty();
+    let (gpu_now, phys_now) = (rt.backend.memory_stats().active, current_phys_footprint());
+    let pre_level = rt.memory_guard.evaluate(gpu_now, phys_now);
+    if rt.reclaim_pending.swap(false, Ordering::AcqRel) || pre_level != MemoryPressureLevel::Ok {
+        let _ = reclaim_memory(rt, pre_level == MemoryPressureLevel::Hard, has_req_media);
+    }
+
     let (phys_before, gpu_before) = (
         current_phys_footprint().as_bytes(),
         rt.backend.memory_stats().active.as_bytes(),
@@ -205,17 +305,16 @@ fn execute_chat_job(rt: &mut WorkerRuntime, job: &mut WorkerJob) -> Result<(), E
 
     let t_tok = Instant::now();
     let mm_prep = prepare_multimodal_inputs(
-        &rt.backend,
-        &rt.model,
-        &rt.tokenizer,
-        &mut rt.media_cache,
-        &rt.media_cfg,
+        rt,
         &mut job.predecoded_media,
         &req.messages,
         &req.tools,
         req.reasoning_effort,
-        rt.chunk_tokens,
     )?;
+    if mm_prep.is_some() {
+        *turn_had_media = true;
+        evict_vision_if_tight_after_encode(rt);
+    }
     let (chunks, flat_tokens) = if let Some(p) = mm_prep.as_ref() {
         (Vec::new(), p.flat_tokens.clone())
     } else {

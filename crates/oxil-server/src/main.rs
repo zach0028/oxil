@@ -13,7 +13,7 @@ use oxil_engine::{
 };
 use oxil_models::{
     KvQuantMode, ModelArchitecture, ModelConfig, PleOffloadMode, ReasoningEffort,
-    ResolvedPleBacking, discover_model_dirs,
+    ResolvedPleBacking, VisionMode, discover_model_dirs,
 };
 use oxil_server::{AppState, ServerDefaults, build_router};
 use tokio::net::TcpListener;
@@ -261,6 +261,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             model_dir: ckpt,
             kv_mode,
             ple_offload,
+            vision_mode: VisionMode::Auto,
             ple_row_cache_bytes: cli.ple_cache_mb.saturating_mul(1024 * 1024),
             ssd_cache_dir,
             ssd_max_bytes: cli.ssd_max_gb.saturating_mul(1024 * 1024 * 1024),
