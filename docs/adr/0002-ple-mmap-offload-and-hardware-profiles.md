@@ -1,6 +1,6 @@
 # ADR 0002: Zero-Copy PLE `mmap` Offload and Hardware Memory Profiles (`v0.1.2` -> `v0.2`)
 
-- **Status**: Accepted (shipped in `v0.1.2`, expanded to 6 tiers & full `{2,3,4,5,6,8}`-bit Metal in `v0.1.3`, empirically calibrated on 984 HumanEval tasks in `v0.1.4`)
+- **Status**: Accepted (shipped in `v0.1.2`, expanded to 6 tiers & full `{2,3,4,5,6,8}`-bit Metal in `v0.1.3`, empirically calibrated on 5 greedy + 1 thinking HumanEval runs = 984 tasks in `v0.1.4`)
 - **Target Hardware**: Apple Silicon unified memory Macs (`96+ GB`, `64 GB`, `48 GB`, `32-36 GB`, `24 GB`, with `< 24 GB` roadmap tiers)
 - **Scope**: Memory-mapped safetensors row streaming for Per-Layer Embedding (PLE) tables + transparent per-RAM-tier configuration profiles
 
@@ -109,16 +109,18 @@ To keep every pull request small, reviewable, and independently verified by CI:
 
 ## 6. Empirical Overnight Validation (`v0.1.3`, Apple M1 Max 64 GB)
 
-Sequential 6-hour autonomous suite (`oxil v0.1.3`, MLX `0.32.5`, full OpenAI `HumanEval` `164/164` greedy `temp=0.0`, `TQ4` exact KV):
+Sequential 6-hour autonomous suite (`oxil v0.1.3`, MLX `0.32.5`, 5 greedy OpenAI `HumanEval` `164/164` runs = `820` tasks at `temp=0.0` + 1 bonus `low`-thinking `temp=1.0` run = `984` total tasks, `TQ4` exact KV):
 
 | Checkpoint & Mode | Boot RAM | RAM @ 128K (~161K tok) | HumanEval `164/164` | Mean Decode | Key Takeaway |
 | :--- | ---: | ---: | :---: | ---: | :--- |
-| `Swift-Qwen4 4-bit` (`PLE ram` + `DFlash2`) | `32.07 GiB` | `35.49 GiB` | `147/164` (`89.63%`) | `140.8 tok/s` | Baseline full-RAM (`39.18 GiB` at `606K` tok) |
-| `Swift-Qwen4 4-bit` (`PLE mmap` + `DFlash2`) | `21.31 GiB` | `24.82 GiB` | `147/164` (`89.63%`) | `139.4 tok/s` | `-10.76 GiB` RAM, 100% bit-exact, `-1.0%` speed |
-| `mlx-community/Qwen4-35B-A3B-oQ3e-mtp` (`mmap`) | `17.30 GiB` | `20.82 GiB` | `149/164` (`90.85%`) | `131.2 tok/s` | Low general KL (`0.182`), ideal `32-36 GB` long-ctx |
-| `mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp` (`mmap`) | `14.47 GiB` | `18.09 GiB` | `149/164` (`90.85%`) | `136.0 tok/s` | Clear `24 GB` default (`+24.4 pp` & `2.3x` vs `3bit-text`) |
-| `mlx-community/Qwen4-35B-A3B-3bit-text` (`mmap`) | `14.37 GiB` | `16.30 GiB` (`64K`) | `109/164` (`66.46%`) | `58.6 tok/s` | Uniform 3-bit without imatrix/MTP; retired from 24 GB #1 |
+| `Swift-Qwen4 4-bit` (`PLE ram` + `DFlash2`) | `32.07 GiB` | `35.49 GiB` | `147/164` (`89.63%`) | `140.8 tok/s` | Baseline full-RAM (`39.18 GiB` at `606.7K` tok) |
+| `Swift-Qwen4 4-bit` (`PLE mmap` + `DFlash2`) | `21.31 GiB` | `24.82 GiB` | `147/164` (`89.63%`) | `139.4 tok/s` | `-10.76 GiB` RAM, same `147/164` (`163/164` identical, `PLE KL=0`), `-1.0%` speed |
+| `mlx-community/Qwen4-35B-A3B-oQ3e-mtp` (`mmap` + `DFlash2`) | `17.30 GiB` | `20.82 GiB` | `149/164` (`90.85%`) | `131.2 tok/s` | Low general Aya KL (`0.182` per HF model card), ideal `32-36 GB` long-ctx |
+| `mlx-community/Qwen4-35B-A3B-oQ2.5e-mtp` (`mmap` + `DFlash2`) | `14.47 GiB` | `18.09 GiB` | `149/164` (`90.85%`) | `136.0 tok/s` | Clear `24 GB` default (`+24.4 pp` HumanEval vs `3bit-text` at identical RAM) |
+| `mlx-community/Qwen4-35B-A3B-3bit-text` (`mmap`, no spec) | `14.37 GiB` | `16.30 GiB` (`64K`) | `109/164` (`66.46%`) | `58.6 tok/s` | Uniform 3-bit without imatrix/MTP/DFlash; retired from 24 GB #1 |
+
+*(Bonus 6th run: `Swift-Qwen4 4-bit` `PLE mmap` + `DFlash2` with official Qwen4 sampling `temp=1.0, top_p=0.95, top_k=20`, `reasoning_effort=low`, `max_tokens=1200` scored `144/164` = `87.80%` across `54,524` tokens at `121.7 tok/s` mean.)*
 
 Additional findings shaping `v0.1.4`:
-- **Why `oQ2.5e` replaces `3bit-text` on `24 GB` but does not replace `Swift 4-bit`/`oQ3e` on `32-48 GB`**: at `~14.4 GiB`, imatrix mixed-precision (`772` precision overrides) + fused `2b/3b` Metal kernels + `DFlash2` beats uniform `3bit-text` by `+24.39` percentage points on HumanEval (`90.85%` vs `66.46%`). On `32-48 GB` Macs where RAM headroom permits, `Swift 4-bit` and `oQ3e` remain Choice 1 / Choice 2 because they preserve lower multilingual/open-ended KL divergence against `BF16`.
-- **`DFlash2`-only RAM saver (`--no-mtp` / `oxil config set no_mtp true`)**: on `Swift-Qwen4 4-bit`, `DFlash2` alone costs `+0.54 GiB` vs `L=1` (`30.47 GiB` vs `29.93 GiB`), saving **`1.58 GiB`** compared to `Dual-Drafter` (`32.05 GiB`) while achieving peak coding (`102.2 tok/s`, `+68%`) and reasoning (`80.9 tok/s`, `+34%`) throughput.
+- **Why `oQ2.5e` replaces `3bit-text` on `24 GB` but does not replace `Swift 4-bit`/`oQ3e` on `32-48 GB`**: at `~14.4 GiB`, imatrix mixed-precision (`772` precision overrides in `config.json`) + fused `2b/3b` Metal kernels beats uniform `3bit-text` by `+24.39` percentage points on HumanEval (`90.85%` vs `66.46%`), and pairs with `DFlash2` for `136.0 tok/s` vs `58.6 tok/s` (no spec). On `32-48 GB` Macs where RAM headroom permits, `Swift 4-bit` and `oQ3e` remain Choice 1 / Choice 2 because they preserve lower multilingual/open-ended KL divergence against `BF16`.
+- **`DFlash2`-only RAM saver (`--no-mtp` / `oxil config set no_mtp true`)**: on `Swift-Qwen4 4-bit` (unquantized BF16 MTP head), `DFlash2` alone costs `+0.54 GiB` vs `L=1` (`30.47 GiB` vs `29.93 GiB`), saving **`1.58 GiB`** compared to `Dual-Drafter` (`32.05 GiB`; quantized `oQ*e-mtp` checkpoints save `~0.48 GiB`) while achieving peak coding (`102.2 tok/s`, `+68%` vs `L=1`) and reasoning (`80.9 tok/s`, `+34%` vs `L=1`) throughput.
