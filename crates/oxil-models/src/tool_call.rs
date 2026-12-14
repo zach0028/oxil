@@ -1,7 +1,9 @@
 //! Official `Qwen4` tool-calling protocol encoder (`encoding_qwen4.py`) and XML-ish response parser.
 
 use std::collections::HashMap;
+use std::io;
 
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::chat_template::{ChatMessage, ChatRole, EncodeSegment};
@@ -73,7 +75,7 @@ pub(crate) fn append_tools_block_segments(segs: &mut Vec<EncodeSegment>, tools: 
          <tools>\n",
     ));
     for tool in tools {
-        let rendered = serde_json::to_string(tool).unwrap_or_default();
+        let rendered = to_python_json_string(tool);
         segs.push(EncodeSegment::data(rendered));
         segs.push(EncodeSegment::special("\n"));
     }
@@ -137,8 +139,53 @@ fn normalize_arguments(raw: &str) -> Vec<(String, Value)> {
 fn value_as_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
-        other => serde_json::to_string(other).unwrap_or_default(),
+        other => to_python_json_string(other),
     }
+}
+
+/// Formatter matching Python `json.dumps(v, ensure_ascii=False)` default separators (`", "`, `": "`).
+struct PythonJsonFormatter;
+
+impl serde_json::ser::Formatter for PythonJsonFormatter {
+    fn begin_array_value<W>(&mut self, writer: &mut W, first: bool) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_object_key<W>(&mut self, writer: &mut W, first: bool) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_object_value<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        writer.write_all(b": ")
+    }
+}
+
+fn to_python_json_string(value: &Value) -> String {
+    let mut buf = Vec::new();
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, PythonJsonFormatter);
+    if value.serialize(&mut ser).is_ok()
+        && let Ok(s) = String::from_utf8(buf)
+    {
+        return s;
+    }
+    serde_json::to_string(value).unwrap_or_default()
 }
 
 /// Reorders consecutive `tool` turns to match the preceding assistant's `tool_calls` order by
@@ -314,5 +361,59 @@ mod tests {
                 }
             }))
         );
+    }
+
+    #[test]
+    fn tools_block_preserves_key_order_and_python_json_spacing() {
+        let tool: Value = serde_json::from_str(
+            r#"{"type":"function","function":{"name":"write","description":"Write a file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}"#,
+        )
+        .unwrap_or(Value::Null);
+        let mut segs = Vec::new();
+        append_tools_block_segments(&mut segs, &[tool]);
+        let schema_seg = segs.get(1).map(|s| s.text.as_str());
+        assert_eq!(
+            schema_seg,
+            Some(
+                r#"{"type": "function", "function": {"name": "write", "description": "Write a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn tool_call_roundtrip_preserves_parameter_order_and_nested_python_spacing() {
+        let body = "\n<function=write>\n\
+                    <parameter=path>\na.ts\n</parameter>\n\
+                    <parameter=content>\nexport const x = 1;\n</parameter>\n\
+                    <parameter=meta>\n{\"z\": 1, \"a\": [1, 2]}\n</parameter>\n\
+                    </function>\n";
+        let parsed = parse_qwen4_tool_call_body(body, "call_1".to_owned());
+        assert!(parsed.is_some(), "expected valid parsed tool call");
+        if let Some(tc) = parsed {
+            assert_eq!(
+                tc.arguments_json,
+                r#"{"path":"a.ts","content":"export const x = 1;","meta":{"z":1,"a":[1,2]}}"#
+            );
+            let mut segs = Vec::new();
+            append_tool_call_segments(
+                &mut segs,
+                &ChatToolCall {
+                    id: tc.id,
+                    name: tc.name,
+                    arguments: tc.arguments_json,
+                },
+            );
+            let rendered_body = segs.get(1).map(|s| s.text.as_str());
+            assert_eq!(
+                rendered_body,
+                Some(
+                    "<function=write>\n\
+                     <parameter=path>\na.ts\n</parameter>\n\
+                     <parameter=content>\nexport const x = 1;\n</parameter>\n\
+                     <parameter=meta>\n{\"z\": 1, \"a\": [1, 2]}\n</parameter>\n\
+                     </function>\n"
+                )
+            );
+        }
     }
 }
