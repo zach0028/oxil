@@ -244,6 +244,7 @@ Persist your preferred model path, cache budget, or sampling defaults in `~/.con
 oxil config                                # show all keys, effective values (incl. auto PLE), and source
 oxil config set model_dir ~/models/Qwen4-35B-A3B-MLX-4bit
 oxil config set ple_offload auto           # auto (mmap <= 40 GB, ram > 40 GB) | ram | mmap
+oxil config set vision auto                # auto/lazy (-893 MB at boot, loads on first image) | eager | off
 oxil config set no_mtp true                # optional: DFlash2-only mode (-0.5..1.6 GiB RAM, peak code speed)
 oxil config set reasoning high             # off | low | high | xhigh
 oxil config set kv_quant tq4               # tq4 | bf16

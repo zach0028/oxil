@@ -13,7 +13,7 @@ use oxil_engine::{
 };
 use oxil_models::{
     KvQuantMode, ModelArchitecture, ModelConfig, PleOffloadMode, ReasoningEffort,
-    ResolvedPleBacking, VisionMode, discover_model_dirs,
+    ResolvedPleBacking, ResolvedVisionMode, VisionMode, discover_model_dirs,
 };
 use oxil_server::{AppState, ServerDefaults, build_router};
 use tokio::net::TcpListener;
@@ -30,6 +30,14 @@ enum PleOffloadArg {
     Auto,
     Ram,
     Mmap,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum VisionArg {
+    Auto,
+    Eager,
+    Lazy,
+    Off,
 }
 
 #[derive(Debug, Parser)]
@@ -70,6 +78,10 @@ struct Cli {
     /// Compact quantized PLE row LRU cache budget in MiB when `mmap` offload is active (`0` disables cache).
     #[arg(long, default_value_t = 32)]
     ple_cache_mb: usize,
+
+    /// Vision tower (`~893 MB` BF16 ViT) residency (`auto`/`lazy`: load on first image & evict when idle/tight, `eager`: keep resident, `off`: disable).
+    #[arg(long, value_enum, default_value_t = VisionArg::Auto)]
+    vision: VisionArg,
 
     /// Optional `NVMe` SSD cache directory for tiered persistent `HYPIC-Qwen4` chunks.
     #[arg(long)]
@@ -215,6 +227,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         PleOffloadArg::Ram => PleOffloadMode::Ram,
         PleOffloadArg::Mmap => PleOffloadMode::Mmap,
     };
+    let vision_mode = match cli.vision {
+        VisionArg::Auto => VisionMode::Auto,
+        VisionArg::Eager => VisionMode::Eager,
+        VisionArg::Lazy => VisionMode::Lazy,
+        VisionArg::Off => VisionMode::Off,
+    };
     let resolved_ple = ple_offload.resolve(phys_ram);
     let min_recommended_ram = match resolved_ple {
         ResolvedPleBacking::Ram => 42 * 1024 * 1024 * 1024,
@@ -261,7 +279,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             model_dir: ckpt,
             kv_mode,
             ple_offload,
-            vision_mode: VisionMode::Auto,
+            vision_mode,
             ple_row_cache_bytes: cli.ple_cache_mb.saturating_mul(1024 * 1024),
             ssd_cache_dir,
             ssd_max_bytes: cli.ssd_max_gb.saturating_mul(1024 * 1024 * 1024),
@@ -280,6 +298,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             model = %info_meta.model_id,
             load_secs = format!("{:.2}", info_meta.load_secs),
             ple_offload = info_meta.ple_backing.as_label(),
+            vision_mode = info_meta
+                .vision_mode
+                .map_or("none", ResolvedVisionMode::as_label),
+            vision_resident = eng.vision_resident(),
             dflash = info_meta.dflash_loaded,
             mtp = info_meta.mtp_loaded,
             max_context = info_meta.max_context_tokens,

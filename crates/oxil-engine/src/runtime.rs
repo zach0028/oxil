@@ -116,6 +116,7 @@ pub(crate) fn init_runtime(
     tracing::info!(
         model_id = %model_id,
         warmup_ms = format_args!("{:.1}", warmup_secs * 1_000.0),
+        gpu_working_set_gib = backend.recommended_working_set_bytes().as_bytes() / (1024 * 1024 * 1024),
         "boot Metal shader warmup complete"
     );
 
