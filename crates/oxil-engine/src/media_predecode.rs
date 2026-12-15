@@ -123,7 +123,7 @@ mod tests {
         let err =
             predecode_uncached_media(RequestId(2), &mm_msgs, None, &mcfg, &cached, &sem, &cancel)
                 .await;
-        assert!(err.is_err());
+        assert!(matches!(err, Err(EngineError::InvalidRequest(_))));
 
         // Cached visual key returns empty predecoded map without touching disk or ffmpeg.
         let key = media_input_key(&img);
