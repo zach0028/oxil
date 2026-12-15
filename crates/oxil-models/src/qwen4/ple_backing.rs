@@ -52,7 +52,7 @@ impl PleBacking {
                     .into(),
             ));
         }
-        let use_mmap = backing == ResolvedPleBacking::Mmap && all_quantized;
+        let use_mmap = backing == ResolvedPleBacking::Mmap;
 
         if use_mmap {
             let mut tables = Vec::with_capacity(prefixes.len());

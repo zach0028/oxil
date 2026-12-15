@@ -17,8 +17,9 @@ Third-Party Specifications and Format Conventions
    International License (CC BY 4.0).
 
    The conformance test fixtures under `crates/oxil-models/tests/fixtures/fitq/`
-   (`rows.fitq`, `ends.fitq`, `drafter.fitq`, `EXPECTED.json`) are redistributed
-   unmodified from `Morrowmake/fitq` under CC BY 4.0 (see
+   (`rows.fitq`, `ends.fitq`, `drafter.fitq`, `EXPECTED.json`, and
+   `section_6_8_vectors.txt`, extracted verbatim from `FORMAT.md` §6.8) are
+   redistributed unmodified from `Morrowmake/fitq` under CC BY 4.0 (see
    `crates/oxil-models/tests/fixtures/fitq/LICENSE-CC-BY-4.0.txt`).
 
 2. oQh Format v2 Checkpoint Convention

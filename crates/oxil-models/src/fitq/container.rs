@@ -15,10 +15,8 @@ use crate::fitq::code::{
     TRELLIS_TILE_VALUES, TrellisCode, decode_packed_rows, decode_tile, f16_to_f32,
     q_to_rotated_weight,
 };
-use crate::fitq::container_validate::{
-    align64, check_integrity, check_layout, check_source_files, check_values, json_exact_u64,
-    parse_record,
-};
+use crate::fitq::container_checks::{check_integrity, check_source_files, check_values};
+use crate::fitq::container_validate::{align64, check_layout, json_exact_u64, parse_record};
 use crate::fitq::json_scan::validate_no_dup_keys_and_top_spans;
 use crate::fitq::rotation::{FitqExactDType, unpack_signs, unrotate_f64_to_f32};
 use crate::mmap_file::MmapFile;
@@ -63,11 +61,11 @@ pub struct FitqSourceFile {
 /// Speculative drafter pairing metadata from `meta.drafter` (§4.2.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FitqDrafterMeta {
-    /// Optional target `weights_sha256` pairing digest.
-    pub for_weights_sha256: Option<String>,
-    /// Optional target `model_type` string.
+    /// Optional pinned target `weights_sha256` from `meta.drafter.target.weights_sha256`.
+    pub target_weights_sha256: Option<String>,
+    /// Optional target `model_type` from `meta.drafter.target.model_type`.
     pub target_model_type: Option<String>,
-    /// Optional target `config_sha256` pairing digest.
+    /// Optional target `config_sha256` from `meta.drafter.target.config_sha256`.
     pub target_config_sha256: Option<String>,
     /// Raw JSON object preserved for downstream drafter inspection.
     pub raw: Value,
@@ -218,6 +216,15 @@ impl FitqFile {
     /// §11.1 structural, integrity, and value validation check before returning.
     pub fn open(path: &Path, verify_hashes: bool) -> Result<Self, ModelError> {
         let (folder, file_path) = resolve_fitq_path(path)?;
+        let file_len = fs::metadata(&file_path)
+            .map_err(|source| ModelError::ConfigIo {
+                path: file_path.clone(),
+                source,
+            })?
+            .len();
+        if file_len < 16 {
+            return Err(refuse("prefix", "file shorter than 16 bytes"));
+        }
         let mmap = Arc::new(MmapFile::open_random_access(&file_path)?);
         let bytes = mmap.as_bytes();
         let (header_len, text_bytes) = parse_prefix_and_header_bytes(bytes)?;
@@ -540,6 +547,7 @@ fn resolve_fitq_path(path: &Path) -> Result<(PathBuf, PathBuf), ModelError> {
     }
     let folder = path
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     Ok((folder, path.to_path_buf()))
 }
@@ -579,7 +587,7 @@ fn parse_prefix_and_header_bytes(bytes: &[u8]) -> Result<(usize, &[u8]), ModelEr
     while trimmed_len > 0 && raw[trimmed_len - 1] == b' ' {
         trimmed_len -= 1;
     }
-    if align64(16 + trimmed_len) - 16 != h {
+    if align64(16 + trimmed_len)? - 16 != h {
         return Err(refuse(
             "header padding",
             &format!("H={h} is not minimal 64-byte space padding for {trimmed_len}-byte JSON"),
@@ -641,11 +649,11 @@ fn parse_names(meta: &Map<String, Value>) -> Result<FitqNames, ModelError> {
 fn parse_drafter(meta: &Map<String, Value>) -> Option<FitqDrafterMeta> {
     let raw = meta.get("drafter")?.clone();
     let obj = raw.as_object()?;
-    let for_weights_sha256 = obj
-        .get("for_weights_sha256")
+    let target = obj.get("target").and_then(Value::as_object);
+    let target_weights_sha256 = target
+        .and_then(|t| t.get("weights_sha256"))
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
-    let target = obj.get("target").and_then(Value::as_object);
     let target_model_type = target
         .and_then(|t| t.get("model_type"))
         .and_then(Value::as_str)
@@ -655,7 +663,7 @@ fn parse_drafter(meta: &Map<String, Value>) -> Option<FitqDrafterMeta> {
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     Some(FitqDrafterMeta {
-        for_weights_sha256,
+        target_weights_sha256,
         target_model_type,
         target_config_sha256,
         raw,

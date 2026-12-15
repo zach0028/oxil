@@ -100,6 +100,7 @@ enum FusionKey {
         in_features: usize,
         rot_in: u16,
         rot_out: u16,
+        has_isign: bool,
         has_osign: bool,
         isign_digest: [u8; 32],
     },
@@ -107,6 +108,7 @@ enum FusionKey {
         in_features: usize,
         rot_in: u16,
         rot_out: u16,
+        has_isign: bool,
         has_osign: bool,
         isign_digest: [u8; 32],
     },
@@ -129,10 +131,13 @@ fn linear_fusion_key(item: &LinearWeights) -> Option<FusionKey> {
         }),
         LinearWeights::Trellis(t) => {
             let rot_out = usize::from(t.rot_out);
+            let has_osign = t.osign.is_some();
             if rot_out == 0
                 || !t.out_features.is_multiple_of(rot_out)
                 || !t.out_features.is_multiple_of(16)
+                || (has_osign && !t.out_features.is_multiple_of(32))
                 || t.words.shape().len() != 2
+                || t.words.shape().first().copied() != Some(t.out_features)
             {
                 return None;
             }
@@ -141,15 +146,20 @@ fn linear_fusion_key(item: &LinearWeights) -> Option<FusionKey> {
                 in_features: t.in_features,
                 rot_in: t.rot_in,
                 rot_out: t.rot_out,
-                has_osign: t.osign.is_some(),
+                has_isign: t.isign.is_some(),
+                has_osign,
                 isign_digest: t.isign_digest,
             })
         }
         LinearWeights::Plain8(p) => {
             let rot_out = usize::from(p.rot_out);
+            let has_osign = p.osign.is_some();
             if rot_out == 0
                 || !p.out_features.is_multiple_of(rot_out)
                 || !p.out_features.is_multiple_of(16)
+                || (has_osign && !p.out_features.is_multiple_of(32))
+                || p.q.shape().len() != 2
+                || p.q.shape().first().copied() != Some(p.out_features)
             {
                 return None;
             }
@@ -157,7 +167,8 @@ fn linear_fusion_key(item: &LinearWeights) -> Option<FusionKey> {
                 in_features: p.in_features,
                 rot_in: p.rot_in,
                 rot_out: p.rot_out,
-                has_osign: p.osign.is_some(),
+                has_isign: p.isign.is_some(),
+                has_osign,
                 isign_digest: p.isign_digest,
             })
         }

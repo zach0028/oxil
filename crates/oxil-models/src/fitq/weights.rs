@@ -19,17 +19,10 @@ pub fn hash_u32_slice_blake3(words: &[u32]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-/// Computes a 32-byte `blake3` digest over an MLX `U32` sign tensor (typically `<= 512` bytes).
-pub fn hash_sign_tensor_blake3(tensor: &Tensor) -> Result<[u8; 32], ModelError> {
-    let vals = tensor.to_vec_i64()?;
-    let mut hasher = blake3::Hasher::new();
-    for v in vals {
-        let w = u32::try_from(v).map_err(|_| {
-            ModelError::InvalidShape(format!("sign tensor element {v} outside u32 range"))
-        })?;
-        hasher.update(&w.to_le_bytes());
-    }
-    Ok(*hasher.finalize().as_bytes())
+/// Computes a 32-byte `blake3` digest directly over raw little-endian `u32` sign bytes.
+#[must_use]
+pub fn hash_sign_bytes_blake3(raw: &[u8]) -> [u8; 32] {
+    *blake3::hash(raw).as_bytes()
 }
 
 /// Dense FITQ trellis-coded linear projection (`oQh` v2 or native `.fitq` `packed`).
@@ -320,24 +313,34 @@ pub(crate) fn fuse_trellis_switch_pair(
     t2: TrellisSwitchLinear,
 ) -> Result<SwitchLinearWeights, ModelError> {
     let rot_out = usize::from(t1.rot_out);
+    let has_osign = t1.osign.is_some();
     if t1.code != t2.code
         || t1.num_experts != t2.num_experts
         || t1.in_features != t2.in_features
         || t1.rot_in != t2.rot_in
         || t1.rot_out != t2.rot_out
         || t1.shared_isign != t2.shared_isign
+        || t1.isign.is_some() != t2.isign.is_some()
         || t1.isign_digest != t2.isign_digest
-        || t1.osign.is_some() != t2.osign.is_some()
+        || has_osign != t2.osign.is_some()
         || rot_out == 0
         || !t1.out_features.is_multiple_of(rot_out)
         || !t2.out_features.is_multiple_of(rot_out)
         || !t1.out_features.is_multiple_of(16)
         || !t2.out_features.is_multiple_of(16)
+        || (has_osign
+            && (!t1.out_features.is_multiple_of(32) || !t2.out_features.is_multiple_of(32)))
     {
         return Err(ModelError::InvalidShape(
             "incompatible trellis switch linears during row fusion".into(),
         ));
     }
+    let total_out = t1
+        .out_features
+        .checked_add(t2.out_features)
+        .ok_or_else(|| {
+            ModelError::InvalidShape("fused switch trellis out_features overflow".into())
+        })?;
     let words = backend.concat2(&t1.words, &t2.words, 1)?;
     let rscale = backend.concat2(&t1.rscale, &t2.rscale, 1)?;
     let osign = match (t1.osign, t2.osign) {
@@ -347,7 +350,7 @@ pub(crate) fn fuse_trellis_switch_pair(
     let fused = TrellisSwitchLinear {
         code: t1.code,
         num_experts: t1.num_experts,
-        out_features: t1.out_features + t2.out_features,
+        out_features: total_out,
         in_features: t1.in_features,
         rot_in: t1.rot_in,
         rot_out: t1.rot_out,

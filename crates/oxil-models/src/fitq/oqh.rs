@@ -41,7 +41,12 @@ impl OqhConfig {
             )));
         }
         let mut tensors = HashMap::new();
-        if let Some(tmap) = obj.get("tensors").and_then(Value::as_object) {
+        if let Some(tensors_val) = obj.get("tensors") {
+            let tmap = tensors_val.as_object().ok_or_else(|| {
+                ModelError::UnsupportedFormat(
+                    "config.json[\"omlx_oqh\"].tensors must be a JSON object".into(),
+                )
+            })?;
             for (prefix, entry) in tmap {
                 let code_str = entry.get("code").and_then(Value::as_str).ok_or_else(|| {
                     ModelError::UnsupportedFormat(format!(
@@ -84,7 +89,7 @@ pub fn validate_no_oqh_v1_keys<'a>(
     keys: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), ModelError> {
     for key in keys {
-        if key.ends_with(".oqh_signs") {
+        if key == "oqh_signs" || key.ends_with(".oqh_signs") {
             return Err(ModelError::UnsupportedFormat(format!(
                 "legacy oQh v1 tensor {key:?} detected; OXIL supports oQh v2 (trellis) \
                  and native .fitq containers"
@@ -151,6 +156,11 @@ pub fn deduce_oqh_v2_spec(
             (None, *n, *wcols, true, *ib, *iw, *ob, *ow)
         }
         [e, n, wcols] => {
+            if *e == 0 {
+                return Err(ModelError::InvalidShape(format!(
+                    "{prefix}.tq_words expert count must be >= 1"
+                )));
+            }
             if rscale_shape != [*e, *n] {
                 return Err(ModelError::InvalidShape(format!(
                     "{prefix}.tq_rscale shape {rscale_shape:?} != [{e}, {n}]"
@@ -199,10 +209,12 @@ pub fn deduce_oqh_v2_spec(
             "{prefix}: oQh v2 requires rot_out == 128, got {rot_out_usize}"
         )));
     }
-    if osign_blocks * rot_out_usize != out_features {
+    let osign_covered = osign_blocks.checked_mul(rot_out_usize).ok_or_else(|| {
+        ModelError::InvalidShape(format!("{prefix}: osign row coverage overflow"))
+    })?;
+    if osign_covered != out_features {
         return Err(ModelError::InvalidShape(format!(
-            "{prefix}: osign covers {} rows != N={out_features}",
-            osign_blocks * rot_out_usize
+            "{prefix}: osign covers {osign_covered} rows != N={out_features}"
         )));
     }
     if in_features == 0
@@ -279,12 +291,15 @@ pub fn dequantize_oqh_v2_dense_cpu(
             rscale.len()
         )));
     }
+    let total = rows
+        .checked_mul(cols)
+        .ok_or_else(|| ModelError::InvalidShape("oQh dequant element count overflow".into()))?;
     let canonical = unrepack_tile_words(words_repacked, rows, cols, code)?;
     let w = code.tile_words();
     let tile_rows = rows / 16;
     let tile_cols = cols / 16;
     let centre = code.centre();
-    let mut rotated = vec![0.0_f32; rows * cols];
+    let mut rotated = vec![0.0_f32; total];
     let mut tile_q = [0u8; TRELLIS_TILE_VALUES];
 
     for tr in 0..tile_rows {

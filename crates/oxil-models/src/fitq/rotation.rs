@@ -79,10 +79,17 @@ pub fn unrotate_f64_to_f32(
     sig_out: Option<&[u8]>,
     rot_out: usize,
 ) -> Result<Vec<f32>, ModelError> {
-    if rotated.len() != rows * cols {
+    if rows == 0 || cols == 0 {
         return Err(ModelError::InvalidShape(format!(
-            "unrotate expects {} elements for [{rows}, {cols}], got {}",
-            rows * cols,
+            "unrotate requires positive dimensions, got [{rows}, {cols}]"
+        )));
+    }
+    let total = rows
+        .checked_mul(cols)
+        .ok_or_else(|| ModelError::InvalidShape("unrotate element count overflow".into()))?;
+    if rotated.len() != total {
+        return Err(ModelError::InvalidShape(format!(
+            "unrotate expects {total} elements for [{rows}, {cols}], got {}",
             rotated.len()
         )));
     }
@@ -151,7 +158,10 @@ pub fn unrotate_f64_to_f32(
 /// Checks FITQ §7.4 per-row conformance tolerance (`|got - ref| <= 2^-22 * max_j |ref[r,j]|`, exact `0.0` on zero rows).
 #[must_use]
 pub fn rowwise_ok(got: &[f32], expected: &[f32], rows: usize, cols: usize) -> bool {
-    if got.len() != rows * cols || expected.len() != rows * cols {
+    let Some(total) = rows.checked_mul(cols) else {
+        return false;
+    };
+    if got.len() != total || expected.len() != total {
         return false;
     }
     let eps: f64 = 2.0_f64.powi(-22);

@@ -1,25 +1,18 @@
 //! FITQ v1.0 header record, layout, integrity, source-file, and value validation (§3-§5, §11.1).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value};
 
 use crate::ModelError;
-use crate::fitq::code::{
-    TRELLIS_TILE_VALUES, TrellisCode, check_ring_pad_bits, f16_is_finite, f16_is_zero, row_words,
-};
-use crate::fitq::container::{
-    FitqPartSpan, FitqSourceFile, FitqTensorKind, FitqTensorRecord, bytes_to_u32_vec, refuse,
-};
-use crate::fitq::json_scan::object_spans_at;
+use crate::fitq::code::{TrellisCode, row_words};
+use crate::fitq::container::{FitqPartSpan, FitqTensorKind, FitqTensorRecord, refuse};
 use crate::fitq::rotation::FitqExactDType;
-use crate::fitq::sha256::{Sha256, hex_lower};
 
-pub(super) const fn align64(x: usize) -> usize {
-    (x + 63) & !63
+pub(super) fn align64(x: usize) -> Result<usize, ModelError> {
+    x.checked_add(63)
+        .map(|v| v & !63)
+        .ok_or_else(|| refuse("layout", "64-byte alignment overflow"))
 }
 
 pub(super) fn json_exact_u64(v: Option<&Value>) -> Option<u64> {
@@ -160,25 +153,29 @@ pub(super) fn parse_record(
     };
 
     let want_parts = expected_part_sizes(&kind, &shape)?;
-    if parts.len() != want_parts.len() {
-        return Err(refuse(
-            &format!("{f}.parts"),
-            "unexpected or missing parts for kind",
-        ));
-    }
-    for (pn, want_nb) in want_parts {
-        let Some(span) = parts.get(pn) else {
+    for (pn, want_nb) in &want_parts {
+        let Some(span) = parts.get(*pn) else {
             return Err(refuse(
                 &format!("{f}.parts"),
                 &format!("missing part {pn:?}"),
             ));
         };
-        if span.nbytes != want_nb {
+        if span.nbytes != *want_nb {
             return Err(refuse(
                 &format!("{f}.parts[{pn:?}]"),
                 &format!("nbytes {} != expected {want_nb}", span.nbytes),
             ));
         }
+    }
+    if parts.len() != want_parts.len() {
+        let extra = parts
+            .keys()
+            .find(|k| !want_parts.iter().any(|(pn, _)| *pn == k.as_str()))
+            .map_or("unknown", String::as_str);
+        return Err(refuse(
+            &format!("{f}.parts[{extra:?}]"),
+            &format!("part not defined for kind {kind_str:?}"),
+        ));
     }
 
     Ok(FitqTensorRecord {
@@ -216,10 +213,16 @@ fn validate_record_key_set(
         .collect();
     want.extend(extra.iter().copied());
     let have: HashSet<&str> = rec.keys().map(String::as_str).collect();
-    if have != want {
+    if let Some(missing) = want.iter().find(|k| !have.contains(**k)) {
         return Err(refuse(
             field,
-            &format!("record keys mismatch for kind {kind_str:?}"),
+            &format!("missing key {missing:?} for kind {kind_str:?}"),
+        ));
+    }
+    if let Some(extra_key) = have.iter().find(|k| !want.contains(**k)) {
+        return Err(refuse(
+            &format!("{field}.{extra_key}"),
+            &format!("unexpected key for kind {kind_str:?}"),
         ));
     }
     Ok(())
@@ -400,6 +403,11 @@ fn parse_code_fields(
     Ok((code, effort, unit))
 }
 
+fn checked_mul(a: usize, b: usize, ctx: &str) -> Result<usize, ModelError> {
+    a.checked_mul(b)
+        .ok_or_else(|| refuse(ctx, "byte size overflow"))
+}
+
 fn expected_part_sizes(
     kind: &FitqTensorKind,
     shape: &[usize],
@@ -408,40 +416,49 @@ fn expected_part_sizes(
     match kind {
         FitqTensorKind::Packed { code, rot_out, .. } => {
             let (rows, cols) = (shape[0], shape[1]);
-            out.push(("s_row", 2 * rows));
-            out.push(("streams", (rows / 16) * (cols / 16) * code.tile_words() * 4));
+            out.push(("s_row", checked_mul(2, rows, "parts.s_row")?));
+            let tiles = checked_mul(rows / 16, cols / 16, "parts.streams")?;
+            let words = checked_mul(tiles, code.tile_words(), "parts.streams")?;
+            out.push(("streams", checked_mul(words, 4, "parts.streams")?));
             if *rot_out > 1 {
-                out.push(("out_signs", 4 * rows.div_ceil(32)));
+                out.push((
+                    "out_signs",
+                    checked_mul(4, rows.div_ceil(32), "parts.out_signs")?,
+                ));
             }
         }
         FitqTensorKind::Plain8 { rot_out, .. } => {
             let (rows, cols) = (shape[0], shape[1]);
-            out.push(("s_row", 2 * rows));
-            out.push(("u8", rows * cols));
+            out.push(("s_row", checked_mul(2, rows, "parts.s_row")?));
+            out.push(("u8", checked_mul(rows, cols, "parts.u8")?));
             if *rot_out > 1 {
-                out.push(("out_signs", 4 * rows.div_ceil(32)));
+                out.push((
+                    "out_signs",
+                    checked_mul(4, rows.div_ceil(32), "parts.out_signs")?,
+                ));
             }
         }
         FitqTensorKind::Int8Row => {
-            out.push(("scale", 2 * shape[0]));
-            out.push(("u8", shape[0] * shape[1]));
+            out.push(("scale", checked_mul(2, shape[0], "parts.scale")?));
+            out.push(("u8", checked_mul(shape[0], shape[1], "parts.u8")?));
         }
         FitqTensorKind::PackedRow { code, .. } => {
             let rw = row_words(shape[1], *code)?;
-            out.push(("scale", 2 * shape[0]));
-            out.push(("streams", 4 * shape[0] * rw));
+            out.push(("scale", checked_mul(2, shape[0], "parts.scale")?));
+            let words = checked_mul(shape[0], rw, "parts.streams")?;
+            out.push(("streams", checked_mul(4, words, "parts.streams")?));
         }
         FitqTensorKind::Exact { dtype } => {
             let elems = checked_shape_product(shape)
                 .ok_or_else(|| refuse("shape", "shape product overflow"))?;
-            let nb = elems
-                .checked_mul(dtype.byte_size())
-                .ok_or_else(|| refuse("parts.data", "byte size overflow"))?;
-            out.push(("data", nb));
+            out.push(("data", checked_mul(elems, dtype.byte_size(), "parts.data")?));
         }
         FitqTensorKind::Signs { n, .. } => {
-            out.push(("bits", 4 * n.div_ceil(32)));
+            out.push(("bits", checked_mul(4, n.div_ceil(32), "parts.bits")?));
         }
+    }
+    if out.iter().any(|(_, nb)| *nb == 0) {
+        return Err(refuse("parts", "zero-byte part is not permitted (§3.3)"));
     }
     Ok(out)
 }
@@ -458,7 +475,7 @@ pub(super) fn check_layout(
     let mut first = true;
     for (name, rec) in tensors {
         for (pn, span) in &rec.parts {
-            let want = if first { 0 } else { align64(end) };
+            let want = if first { 0 } else { align64(end)? };
             first = false;
             if span.offset != want {
                 return Err(refuse(
@@ -495,270 +512,4 @@ pub(super) fn check_layout(
         ));
     }
     Ok(())
-}
-
-pub(super) fn check_integrity(
-    meta: &Map<String, Value>,
-    tensors: &BTreeMap<String, FitqTensorRecord>,
-    text_bytes: &[u8],
-    top_spans: &HashMap<String, (usize, usize)>,
-    payload: &[u8],
-    verify_hashes: bool,
-) -> Result<(String, String), ModelError> {
-    for forbidden in ["sizes", "stats"] {
-        if meta.contains_key(forbidden) {
-            return Err(refuse(
-                &format!("meta.{forbidden}"),
-                "forbidden in FITQ header (§4.2.1)",
-            ));
-        }
-    }
-    let ts_obj = meta
-        .get("tensor_sha256")
-        .and_then(Value::as_object)
-        .ok_or_else(|| refuse("meta.tensor_sha256", "missing or not an object"))?;
-    if ts_obj.len() != tensors.len() || !tensors.keys().all(|k| ts_obj.contains_key(k)) {
-        return Err(refuse(
-            "meta.tensor_sha256",
-            "keys must match tensors exactly",
-        ));
-    }
-
-    let meta_span = top_spans
-        .get("meta")
-        .ok_or_else(|| refuse("meta", "missing meta byte span"))?;
-    let tensors_span = top_spans
-        .get("tensors")
-        .ok_or_else(|| refuse("tensors", "missing tensors byte span"))?;
-    let msp = object_spans_at(text_bytes, meta_span.0)?;
-    let ts_span = msp
-        .get("tensor_sha256")
-        .ok_or_else(|| refuse("meta.tensor_sha256", "missing byte span"))?;
-    let sig_span = msp
-        .get("signature")
-        .ok_or_else(|| refuse("meta.signature", "missing byte span"))?;
-
-    let sig_raw = text_bytes
-        .get(sig_span.0..sig_span.1)
-        .ok_or_else(|| refuse("meta.signature", "span out of bounds"))?;
-    if sig_raw.len() != 66
-        || sig_raw[0] != b'"'
-        || sig_raw[65] != b'"'
-        || !is_lower_hex64(&sig_raw[1..65])
-    {
-        return Err(refuse("meta.signature", "must be 64 lowercase hex digits"));
-    }
-    let expected_sig = meta
-        .get("signature")
-        .and_then(Value::as_str)
-        .ok_or_else(|| refuse("meta.signature", "not a string"))?;
-    let mut sig_hasher = Sha256::new();
-    sig_hasher.update(&text_bytes[..=sig_span.0]);
-    sig_hasher.update(&[b'0'; 64]);
-    sig_hasher.update(&text_bytes[sig_span.1 - 1..]);
-    let computed_sig = hex_lower(&sig_hasher.finalize());
-    if expected_sig != computed_sig {
-        return Err(refuse(
-            "meta.signature",
-            &format!("{expected_sig} != {computed_sig}"),
-        ));
-    }
-
-    let expected_wsha = meta
-        .get("weights_sha256")
-        .and_then(Value::as_str)
-        .ok_or_else(|| refuse("meta.weights_sha256", "missing or not a string"))?;
-    let mut w_hasher = Sha256::new();
-    w_hasher.update(b"{\"tensor_sha256\":");
-    w_hasher.update(&text_bytes[ts_span.0..ts_span.1]);
-    w_hasher.update(b",\"tensors\":");
-    w_hasher.update(&text_bytes[tensors_span.0..tensors_span.1]);
-    w_hasher.update(b"}");
-    let computed_wsha = hex_lower(&w_hasher.finalize());
-    if expected_wsha != computed_wsha {
-        return Err(refuse(
-            "meta.weights_sha256",
-            &format!("{expected_wsha} != {computed_wsha}"),
-        ));
-    }
-
-    if verify_hashes {
-        for (name, rec) in tensors {
-            let expected_hex = ts_obj
-                .get(name)
-                .and_then(Value::as_str)
-                .ok_or_else(|| refuse(&format!("meta.tensor_sha256[{name:?}]"), "not a string"))?;
-            let mut hasher = Sha256::new();
-            for span in rec.parts.values() {
-                hasher.update(&payload[span.offset..span.offset + span.nbytes]);
-            }
-            let got = hex_lower(&hasher.finalize());
-            if expected_hex != got {
-                return Err(refuse(
-                    &format!("meta.tensor_sha256[{name:?}]"),
-                    &format!("{expected_hex} != {got}"),
-                ));
-            }
-        }
-    }
-
-    Ok((computed_sig, computed_wsha))
-}
-
-pub(super) fn check_source_files(
-    meta: &Map<String, Value>,
-    folder: &Path,
-) -> Result<BTreeMap<String, FitqSourceFile>, ModelError> {
-    let mut out = BTreeMap::new();
-    let Some(sf_val) = meta.get("source_files") else {
-        return Ok(out);
-    };
-    let sf_obj = sf_val
-        .as_object()
-        .ok_or_else(|| refuse("meta.source_files", "not an object"))?;
-    for (fname, ent_val) in sf_obj {
-        let f = format!("meta.source_files[{fname:?}]");
-        if fname.is_empty()
-            || fname == "."
-            || fname == ".."
-            || fname.as_bytes().ends_with(b".fitq")
-            || !fname
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        {
-            return Err(refuse(&f, "invalid plain non-.fitq filename"));
-        }
-        let ent = ent_val
-            .as_object()
-            .filter(|o| o.len() == 2)
-            .ok_or_else(|| refuse(&f, "expected {bytes, sha256}"))?;
-        let bytes =
-            json_exact_u64(ent.get("bytes")).ok_or_else(|| refuse(&f, "bytes not integer >= 0"))?;
-        let sha = ent
-            .get("sha256")
-            .and_then(Value::as_str)
-            .filter(|s| is_lower_hex64(s.as_bytes()))
-            .ok_or_else(|| refuse(&f, "sha256 not 64 lowercase hex"))?;
-        let path = folder.join(fname);
-        let file_meta = fs::metadata(&path).map_err(|_| refuse(&f, "file missing in folder"))?;
-        if !file_meta.is_file() || file_meta.len() != bytes {
-            return Err(refuse(&f, "file missing or byte size mismatch"));
-        }
-        let got_sha = sha256_file(&path)?;
-        if got_sha != sha {
-            return Err(refuse(&f, "sha256 mismatch"));
-        }
-        out.insert(
-            fname.clone(),
-            FitqSourceFile {
-                bytes,
-                sha256: sha.to_owned(),
-            },
-        );
-    }
-    Ok(out)
-}
-
-pub(super) fn check_values(
-    tensors: &BTreeMap<String, FitqTensorRecord>,
-    payload: &[u8],
-) -> Result<(), ModelError> {
-    for (name, rec) in tensors {
-        for pn in ["s_row", "scale"] {
-            if let Some(span) = rec.parts.get(pn) {
-                let raw = &payload[span.offset..span.offset + span.nbytes];
-                for &c in raw.as_chunks::<2>().0 {
-                    let bits = u16::from_le_bytes(c);
-                    if !f16_is_finite(bits) {
-                        return Err(refuse(
-                            &format!("tensors[{name:?}].parts[{pn:?}]"),
-                            "row scale not finite",
-                        ));
-                    }
-                    if f16_is_zero(bits) {
-                        return Err(refuse(
-                            &format!("tensors[{name:?}].parts[{pn:?}]"),
-                            "row scale is zero",
-                        ));
-                    }
-                }
-            }
-        }
-        for pn in ["out_signs", "bits"] {
-            if let Some(span) = rec.parts.get(pn) {
-                let n = rec.shape[0];
-                let rem = n % 32;
-                if rem != 0 && span.nbytes >= 4 {
-                    let tail = &payload[span.offset + span.nbytes - 4..span.offset + span.nbytes];
-                    let last = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
-                    if (last >> rem) != 0 {
-                        return Err(refuse(
-                            &format!("tensors[{name:?}].parts[{pn:?}]"),
-                            "non-zero unused high sign bits",
-                        ));
-                    }
-                }
-            }
-        }
-        if let FitqTensorKind::PackedRow { code, .. } = rec.kind {
-            let (rows, cols) = (rec.shape[0], rec.shape[1]);
-            let rem = cols % TRELLIS_TILE_VALUES;
-            if rem > 0 {
-                let rw = row_words(cols, code)?;
-                let full_w = (cols / TRELLIS_TILE_VALUES) * code.tile_words();
-                let span = rec
-                    .parts
-                    .get("streams")
-                    .ok_or_else(|| refuse("packedrow", "missing streams"))?;
-                let words = bytes_to_u32_vec(&payload[span.offset..span.offset + span.nbytes])?;
-                for r in 0..rows {
-                    let tail = &words[r * rw + full_w..(r + 1) * rw];
-                    if !check_ring_pad_bits(tail, rem, code)? {
-                        return Err(refuse(
-                            &format!("tensors[{name:?}].parts[\"streams\"]"),
-                            "non-zero pad bits in packedrow tail piece",
-                        ));
-                    }
-                }
-            }
-        }
-        if let FitqTensorKind::Exact {
-            dtype: FitqExactDType::Bool,
-        } = rec.kind
-            && let Some(span) = rec.parts.get("data")
-            && payload[span.offset..span.offset + span.nbytes]
-                .iter()
-                .any(|&b| b > 1)
-        {
-            return Err(refuse(
-                &format!("tensors[{name:?}].parts[\"data\"]"),
-                "BOOL byte other than 0 or 1",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn is_lower_hex64(bytes: &[u8]) -> bool {
-    bytes.len() == 64 && bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn sha256_file(path: &Path) -> Result<String, ModelError> {
-    let mut file = File::open(path).map_err(|source| ModelError::ConfigIo {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf).map_err(|source| ModelError::ConfigIo {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex_lower(&hasher.finalize()))
 }

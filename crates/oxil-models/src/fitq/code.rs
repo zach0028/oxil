@@ -270,12 +270,22 @@ pub(crate) fn ring_word_counts(
     }
     let n_steps = n_vals / TRELLIS_STEP_VALUES;
     if code.is_split() {
-        let b_c = n_steps * code.coarse_step_bits();
+        let b_c = n_steps
+            .checked_mul(code.coarse_step_bits())
+            .ok_or_else(|| ModelError::InvalidShape("ring coarse bit count overflow".into()))?;
         let w_c = b_c.div_ceil(32);
-        let w_f = (n_steps * code.fine_bits()) / 8;
-        Ok((w_c + w_f, w_c, w_f))
+        let f_bits = n_steps
+            .checked_mul(code.fine_bits())
+            .ok_or_else(|| ModelError::InvalidShape("ring fine bit count overflow".into()))?;
+        let w_f = f_bits / 8;
+        let total = w_c
+            .checked_add(w_f)
+            .ok_or_else(|| ModelError::InvalidShape("ring word count overflow".into()))?;
+        Ok((total, w_c, w_f))
     } else {
-        let b = n_steps * code.step_bits();
+        let b = n_steps
+            .checked_mul(code.step_bits())
+            .ok_or_else(|| ModelError::InvalidShape("ring bit count overflow".into()))?;
         let w = b.div_ceil(32);
         Ok((w, w, 0))
     }
@@ -295,7 +305,9 @@ pub fn row_words(cols: usize, code: TrellisCode) -> Result<usize, ModelError> {
     } else {
         0
     };
-    Ok(full * code.tile_words() + tail_words)
+    full.checked_mul(code.tile_words())
+        .and_then(|v| v.checked_add(tail_words))
+        .ok_or_else(|| ModelError::InvalidShape("packedrow row_words overflow".into()))
 }
 
 /// Validates that all unused low pad bits in a trellis ring are zero (FITQ §5.6, §6.2, §11.1).
@@ -313,8 +325,13 @@ pub fn check_ring_pad_bits(
         )));
     }
     let n_steps = n_vals / TRELLIS_STEP_VALUES;
-    let b_c = n_steps * code.coarse_step_bits();
-    let pad = 32 * w_c - b_c;
+    let b_c = n_steps
+        .checked_mul(code.coarse_step_bits())
+        .ok_or_else(|| ModelError::InvalidShape("ring coarse bit count overflow".into()))?;
+    let pad = w_c
+        .checked_mul(32)
+        .and_then(|v| v.checked_sub(b_c))
+        .ok_or_else(|| ModelError::InvalidShape("ring pad bit count overflow".into()))?;
     if pad == 0 {
         return Ok(true);
     }
@@ -476,10 +493,13 @@ pub fn decode_packed_rows(
             words.len()
         )));
     }
+    let total_elems = rows
+        .checked_mul(cols)
+        .ok_or_else(|| ModelError::InvalidShape("packedrow element count overflow".into()))?;
     let full = cols / TRELLIS_TILE_VALUES;
     let rem = cols % TRELLIS_TILE_VALUES;
     let w_tile = code.tile_words();
-    let mut out = vec![0u8; rows * cols];
+    let mut out = vec![0u8; total_elems];
 
     for r in 0..rows {
         let row_w = &words[r * rw..(r + 1) * rw];
@@ -602,7 +622,9 @@ pub fn repack_tile_row(
     dst: &mut [u32],
 ) -> Result<(), ModelError> {
     let w = code.tile_words();
-    let expected = k_tiles * w;
+    let expected = k_tiles
+        .checked_mul(w)
+        .ok_or_else(|| ModelError::InvalidShape("repack_tile_row word count overflow".into()))?;
     if canonical_row.len() != expected || dst.len() != expected {
         return Err(ModelError::InvalidShape(format!(
             "repack_tile_row expects {expected} words, got {} -> {}",
@@ -644,8 +666,12 @@ pub fn repack_tile_words(
     }
     let tr_count = n_rows / 16;
     let k_tiles = k_cols / 16;
-    let row_len = k_tiles * code.tile_words();
-    let expected = tr_count * row_len;
+    let row_len = k_tiles
+        .checked_mul(code.tile_words())
+        .ok_or_else(|| ModelError::InvalidShape("repack_tile_words row length overflow".into()))?;
+    let expected = tr_count
+        .checked_mul(row_len)
+        .ok_or_else(|| ModelError::InvalidShape("repack_tile_words total overflow".into()))?;
     if canonical.len() != expected {
         return Err(ModelError::InvalidShape(format!(
             "repack_tile_words expects {expected} words, got {}",
@@ -676,8 +702,12 @@ pub fn unrepack_tile_words(
     let tr_count = n_rows / 16;
     let k_tiles = k_cols / 16;
     let w = code.tile_words();
-    let row_len = k_tiles * w;
-    let expected = tr_count * row_len;
+    let row_len = k_tiles.checked_mul(w).ok_or_else(|| {
+        ModelError::InvalidShape("unrepack_tile_words row length overflow".into())
+    })?;
+    let expected = tr_count
+        .checked_mul(row_len)
+        .ok_or_else(|| ModelError::InvalidShape("unrepack_tile_words total overflow".into()))?;
     if repacked.len() != expected {
         return Err(ModelError::InvalidShape(format!(
             "unrepack_tile_words expects {expected} words, got {}",

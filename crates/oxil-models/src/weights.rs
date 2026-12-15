@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::ModelError;
 use crate::config::{QuantizationMap, QuantizationSpec};
-use crate::fitq::weights::hash_sign_tensor_blake3;
+use crate::fitq::weights::hash_sign_bytes_blake3;
 use crate::fitq::{
     OqhConfig, Plain8Linear, TrellisCode, TrellisLinear, TrellisSwitchLinear, deduce_oqh_v2_spec,
     validate_no_oqh_v1_keys,
@@ -188,10 +188,19 @@ impl WeightStore {
     }
 
     fn take_oqh_v2_linear(&mut self, prefix: &str) -> Result<LinearWeights, ModelError> {
-        let words = self.take_tensor(&format!("{prefix}.tq_words"))?;
-        let rscale = self.take_tensor(&format!("{prefix}.tq_rscale"))?;
-        let isign = self.take_tensor(&format!("{prefix}.tq_isign"))?;
-        let osign = self.take_tensor(&format!("{prefix}.tq_osign"))?;
+        let words_key = format!("{prefix}.tq_words");
+        let rscale_key = format!("{prefix}.tq_rscale");
+        let isign_key = format!("{prefix}.tq_isign");
+        let osign_key = format!("{prefix}.tq_osign");
+        self.require_safetensors_dtype(&words_key, "U32")?;
+        self.require_safetensors_dtype(&rscale_key, "F32")?;
+        self.require_safetensors_dtype(&isign_key, "U32")?;
+        self.require_safetensors_dtype(&osign_key, "U32")?;
+        let isign_digest = self.hash_safetensors_bytes(&isign_key)?;
+        let words = self.take_tensor(&words_key)?;
+        let rscale = self.take_tensor(&rscale_key)?;
+        let isign = self.take_tensor(&isign_key)?;
+        let osign = self.take_tensor(&osign_key)?;
         let declared = self.oqh.as_ref().and_then(|c| c.resolve(prefix));
         let spec = deduce_oqh_v2_spec(
             prefix,
@@ -206,7 +215,6 @@ impl WeightStore {
                 "{prefix}: expected 2D dense oQh v2 tensor, got 3D MoE tensor"
             )));
         }
-        let isign_digest = hash_sign_tensor_blake3(&isign)?;
         Ok(LinearWeights::Trellis(Box::new(TrellisLinear {
             code: spec.code,
             out_features: spec.out_features,
@@ -268,10 +276,19 @@ impl WeightStore {
         &mut self,
         prefix: &str,
     ) -> Result<SwitchLinearWeights, ModelError> {
-        let words = self.take_tensor(&format!("{prefix}.tq_words"))?;
-        let rscale = self.take_tensor(&format!("{prefix}.tq_rscale"))?;
-        let isign = self.take_tensor(&format!("{prefix}.tq_isign"))?;
-        let osign = self.take_tensor(&format!("{prefix}.tq_osign"))?;
+        let words_key = format!("{prefix}.tq_words");
+        let rscale_key = format!("{prefix}.tq_rscale");
+        let isign_key = format!("{prefix}.tq_isign");
+        let osign_key = format!("{prefix}.tq_osign");
+        self.require_safetensors_dtype(&words_key, "U32")?;
+        self.require_safetensors_dtype(&rscale_key, "F32")?;
+        self.require_safetensors_dtype(&isign_key, "U32")?;
+        self.require_safetensors_dtype(&osign_key, "U32")?;
+        let isign_digest = self.hash_safetensors_bytes(&isign_key)?;
+        let words = self.take_tensor(&words_key)?;
+        let rscale = self.take_tensor(&rscale_key)?;
+        let isign = self.take_tensor(&isign_key)?;
+        let osign = self.take_tensor(&osign_key)?;
         let declared = self.oqh.as_ref().and_then(|c| c.resolve(prefix));
         let spec = deduce_oqh_v2_spec(
             prefix,
@@ -286,7 +303,6 @@ impl WeightStore {
                 "{prefix}: expected 3D MoE oQh v2 tensor, got 2D dense tensor"
             ))
         })?;
-        let isign_digest = hash_sign_tensor_blake3(&isign)?;
         Ok(SwitchLinearWeights::Trellis(Box::new(
             TrellisSwitchLinear {
                 code: spec.code,
@@ -332,7 +348,7 @@ impl WeightStore {
         MmapQuantizedTable::new(weight, scales, biases, &spec)
     }
 
-    fn open_mmap_view_2d(&mut self, key: &str) -> Result<MmapTensor2D, ModelError> {
+    fn open_mmap_shard_for_key(&mut self, key: &str) -> Result<&SafetensorsMmap, ModelError> {
         let shard_name = self
             .weight_map
             .get(key)
@@ -343,11 +359,32 @@ impl WeightStore {
             let mapped = SafetensorsMmap::open(&shard_path)?;
             self.mmap_shards.insert(shard_name.clone(), mapped);
         }
-        let shard = self
-            .mmap_shards
+        self.mmap_shards
             .get(&shard_name)
+            .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))
+    }
+
+    fn require_safetensors_dtype(&mut self, key: &str, expected: &str) -> Result<(), ModelError> {
+        let shard = self.open_mmap_shard_for_key(key)?;
+        let meta = shard
+            .meta(key)
             .ok_or_else(|| ModelError::MissingWeight(key.to_owned()))?;
-        shard.view_2d(key)
+        if meta.dtype_name != expected {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "{key}: expected safetensors dtype {expected}, got {}",
+                meta.dtype_name
+            )));
+        }
+        Ok(())
+    }
+
+    fn hash_safetensors_bytes(&mut self, key: &str) -> Result<[u8; 32], ModelError> {
+        let shard = self.open_mmap_shard_for_key(key)?;
+        Ok(hash_sign_bytes_blake3(shard.tensor_bytes(key)?))
+    }
+
+    fn open_mmap_view_2d(&mut self, key: &str) -> Result<MmapTensor2D, ModelError> {
+        self.open_mmap_shard_for_key(key)?.view_2d(key)
     }
 }
 
