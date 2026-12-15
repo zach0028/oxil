@@ -33,10 +33,10 @@ pub(crate) async fn predecode_uncached_media(
         return Ok(HashMap::new());
     }
     let vcfg = vision_cfg.cloned().ok_or_else(|| {
-        EngineError::Model(ModelError::InvalidShape(
+        EngineError::InvalidRequest(
             "vision is disabled (--vision off) or this checkpoint has no vision_tower weights"
                 .into(),
-        ))
+        )
     })?;
 
     let mut uncached = Vec::new();
