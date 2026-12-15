@@ -3,10 +3,11 @@
 //! Kept in `fitq::weights` and boxed inside [`crate::LinearWeights`] /
 //! [`crate::SwitchLinearWeights`] so affine and dense hot paths incur zero enum bloat.
 
-use oxil_backend::{EvalBatch, Tensor};
+use oxil_backend::{EvalBatch, MlxBackend, Tensor};
 
 use crate::ModelError;
 use crate::fitq::code::TrellisCode;
+use crate::weights::{LinearWeights, SwitchLinearWeights};
 
 /// Computes a 32-byte `blake3` digest over a slice of little-endian `u32` sign words.
 #[must_use]
@@ -188,4 +189,177 @@ impl TrellisMixedSwitchLinear {
             batch.push(s);
         }
     }
+}
+
+/// Fuses a homogeneous run of compatible [`TrellisLinear`] projections along output rows (`axis = 0`).
+pub(crate) fn fuse_trellis_run(
+    backend: &MlxBackend,
+    run: Vec<LinearWeights>,
+) -> Result<LinearWeights, ModelError> {
+    let mut iter = run.into_iter();
+    let Some(LinearWeights::Trellis(first)) = iter.next() else {
+        return Err(ModelError::InvalidShape(
+            "expected trellis linear in homogeneous run".into(),
+        ));
+    };
+    let mut total_out = first.out_features;
+    let code = first.code;
+    let in_features = first.in_features;
+    let rot_in = first.rot_in;
+    let rot_out = first.rot_out;
+    let isign = first.isign;
+    let isign_digest = first.isign_digest;
+    let mut words = vec![first.words];
+    let mut rscales = vec![first.rscale];
+    let mut osigns: Vec<Tensor> = first.osign.into_iter().collect();
+
+    for item in iter {
+        let LinearWeights::Trellis(t) = item else {
+            return Err(ModelError::InvalidShape(
+                "expected trellis linear in homogeneous run".into(),
+            ));
+        };
+        total_out = total_out.checked_add(t.out_features).ok_or_else(|| {
+            ModelError::InvalidShape("fused trellis out_features overflow".into())
+        })?;
+        words.push(t.words);
+        rscales.push(t.rscale);
+        if let Some(os) = t.osign {
+            osigns.push(os);
+        }
+    }
+    let fused_words = backend.concat_many(&words, 0)?;
+    let fused_rscale = backend.concat_many(&rscales, 0)?;
+    let fused_osign = if osigns.is_empty() {
+        None
+    } else {
+        Some(backend.concat_many(&osigns, 0)?)
+    };
+    let fused = TrellisLinear {
+        code,
+        out_features: total_out,
+        in_features,
+        rot_in,
+        rot_out,
+        words: fused_words,
+        rscale: fused_rscale,
+        isign,
+        osign: fused_osign,
+        isign_digest,
+    };
+    let mut batch = backend.eval_batch();
+    fused.push_eval(&mut batch);
+    batch.eval()?;
+    Ok(LinearWeights::Trellis(Box::new(fused)))
+}
+
+/// Fuses a homogeneous run of compatible [`Plain8Linear`] projections along output rows (`axis = 0`).
+pub(crate) fn fuse_plain8_run(
+    backend: &MlxBackend,
+    run: Vec<LinearWeights>,
+) -> Result<LinearWeights, ModelError> {
+    let mut iter = run.into_iter();
+    let Some(LinearWeights::Plain8(first)) = iter.next() else {
+        return Err(ModelError::InvalidShape(
+            "expected plain8 linear in homogeneous run".into(),
+        ));
+    };
+    let mut total_out = first.out_features;
+    let in_features = first.in_features;
+    let rot_in = first.rot_in;
+    let rot_out = first.rot_out;
+    let isign = first.isign;
+    let isign_digest = first.isign_digest;
+    let mut qs = vec![first.q];
+    let mut rscales = vec![first.rscale];
+    let mut osigns: Vec<Tensor> = first.osign.into_iter().collect();
+
+    for item in iter {
+        let LinearWeights::Plain8(p) = item else {
+            return Err(ModelError::InvalidShape(
+                "expected plain8 linear in homogeneous run".into(),
+            ));
+        };
+        total_out = total_out
+            .checked_add(p.out_features)
+            .ok_or_else(|| ModelError::InvalidShape("fused plain8 out_features overflow".into()))?;
+        qs.push(p.q);
+        rscales.push(p.rscale);
+        if let Some(os) = p.osign {
+            osigns.push(os);
+        }
+    }
+    let fused_q = backend.concat_many(&qs, 0)?;
+    let fused_rscale = backend.concat_many(&rscales, 0)?;
+    let fused_osign = if osigns.is_empty() {
+        None
+    } else {
+        Some(backend.concat_many(&osigns, 0)?)
+    };
+    let fused = Plain8Linear {
+        out_features: total_out,
+        in_features,
+        rot_in,
+        rot_out,
+        q: fused_q,
+        rscale: fused_rscale,
+        isign,
+        osign: fused_osign,
+        isign_digest,
+    };
+    let mut batch = backend.eval_batch();
+    fused.push_eval(&mut batch);
+    batch.eval()?;
+    Ok(LinearWeights::Plain8(Box::new(fused)))
+}
+
+/// Fuses two compatible stacked `MoE` [`TrellisSwitchLinear`] projections along `axis = 1`.
+pub(crate) fn fuse_trellis_switch_pair(
+    backend: &MlxBackend,
+    t1: TrellisSwitchLinear,
+    t2: TrellisSwitchLinear,
+) -> Result<SwitchLinearWeights, ModelError> {
+    let rot_out = usize::from(t1.rot_out);
+    if t1.code != t2.code
+        || t1.num_experts != t2.num_experts
+        || t1.in_features != t2.in_features
+        || t1.rot_in != t2.rot_in
+        || t1.rot_out != t2.rot_out
+        || t1.shared_isign != t2.shared_isign
+        || t1.isign_digest != t2.isign_digest
+        || t1.osign.is_some() != t2.osign.is_some()
+        || rot_out == 0
+        || !t1.out_features.is_multiple_of(rot_out)
+        || !t2.out_features.is_multiple_of(rot_out)
+        || !t1.out_features.is_multiple_of(16)
+        || !t2.out_features.is_multiple_of(16)
+    {
+        return Err(ModelError::InvalidShape(
+            "incompatible trellis switch linears during row fusion".into(),
+        ));
+    }
+    let words = backend.concat2(&t1.words, &t2.words, 1)?;
+    let rscale = backend.concat2(&t1.rscale, &t2.rscale, 1)?;
+    let osign = match (t1.osign, t2.osign) {
+        (Some(o1), Some(o2)) => Some(backend.concat2(&o1, &o2, 1)?),
+        _ => None,
+    };
+    let fused = TrellisSwitchLinear {
+        code: t1.code,
+        num_experts: t1.num_experts,
+        out_features: t1.out_features + t2.out_features,
+        in_features: t1.in_features,
+        rot_in: t1.rot_in,
+        rot_out: t1.rot_out,
+        words,
+        rscale,
+        isign: t1.isign,
+        osign,
+        shared_isign: t1.shared_isign,
+        isign_digest: t1.isign_digest,
+    };
+    let mut batch = backend.eval_batch();
+    fused.push_eval(&mut batch);
+    batch.eval()?;
+    Ok(SwitchLinearWeights::Trellis(Box::new(fused)))
 }

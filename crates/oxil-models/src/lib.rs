@@ -60,6 +60,7 @@ pub use tool_call::{
 };
 pub use vision_config::{VisionConfig, VisionSpecialTokens};
 pub use weights::{EmbeddingWeights, LinearWeights, SwitchLinearWeights, WeightStore};
+pub use weights_fuse::{fuse_linears_along_rows, fuse_switch_linears_along_rows};
 
 /// Errors encountered while reading, validating, or running model checkpoints.
 #[derive(Debug, Error)]
