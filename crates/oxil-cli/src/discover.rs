@@ -355,9 +355,19 @@ pub fn send_signal(pid: i32, sig: i32) {
     }
 }
 
+/// Builds a [`Command`] preferring a fixed macOS system path when present so headless SSH,
+/// `launchd`, and router daemons with a stripped `$PATH` (omitting `/usr/sbin`) still succeed.
+pub fn system_cmd(abs_path: &str, fallback: &str) -> Command {
+    if Path::new(abs_path).is_file() {
+        Command::new(abs_path)
+    } else {
+        Command::new(fallback)
+    }
+}
+
 /// Returns the PID listening on TCP `port`, if any.
 pub fn lsof_listener_pid(port: u16) -> Option<i32> {
-    let out = Command::new("lsof")
+    let out = system_cmd("/usr/sbin/lsof", "lsof")
         .args([&format!("-tiTCP:{port}"), "-sTCP:LISTEN"])
         .output()
         .ok()?;
@@ -380,9 +390,88 @@ pub fn read_log_tail(path: &Path, lines: usize) -> String {
     all[start..].join("\n")
 }
 
-/// Runs `sysctl -n <key>` and returns its trimmed string output.
+#[cfg(target_os = "macos")]
+fn sysctlbyname_string(key: &str) -> Option<String> {
+    use std::ffi::CString;
+
+    let cname = CString::new(key).ok()?;
+    let mut len: libc::size_t = 0;
+    // SAFETY: Standard macOS `sysctlbyname` size query with valid NUL-terminated key.
+    #[allow(unsafe_code)]
+    let rc_size = unsafe {
+        libc::sysctlbyname(
+            cname.as_ptr(),
+            std::ptr::null_mut(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc_size != 0 || len == 0 || len > 4096 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    // SAFETY: `buf` is allocated to `len` bytes matching the preceding `sysctlbyname` query.
+    #[allow(unsafe_code)]
+    let rc_val = unsafe {
+        libc::sysctlbyname(
+            cname.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc_val != 0 || len == 0 {
+        return None;
+    }
+    buf.truncate(len);
+    // Reject binary integer keys (e.g. `hw.memsize`) that are not NUL-terminated ASCII strings.
+    if buf.last() != Some(&0) {
+        return None;
+    }
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    let s = String::from_utf8(buf).ok()?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 && b != b'\t') {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn sysctlbyname_u64(key: &str) -> Option<u64> {
+    use std::ffi::CString;
+
+    let cname = CString::new(key).ok()?;
+    let mut val: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: `sysctlbyname` writes an 8-byte `u64` into `val` when returning 0.
+    #[allow(unsafe_code)]
+    let rc = unsafe {
+        libc::sysctlbyname(
+            cname.as_ptr(),
+            (&raw mut val).cast::<libc::c_void>(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && len == std::mem::size_of::<u64>() && val > 0).then_some(val)
+}
+
+/// Reads a macOS `sysctl` string key via native `sysctlbyname`, falling back to `/usr/sbin/sysctl`.
 pub fn sysctl_string(key: &str) -> Option<String> {
-    let out = Command::new("sysctl").args(["-n", key]).output().ok()?;
+    #[cfg(target_os = "macos")]
+    if let Some(val) = sysctlbyname_string(key) {
+        return Some(val);
+    }
+    let out = system_cmd("/usr/sbin/sysctl", "sysctl")
+        .args(["-n", key])
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -390,14 +479,21 @@ pub fn sysctl_string(key: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// Returns total unified RAM in bytes via `sysctl -n hw.memsize`.
+/// Returns total unified RAM in bytes via native `sysctlbyname("hw.memsize")` with `/usr/sbin/sysctl` fallback.
 pub fn unified_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    if let Some(bytes) = sysctlbyname_u64("hw.memsize") {
+        return Some(bytes);
+    }
     sysctl_string("hw.memsize")?.parse::<u64>().ok()
 }
 
-/// Returns macOS product version (e.g., `15.3.1`) via `sw_vers -productVersion`.
+/// Returns macOS product version (e.g., `26.6.2`) via `kern.osproductversion` or `/usr/bin/sw_vers`.
 pub fn macos_version() -> Option<String> {
-    let out = Command::new("sw_vers")
+    if let Some(v) = sysctl_string("kern.osproductversion") {
+        return Some(v);
+    }
+    let out = system_cmd("/usr/bin/sw_vers", "sw_vers")
         .arg("-productVersion")
         .output()
         .ok()?;

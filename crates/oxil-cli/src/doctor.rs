@@ -8,7 +8,8 @@ use crate::checkpoint_info::{CheckpointFormat, inspect_checkpoint_dir};
 use crate::client;
 use crate::discover::{
     find_in_path, find_server_bin, format_bytes, list_dflash_checkpoints, list_qwen4_checkpoints,
-    macos_version, normalize_checkpoint_path, same_path, sysctl_string, unified_ram_bytes,
+    macos_version, normalize_checkpoint_path, same_path, sysctl_string, system_cmd,
+    unified_ram_bytes,
 };
 use crate::profiles::{
     HardwareTier, PLE_AUTO_MMAP_THRESHOLD_GIB, render_memory_advisor, render_trellis_opt_in_hint,
@@ -374,7 +375,7 @@ fn check_libmlx() -> CheckRow {
 
     if lib_label.is_none()
         && let Some(bin) = &server_bin
-        && let Ok(out) = Command::new("otool")
+        && let Ok(out) = system_cmd("/usr/bin/otool", "otool")
             .args(["-L", &bin.display().to_string()])
             .output()
         && out.status.success()
@@ -706,7 +707,7 @@ fn check_disk_and_cache(cfg: &ServerConfig) -> CheckRow {
 }
 
 fn free_disk_bytes(path: &Path) -> Option<u64> {
-    let out = Command::new("df")
+    let out = system_cmd("/bin/df", "df")
         .args(["-k", &path.display().to_string()])
         .output()
         .ok()?;
