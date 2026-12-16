@@ -58,6 +58,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=src/ffi_fitq.rs");
     println!("cargo:rerun-if-changed=cpp/bridge.hpp");
     println!("cargo:rerun-if-changed=cpp/metal_direct.hpp");
+    println!("cargo:rerun-if-changed=cpp/metal_residency.hpp");
     println!("cargo:rerun-if-changed=cpp/metal_direct_shaders.hpp");
     println!("cargo:rerun-if-changed=cpp/metal_direct.mm");
     println!("cargo:rerun-if-changed=cpp/kernels.hpp");

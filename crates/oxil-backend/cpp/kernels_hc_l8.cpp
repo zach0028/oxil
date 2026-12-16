@@ -15,12 +15,24 @@ namespace {
 
 std::string make_hc_mma_header(bool use_bf16_mma) {
   std::string mma_defs = use_bf16_mma
-      ? "using OxilMmaT = bfloat;\nusing OxilSgmMat = simdgroup_bfloat8x8;\n"
-      : "using OxilMmaT = half;\nusing OxilSgmMat = simdgroup_half8x8;\n";
+      ? "#define OXIL_MMA_NEEDS_SCALE 0\nusing OxilMmaT = bfloat;\nusing OxilSgmMat = simdgroup_bfloat8x8;\n"
+      : "#define OXIL_MMA_NEEDS_SCALE 1\nusing OxilMmaT = half;\nusing OxilSgmMat = simdgroup_half8x8;\n";
   return "#include <metal_simdgroup_matrix>\n" + kQmvHeader + mma_defs + R"(
+inline float oxil_hc_half_simd_max(float v) {
+  v = metal::max(v, simd_shuffle_xor(v, 8));
+  v = metal::max(v, simd_shuffle_xor(v, 4));
+  v = metal::max(v, simd_shuffle_xor(v, 2));
+  v = metal::max(v, simd_shuffle_xor(v, 1));
+  return v;
+}
+
 template <int BITS>
 inline void oxil_hc_dequant_q16(
     const device uint8_t* p, float sf, float bf, threadgroup OxilMmaT* dst) {
+#if OXIL_MMA_NEEDS_SCALE
+  sf *= 64.0f;
+  bf *= 64.0f;
+#endif
   using V4 = vec<OxilMmaT, 4>;
   threadgroup V4* d4 = reinterpret_cast<threadgroup V4*>(dst);
   if constexpr (BITS == 4) {
@@ -105,6 +117,27 @@ const std::string kHcDownMmaSplitKSrc = R"(
   const uint xr = tid >> 4u;
   const uint xc4 = (tid & 15u) * 4u;
   threadgroup OxilMmaT* dst = my_ws + wr_local * W_STRIDE + wc16 * 16u;
+#if OXIL_MMA_NEEDS_SCALE
+  threadgroup float x_inv[8];
+  threadgroup float x_unscale[8];
+  {
+    float mx = 0.0f;
+    if (xr < M) {
+      for (uint ch = c_start; ch < c_end; ++ch) {
+        const device T* xp = xn + size_t(xr) * size_t(K) + size_t(ch * BK + xc4);
+        const vec<T, 4> xv = ((const device vec<T, 4>*)xp)[0];
+        mx = metal::max(mx, metal::max(metal::max(metal::abs(float(xv.x)), metal::abs(float(xv.y))),
+                                       metal::max(metal::abs(float(xv.z)), metal::abs(float(xv.w)))));
+      }
+    }
+    mx = oxil_hc_half_simd_max(mx);
+    if ((tid & 15u) == 0u) {
+      x_inv[xr] = (xr < M && mx > 0.0f) ? (1024.0f / mx) : 0.0f;
+      x_unscale[xr] = (xr < M && mx > 0.0f) ? (mx / (1024.0f * 64.0f)) : 0.0f;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 
   for (uint ch = c_start; ch < c_end; ++ch) {
     const uint k_base = ch * BK;
@@ -113,8 +146,15 @@ const std::string kHcDownMmaSplitKSrc = R"(
     if (xr < M) {
       const device T* xp = xn + size_t(xr) * size_t(K) + size_t(k_base + xc4);
       const vec<T, 4> xv = ((const device vec<T, 4>*)xp)[0];
+#if OXIL_MMA_NEEDS_SCALE
+      const float xi = x_inv[xr];
+      xd[0] = vec<OxilMmaT, 4>(
+          OxilMmaT(float(xv.x) * xi), OxilMmaT(float(xv.y) * xi),
+          OxilMmaT(float(xv.z) * xi), OxilMmaT(float(xv.w) * xi));
+#else
       xd[0] = vec<OxilMmaT, 4>(
           OxilMmaT(xv.x), OxilMmaT(xv.y), OxilMmaT(xv.z), OxilMmaT(xv.w));
+#endif
     } else {
       xd[0] = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
     }
@@ -153,7 +193,12 @@ const std::string kHcDownMmaSplitKSrc = R"(
     const uint r = e >> 3u;
     const uint col = row_base + (e & 7u);
     if (r < M && col < PR) {
-      part[(size_t(sp) * size_t(M) + size_t(r)) * size_t(PR) + size_t(col)] = sg_out[e];
+#if OXIL_MMA_NEEDS_SCALE
+      const float val = sg_out[e] * x_unscale[r];
+#else
+      const float val = sg_out[e];
+#endif
+      part[(size_t(sp) * size_t(M) + size_t(r)) * size_t(PR) + size_t(col)] = val;
     }
   }
 )";
@@ -197,6 +242,28 @@ const std::string kHcUpMixMmaSrc = R"(
   threadgroup float o_s[4 * 64];
   threadgroup OxilMmaT* my_ws = w_s + sg * (8u * W_STRIDE);
   threadgroup float* my_os = o_s + sg * 64u;
+#if OXIL_MMA_NEEDS_SCALE
+  threadgroup float a_inv[8];
+  threadgroup float a_unscale[8];
+  {
+    const uint ar = tid >> 4u;
+    const uint ac4 = (tid & 15u) * 4u;
+    float mx = 0.0f;
+    if (ar < M) {
+      for (uint ch = 0u; ch < 4u; ++ch) {
+        const vec<T, 4> av = ((const device vec<T, 4>*)(acts + size_t(ar) * size_t(R) + size_t(ch * 64u + ac4)))[0];
+        mx = metal::max(mx, metal::max(metal::max(metal::abs(float(av.x)), metal::abs(float(av.y))),
+                                       metal::max(metal::abs(float(av.z)), metal::abs(float(av.w)))));
+      }
+    }
+    mx = oxil_hc_half_simd_max(mx);
+    if ((tid & 15u) == 0u) {
+      a_inv[ar] = (ar < M && mx > 0.0f) ? (1024.0f / mx) : 0.0f;
+      a_unscale[ar] = (ar < M && mx > 0.0f) ? (mx / (1024.0f * 64.0f)) : 0.0f;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 
   for (uint blk = tid; blk < 512u; blk += 128u) {
     const uint r = blk >> 6u;
@@ -205,8 +272,15 @@ const std::string kHcUpMixMmaSrc = R"(
         reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(a_s + r * A_STRIDE + c4);
     if (r < M) {
       const vec<T, 4> av = ((const device vec<T, 4>*)(acts + size_t(r) * size_t(R) + size_t(c4)))[0];
+#if OXIL_MMA_NEEDS_SCALE
+      const float ai = a_inv[r];
+      ad[0] = vec<OxilMmaT, 4>(
+          OxilMmaT(float(av.x) * ai), OxilMmaT(float(av.y) * ai),
+          OxilMmaT(float(av.z) * ai), OxilMmaT(float(av.w) * ai));
+#else
       ad[0] = vec<OxilMmaT, 4>(
           OxilMmaT(av.x), OxilMmaT(av.y), OxilMmaT(av.z), OxilMmaT(av.w));
+#endif
     } else {
       ad[0] = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
     }
@@ -259,11 +333,19 @@ const std::string kHcUpMixMmaSrc = R"(
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (r0 < M && (h_base + c0) < H) {
       const size_t x_off = size_t(r0) * k_stride + size_t(s) * size_t(H) + size_t(h_base + c0);
+#if OXIL_MMA_NEEDS_SCALE
+      m0 += oxil_hc_gate_mul<T>(my_os[lane] * a_unscale[r0], xn[x_off]);
+#else
       m0 += oxil_hc_gate_mul<T>(my_os[lane], xn[x_off]);
+#endif
     }
     if (r1 < M && (h_base + c1) < H) {
       const size_t x_off = size_t(r1) * k_stride + size_t(s) * size_t(H) + size_t(h_base + c1);
+#if OXIL_MMA_NEEDS_SCALE
+      m1 += oxil_hc_gate_mul<T>(my_os[lane + 32u] * a_unscale[r1], xn[x_off]);
+#else
       m1 += oxil_hc_gate_mul<T>(my_os[lane + 32u], xn[x_off]);
+#endif
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -307,7 +389,7 @@ std::unique_ptr<HcDecodeOut> op_hc_decode_fused_l8(
   int h = int(hidden_size), r = int(lowrank_dim), k = 4 * h;
   int pr = has_inject ? (r + 4) : r;
   bool emit_y = has_write && emit_updated_hyper;
-  bool use_bf16_mma = (dt == mx::bfloat16 && direct_apple_gpu_family() >= 9u);
+  bool use_bf16_mma = (dt == mx::bfloat16 && direct_has_metal32_bfloat());
 
   std::unique_ptr<MlxArray> updated_arr;
   std::unique_ptr<MlxArray> xn_arr;

@@ -152,7 +152,7 @@ impl FullAttentionLayer {
     ) -> Result<(Tensor, Tensor), ModelError> {
         let shape = input.shape();
         let l_usize = shape.get(1).copied().unwrap_or(1);
-        if trunk_len >= l_usize {
+        if trunk_len >= l_usize || !self.can_use_fused(1) {
             return self.forward_verify_fused(backend, input, cache);
         }
         let tl = to_i32(trunk_len)?;

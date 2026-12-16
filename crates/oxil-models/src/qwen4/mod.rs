@@ -30,6 +30,7 @@ mod mtp;
 mod mtp_decode;
 mod mtp_sampled;
 mod multimodal;
+mod oracle;
 mod ple;
 mod ple_backing;
 mod ple_config;
@@ -74,6 +75,9 @@ pub use mtp::MtpDraftModel;
 pub use mtp_decode::MtpDecodeStats;
 pub use mtp_sampled::MtpSampleConfig;
 pub use multimodal::VisualSpan;
+pub use oracle::{
+    LayerTrace, LogitOracleMetrics, compare_layer_traces, compute_logit_oracle_metrics,
+};
 pub use ple_config::{
     DEFAULT_PLE_ROW_CACHE_BYTES, PLE_AUTO_MMAP_THRESHOLD_BYTES, PleOffloadMode, Qwen4LoadOptions,
     ResolvedPleBacking,
@@ -533,3 +537,7 @@ mod fitq_native_e2e_tests;
 #[cfg(test)]
 #[path = "oqh_e2e_tests.rs"]
 mod oqh_e2e_tests;
+
+#[cfg(test)]
+#[path = "oracle_tests.rs"]
+mod oracle_tests;

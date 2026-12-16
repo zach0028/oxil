@@ -21,12 +21,24 @@ mx::array one_expert_view(const mx::array& a) {
 
 std::string make_moe_slab_mma_header(bool use_bf16_mma) {
   std::string mma_defs = use_bf16_mma
-      ? "using OxilMmaT = bfloat;\nusing OxilSgmMat = simdgroup_bfloat8x8;\n"
-      : "using OxilMmaT = half;\nusing OxilSgmMat = simdgroup_half8x8;\n";
+      ? "#define OXIL_MMA_NEEDS_SCALE 0\nusing OxilMmaT = bfloat;\nusing OxilSgmMat = simdgroup_bfloat8x8;\n"
+      : "#define OXIL_MMA_NEEDS_SCALE 1\nusing OxilMmaT = half;\nusing OxilSgmMat = simdgroup_half8x8;\n";
   return "#include <metal_simdgroup_matrix>\n" + kMoeHeader + mma_defs + R"(
+inline float oxil_slab_half_simd_max(float v) {
+  v = metal::max(v, simd_shuffle_xor(v, 8));
+  v = metal::max(v, simd_shuffle_xor(v, 4));
+  v = metal::max(v, simd_shuffle_xor(v, 2));
+  v = metal::max(v, simd_shuffle_xor(v, 1));
+  return v;
+}
+
 template <int BITS>
 inline void oxil_slab_dequant_q16(
     const device uint8_t* p, float sf, float bf, threadgroup OxilMmaT* dst) {
+#if OXIL_MMA_NEEDS_SCALE
+  sf *= 64.0f;
+  bf *= 64.0f;
+#endif
   using V4 = vec<OxilMmaT, 4>;
   threadgroup V4* d4 = reinterpret_cast<threadgroup V4*>(dst);
   if constexpr (BITS == 4) {
@@ -232,6 +244,26 @@ const std::string kMoeSlabGuBigSrc = R"(
       + size_t(sg_is_up * uint(NI) + pair_base + local_col);
   const uint xr = tid >> 4u;
   const uint xc4 = (tid & 15u) * 4u;
+#if OXIL_MMA_NEEDS_SCALE
+  threadgroup float x_inv[8], x_unscale[8];
+  {
+    float mx = 0.0f;
+    if (xr < count) {
+      const device T* xp = x + size_t(tg_toks[xr]) * size_t(K);
+      for (uint ch = 0u; ch < uint(K) / BK; ++ch) {
+        const vec<T, 4> xv = ((const device vec<T, 4>*)(xp + size_t(ch * BK + xc4)))[0];
+        mx = metal::max(mx, metal::max(metal::max(metal::abs(float(xv.x)), metal::abs(float(xv.y))),
+                                       metal::max(metal::abs(float(xv.z)), metal::abs(float(xv.w)))));
+      }
+    }
+    mx = oxil_slab_half_simd_max(mx);
+    if ((tid & 15u) == 0u) {
+      x_inv[xr] = (xr < count && mx > 0.0f) ? (1024.0f / mx) : 0.0f;
+      x_unscale[xr] = (xr < count && mx > 0.0f) ? (mx / (1024.0f * 64.0f)) : 0.0f;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 
   for (uint ch = 0u; ch < uint(K) / BK; ++ch) {
     const uint k_base = ch * BK;
@@ -240,8 +272,15 @@ const std::string kMoeSlabGuBigSrc = R"(
     if (xr < count) {
       const vec<T, 4> xv =
           ((const device vec<T, 4>*)(x + size_t(tg_toks[xr]) * size_t(K) + size_t(k_base + xc4)))[0];
+#if OXIL_MMA_NEEDS_SCALE
+      const float xi = x_inv[xr];
+      xd[0] = vec<OxilMmaT, 4>(
+          OxilMmaT(float(xv.x) * xi), OxilMmaT(float(xv.y) * xi),
+          OxilMmaT(float(xv.z) * xi), OxilMmaT(float(xv.w) * xi));
+#else
       xd[0] = vec<OxilMmaT, 4>(
           OxilMmaT(xv.x), OxilMmaT(xv.y), OxilMmaT(xv.z), OxilMmaT(xv.w));
+#endif
     } else {
       xd[0] = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
     }
@@ -286,8 +325,14 @@ const std::string kMoeSlabGuBigSrc = R"(
       const uint m = e >> 3u;
       const uint col = pair_base + sg_half * 8u + (e & 7u);
       if (m < count) {
+#if OXIL_MMA_NEEDS_SCALE
+        const float sc = x_unscale[m];
+        const T g = T(gp[e] * sc);
+        const T uv = T(up[e] * sc);
+#else
         const T g = T(gp[e]);
         const T uv = T(up[e]);
+#endif
         act_out[size_t(start + m) * size_t(NI) + size_t(col)] = (g * oxil_mlx_sigmoid<T>(g)) * uv;
       }
     }
@@ -435,6 +480,26 @@ const std::string kMoeSlabDnBigSrc = R"(
   const size_t row_in_mat = (is_shared ? 0u : size_t(expert) * size_t(H)) + size_t(row_out);
   const uint xr = tid >> 4u;
   const uint xc4 = (tid & 15u) * 4u;
+#if OXIL_MMA_NEEDS_SCALE
+  threadgroup float a_inv[8], a_unscale[8];
+  {
+    float mx = 0.0f;
+    if (xr < count) {
+      const device T* ap = act + size_t(start + xr) * size_t(NI);
+      for (uint ch = 0u; ch < uint(NI) / BK; ++ch) {
+        const vec<T, 4> xv = ((const device vec<T, 4>*)(ap + size_t(ch * BK + xc4)))[0];
+        mx = metal::max(mx, metal::max(metal::max(metal::abs(float(xv.x)), metal::abs(float(xv.y))),
+                                       metal::max(metal::abs(float(xv.z)), metal::abs(float(xv.w)))));
+      }
+    }
+    mx = oxil_slab_half_simd_max(mx);
+    if ((tid & 15u) == 0u) {
+      a_inv[xr] = (xr < count && mx > 0.0f) ? (1024.0f / mx) : 0.0f;
+      a_unscale[xr] = (xr < count && mx > 0.0f) ? (mx / (1024.0f * 64.0f)) : 0.0f;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 
   for (uint ch = 0u; ch < uint(NI) / BK; ++ch) {
     const uint k_base = ch * BK;
@@ -443,8 +508,15 @@ const std::string kMoeSlabDnBigSrc = R"(
     if (xr < count) {
       const vec<T, 4> xv =
           ((const device vec<T, 4>*)(act + size_t(start + xr) * size_t(NI) + size_t(k_base + xc4)))[0];
+#if OXIL_MMA_NEEDS_SCALE
+      const float ai = a_inv[xr];
+      xd[0] = vec<OxilMmaT, 4>(
+          OxilMmaT(float(xv.x) * ai), OxilMmaT(float(xv.y) * ai),
+          OxilMmaT(float(xv.z) * ai), OxilMmaT(float(xv.w) * ai));
+#else
       xd[0] = vec<OxilMmaT, 4>(
           OxilMmaT(xv.x), OxilMmaT(xv.y), OxilMmaT(xv.z), OxilMmaT(xv.w));
+#endif
     } else {
       xd[0] = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
     }
@@ -486,8 +558,13 @@ const std::string kMoeSlabDnBigSrc = R"(
     const uint m = e >> 3u;
     const uint col = h_base + sg * 8u + (e & 7u);
     if (m < count) {
+#if OXIL_MMA_NEEDS_SCALE
+      const float val = sg_out[e] * a_unscale[m];
+#else
+      const float val = sg_out[e];
+#endif
       out_slots[size_t(tg_dst_slot[m]) * size_t(H) + size_t(col)] =
-          T(float(T(sg_out[e])) * tg_w[m]);
+          T(float(T(val)) * tg_w[m]);
     }
   }
 )";
@@ -626,7 +703,7 @@ std::unique_ptr<MlxArray> op_moe_grouped_l8(
     throw std::invalid_argument("op_moe_grouped_l8 unsupported geometry or dtype");
   }
 
-  bool use_bf16_mma = (dt == mx::bfloat16 && direct_apple_gpu_family() >= 9u);
+  bool use_bf16_mma = (dt == mx::bfloat16 && direct_has_metal32_bfloat());
   mx::array l_arr(static_cast<std::int32_t>(l_seq), mx::int32);
   mx::array xc = mx::contiguous(x.inner);
   mx::array rlc_raw = router_logits.inner.dtype() == dt

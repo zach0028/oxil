@@ -11,6 +11,7 @@ struct GpuCapabilitiesRaw;
 
 GpuCapabilitiesRaw probe_gpu_capabilities();
 std::uint32_t direct_apple_gpu_family();
+bool direct_has_metal32_bfloat();
 bool mlx_is_nax_available();
 
 void direct_residency_register(const MlxArray& arr);
