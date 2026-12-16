@@ -336,8 +336,11 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
 
     let (engine, mlx_version) = if cli.no_load {
         let backend = MlxBackend::new()?;
+        info!(gpu = %backend.gpu_capabilities().summary_line(), "Metal Direct runtime initialized");
         (None, backend.version())
     } else {
+        let backend_probe = MlxBackend::new()?;
+        info!(gpu = %backend_probe.gpu_capabilities().summary_line(), "Metal Direct runtime initialized");
         let ckpt = resolve_checkpoint_dir(&model_root)?;
         info!(
             checkpoint = %ckpt.display(),
