@@ -205,9 +205,12 @@ def run_multicontext(
         msg2 = resp2["choices"][0]["message"]["content"]
         usage2 = resp2.get("usage", {})
         t_post = mon.sample(f"ctx_{ctx}_after")
+        ptok = usage1.get("prompt_tokens") or 0
+        prompt_range_ok = (ctx < 1024) or (0.65 * ctx <= ptok <= 1.50 * ctx)
         row = {
             "target_ctx": ctx,
-            "prompt_tokens": usage1.get("prompt_tokens"),
+            "prompt_tokens": ptok,
+            "prompt_range_ok": prompt_range_ok,
             "cold_wall_ms": round(wall1_ms, 1),
             "needles_ok": int(hit_a) + int(hit_b),
             "warm_prompt_tokens": usage2.get("prompt_tokens"),
@@ -277,7 +280,7 @@ def run_coding(
         tps = comp / max(wall_ms / 1000.0, 1e-6)
         speeds.append(tps)
         code = extract_python_code(content)
-        script = f"{code}\n\n{tests}\nprint('OK')\n"
+        script = f"{code}\n\n{tests}\nprint('__OXIL_TEST_OK__')\n"
         ok = False
         err = ""
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
@@ -290,7 +293,8 @@ def run_coding(
                 text=True,
                 timeout=8,
             )
-            ok = proc.returncode == 0 and "OK" in proc.stdout
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            ok = proc.returncode == 0 and bool(lines) and lines[-1] == "__OXIL_TEST_OK__"
             if not ok:
                 err = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["failed"]
                 err = err[0][:160]
@@ -415,9 +419,15 @@ def run_agentic(base_url: str, model_id: str, mon: HostHealthMonitor) -> dict[st
     call_id = "call_1"
     if tcalls:
         call_id = tcalls[0].get("id", "call_1")
-        args = json.loads(tcalls[0]["function"]["arguments"])
-        schema_bool_ok = isinstance(args.get("enabled"), bool) and args.get("enabled") is True
-        schema_str_ok = isinstance(args.get("literal_label"), str) and args.get("literal_label") == "True"
+        try:
+            args = json.loads(tcalls[0]["function"]["arguments"])
+        except (KeyError, TypeError, json.JSONDecodeError):
+            args = {}
+        if isinstance(args, dict):
+            schema_bool_ok = isinstance(args.get("enabled"), bool) and args.get("enabled") is True
+            schema_str_ok = (
+                isinstance(args.get("literal_label"), str) and args.get("literal_label") == "True"
+            )
 
     # Multi-turn replay (Turn 2..5) exercising hot_live & hot_rewind.
     messages.append(msg1)
@@ -598,6 +608,36 @@ def main() -> int:
     summary_path = out_dir / "summary.json"
     summary_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"Wrote audit summary to {summary_path}", flush=True)
+
+    failures: list[str] = []
+    if "multicontext" in report["suites"]:
+        for r in report["suites"]["multicontext"].get("results", []):
+            if r.get("needles_ok", 0) < 2 or r.get("warm_needles_ok", 0) < 2:
+                failures.append(
+                    f"multicontext ctx={r.get('target_ctx')} needles cold={r.get('needles_ok')}/2 warm={r.get('warm_needles_ok')}/2"
+                )
+            if not r.get("prompt_range_ok", True):
+                failures.append(
+                    f"multicontext ctx={r.get('target_ctx')} prompt_tokens={r.get('prompt_tokens')} out of range"
+                )
+    if "coding" in report["suites"]:
+        cr = report["suites"]["coding"]
+        if cr.get("passed", 0) < cr.get("total", 0):
+            failures.append(f"coding {cr.get('passed')}/{cr.get('total')}")
+    if "agentic" in report["suites"]:
+        ag = report["suites"]["agentic"]
+        if not (ag.get("schema_bool_ok") and ag.get("schema_str_ok") and ag.get("hot_rewind_ok")):
+            failures.append(f"agentic failed: {ag}")
+    if "length-flush" in report["suites"]:
+        if not report["suites"]["length-flush"].get("all_ok"):
+            failures.append("length-flush failed")
+    if "stochastic" in report["suites"]:
+        st = report["suites"]["stochastic"]
+        if st.get("zero_think", 0) > 1:
+            failures.append(f"stochastic zero_think={st.get('zero_think')}/5")
+    if failures:
+        print(f"AUDIT FAILED: {'; '.join(failures)}", file=sys.stderr)
+        return 1
     return 0
 
 

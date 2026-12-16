@@ -140,12 +140,14 @@ impl Qwen4MoeModel {
             &[],
             DFlashTapMode::LayerOutputMean,
             true,
+            false,
         )? {
             let commit_indices: Vec<usize> = (0..tokens.len()).collect();
-            let _ = self.commit_verify_direct(cache, &dir.state, &commit_indices)?;
-            if let Some(logits) = dir.logits {
-                return Ok(logits);
-            }
+            let _ =
+                self.commit_verify_direct(backend, cache, &dir.state, &commit_indices, 0, false)?;
+            return dir.logits.ok_or_else(|| {
+                ModelError::InvalidShape("direct verify oracle did not return logits".into())
+            });
         }
         let (logits, _, state, _) = self.forward_verify_batch_tapped(
             backend,
@@ -178,22 +180,32 @@ pub fn compute_logit_oracle_metrics(
         )));
     }
     let mut max_abs = 0.0_f32;
+    let mut non_finite = false;
     for (&c, &r) in cand_vec.iter().zip(ref_vec.iter()) {
-        let d = (c - r).abs();
-        if d > max_abs {
-            max_abs = d;
+        if !c.is_finite() || !r.is_finite() {
+            non_finite = true;
+            max_abs = f32::NAN;
+        } else if !non_finite {
+            let d = (c - r).abs();
+            if d > max_abs {
+                max_abs = d;
+            }
         }
     }
     let cand_top5 = top_k_indices(&cand_vec, 5);
     let ref_top5 = top_k_indices(&ref_vec, 5);
     let cand_top1 = cand_top5[0];
     let ref_top1 = ref_top5[0];
-    let top5_overlap = cand_top5.iter().filter(|id| ref_top5.contains(id)).count();
+    let top5_overlap = if non_finite {
+        0
+    } else {
+        cand_top5.iter().filter(|id| ref_top5.contains(id)).count()
+    };
 
     Ok(LogitOracleMetrics {
-        kl_fwd,
-        kl_rev,
-        top1_match: cand_top1 == ref_top1,
+        kl_fwd: if non_finite { f64::NAN } else { kl_fwd },
+        kl_rev: if non_finite { f64::NAN } else { kl_rev },
+        top1_match: !non_finite && cand_top1 == ref_top1,
         top5_overlap,
         max_abs_logit_diff: max_abs,
         cand_top1,
@@ -228,7 +240,14 @@ pub fn compare_layer_traces(
         let mut max_abs = 0.0_f32;
         let mut diff_sq = 0.0_f64;
         let mut ref_sq = 0.0_f64;
+        let mut non_finite = false;
         for (&a, &b) in cv.iter().zip(rv.iter()) {
+            if !a.is_finite() || !b.is_finite() {
+                non_finite = true;
+                max_abs = f32::NAN;
+                diff_sq = f64::NAN;
+                break;
+            }
             let d = (a - b).abs();
             if d > max_abs {
                 max_abs = d;
@@ -236,7 +255,11 @@ pub fn compare_layer_traces(
             diff_sq += f64::from(a - b) * f64::from(a - b);
             ref_sq += f64::from(b) * f64::from(b);
         }
-        let rel_l2 = (diff_sq.sqrt() / (ref_sq.sqrt() + 1e-12)) as f32;
+        let rel_l2 = if non_finite {
+            f32::NAN
+        } else {
+            (diff_sq.sqrt() / (ref_sq.sqrt() + 1e-12)) as f32
+        };
         out.push(LayerTrace {
             layer_idx,
             max_abs_diff: max_abs,

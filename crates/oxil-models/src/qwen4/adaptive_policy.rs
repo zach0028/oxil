@@ -20,19 +20,21 @@ pub(super) const THINK_CLOSE_ID: u32 = 248_069;
 const CODE_FENCE_ID: u32 = 71_093;
 const SPACE_CODE_FENCE_ID: u32 = 52_451;
 /// Consecutive `DFlash2` steps evaluated outside code blocks before dropping down to `MTP`.
-const DFLASH_EVAL_WINDOW: usize = 4;
+const DFLASH_EVAL_WINDOW: usize = 6;
 /// Wider evaluation window inside fenced code blocks so one hard line never ejects `DFlash2`.
 const DFLASH_CODE_EVAL_WINDOW: usize = 8;
+/// Wider evaluation window under stochastic sampling (`temperature > 0.0`) to absorb variance.
+const DFLASH_STOCHASTIC_EVAL_WINDOW: usize = 10;
 /// Initial `MTP` steps outside `<tool_call>` before re-probing `DFlash2`.
 const MTP_REPROBE_MIN_INTERVAL: usize = 24;
-/// Maximum exponential-backoff interval (`24 -> 48 -> 96 -> 192`) during long low-AL prose/`<think>`.
-const MTP_REPROBE_MAX_INTERVAL: usize = 192;
+/// Maximum exponential-backoff interval (`24 -> 48`) so recovery after low-AL prose is fast.
+const MTP_REPROBE_MAX_INTERVAL: usize = 48;
 /// Max deferred tokens queued before a single batched 1-layer `HotMtpState` catch-up flush.
 pub(super) const MAX_DEFERRED_MTP_TOKENS: usize = 1_024;
 /// Max deferred tap tokens queued before a single batched `DFlashKvRing` catch-up flush.
 pub(super) const MAX_DEFERRED_DFLASH_TOKENS: usize = 512;
-/// Default `DFlash2 / MTP` step-latency ratio before `MTP` has been observed (`~38ms / ~24ms`).
-const DEFAULT_STEP_TIME_RATIO: f64 = 1.55;
+/// Default `DFlash2 / MTP` step-latency ratio before `MTP` has been observed (Direct Metal `~27ms / ~20ms`).
+const DEFAULT_STEP_TIME_RATIO: f64 = 1.35;
 /// Relative margin below `MTP` expected tok/s before switching `DFlash2 -> MTP` (prose / code).
 const SWITCH_TO_MTP_RATIO: f64 = 0.88;
 const SWITCH_TO_MTP_CODE_RATIO: f64 = 0.78;
@@ -51,12 +53,14 @@ pub(super) enum ActiveDrafter {
 #[derive(Debug, Clone)]
 pub(super) struct AdaptivePolicy {
     pub(super) active: ActiveDrafter,
+    stochastic: bool,
     in_tool_call: bool,
     in_code_fence: bool,
     df_win_steps: usize,
     df_win_toks: usize,
     df_win_secs: f64,
     df_windows_passed: usize,
+    df_low_streak: usize,
     mtp_steps_since_probe: usize,
     mtp_reprobe_interval: usize,
     mtp_ema_al: f64,
@@ -68,15 +72,22 @@ pub(super) struct AdaptivePolicy {
 impl AdaptivePolicy {
     pub(super) fn new(first_tok: TokenId, _prompt_len: usize, stochastic: bool) -> Self {
         let mtp_ema_al = if stochastic { 1.70 } else { 1.85 };
-        Self::with_fallback(first_tok, mtp_ema_al, DEFAULT_STEP_TIME_RATIO, (1.10, 2.30))
+        Self::with_fallback(
+            first_tok,
+            stochastic,
+            mtp_ema_al,
+            DEFAULT_STEP_TIME_RATIO,
+            (1.10, 2.30),
+        )
     }
 
-    pub(super) fn new_l1_fallback(first_tok: TokenId) -> Self {
-        Self::with_fallback(first_tok, 1.0, 2.30, (1.5, 3.5))
+    pub(super) fn new_l1_fallback(first_tok: TokenId, stochastic: bool) -> Self {
+        Self::with_fallback(first_tok, stochastic, 1.0, 1.85, (1.25, 3.0))
     }
 
     fn with_fallback(
         first_tok: TokenId,
+        stochastic: bool,
         fallback_al: f64,
         default_step_ratio: f64,
         ratio_bounds: (f64, f64),
@@ -92,12 +103,14 @@ impl AdaptivePolicy {
             } else {
                 ActiveDrafter::DFlash
             },
+            stochastic,
             in_tool_call,
             in_code_fence,
             df_win_steps: 0,
             df_win_toks: 0,
             df_win_secs: 0.0,
             df_windows_passed: 0,
+            df_low_streak: 0,
             mtp_steps_since_probe: 0,
             mtp_reprobe_interval: MTP_REPROBE_MIN_INTERVAL,
             mtp_ema_al: fallback_al,
@@ -126,7 +139,16 @@ impl AdaptivePolicy {
         self.df_win_steps += 1;
         self.df_win_toks += emitted.len();
         self.df_win_secs += step_secs;
-        let (eval_win, ratio) = if self.in_code_fence {
+        let (eval_win, ratio) = if self.stochastic {
+            (
+                DFLASH_STOCHASTIC_EVAL_WINDOW,
+                if self.in_code_fence {
+                    SWITCH_TO_MTP_CODE_RATIO
+                } else {
+                    SWITCH_TO_MTP_RATIO
+                },
+            )
+        } else if self.in_code_fence {
             (DFLASH_CODE_EVAL_WINDOW, SWITCH_TO_MTP_CODE_RATIO)
         } else {
             (DFLASH_EVAL_WINDOW, SWITCH_TO_MTP_RATIO)
@@ -142,11 +164,18 @@ impl AdaptivePolicy {
             let min_df_al = self.mtp_ema_al * time_ratio * ratio;
             self.reset_dflash_window();
             if df_al < min_df_al {
-                // Back off exponentially if DFlash2 failed immediately on its first probe window.
-                let backoff = self.df_windows_passed == 0;
+                if self.stochastic {
+                    self.df_low_streak += 1;
+                    if self.df_low_streak < 2 {
+                        return false;
+                    }
+                }
+                // Only back off on a failed re-probe once MTP latency has actually been observed.
+                let backoff = self.df_windows_passed == 0 && self.mtp_ema_secs.is_some();
                 self.switch_to_mtp(backoff);
                 return true;
             }
+            self.df_low_streak = 0;
             self.df_windows_passed += 1;
             self.mtp_reprobe_interval = MTP_REPROBE_MIN_INTERVAL;
         }
@@ -197,6 +226,7 @@ impl AdaptivePolicy {
             self.active = ActiveDrafter::DFlash;
             self.reset_dflash_window();
             self.df_windows_passed = 0;
+            self.df_low_streak = 0;
             self.mtp_steps_since_probe = 0;
             return true;
         }
@@ -213,6 +243,7 @@ impl AdaptivePolicy {
         self.active = ActiveDrafter::Mtp;
         self.reset_dflash_window();
         self.df_windows_passed = 0;
+        self.df_low_streak = 0;
         self.mtp_steps_since_probe = 0;
         if backoff_probe {
             self.mtp_reprobe_interval =
@@ -325,27 +356,27 @@ mod tests {
     fn adaptive_policy_backs_off_on_prose_and_triggers_on_open_code_fence() {
         let mut p = AdaptivePolicy::new(TokenId(42), 60_000, false);
         assert_eq!(p.active, ActiveDrafter::DFlash);
-        // Fail initial DFlash2 window (prose) -> switch to MTP and back off interval 24 -> 48.
+        // Fail initial cold DFlash2 window (before MTP latency measured): stay at min interval 24.
         for _ in 0..(DFLASH_EVAL_WINDOW - 1) {
             assert!(!p.observe_dflash(&[TokenId(1), TokenId(2)], 0.055));
         }
         assert!(p.observe_dflash(&[TokenId(3), TokenId(4)], 0.055));
         assert_eq!(p.active, ActiveDrafter::Mtp);
-        assert_eq!(p.mtp_reprobe_interval, 48);
+        assert_eq!(p.mtp_reprobe_interval, MTP_REPROBE_MIN_INTERVAL);
 
-        // Stay in MTP for 47 steps; step 48 re-probes DFlash2.
-        for _ in 0..47 {
+        // Stay in MTP for 23 steps; step 24 re-probes DFlash2.
+        for _ in 0..(MTP_REPROBE_MIN_INTERVAL - 1) {
             assert!(!p.observe_mtp(&[TokenId(10), TokenId(11)], 0.028));
         }
         assert!(p.observe_mtp(&[TokenId(10), TokenId(11)], 0.028));
         assert_eq!(p.active, ActiveDrafter::DFlash);
 
-        // Fail probe immediately -> backs off 48 -> 96.
+        // Fail re-probe immediately once MTP has been measured -> backs off 24 -> 48 (capped).
         for _ in 0..(DFLASH_EVAL_WINDOW - 1) {
             assert!(!p.observe_dflash(&[TokenId(1), TokenId(2)], 0.055));
         }
         assert!(p.observe_dflash(&[TokenId(3), TokenId(4)], 0.055));
-        assert_eq!(p.mtp_reprobe_interval, 96);
+        assert_eq!(p.mtp_reprobe_interval, MTP_REPROBE_MAX_INTERVAL);
 
         // Opening triple-backtick code fence immediately resets backoff and enters DFlash2.
         assert!(p.observe_mtp(&[TokenId(CODE_FENCE_ID), TokenId(99)], 0.028));
@@ -358,6 +389,30 @@ mod tests {
         assert!(!p.observe_mtp(&[TokenId(CODE_FENCE_ID), TokenId(198)], 0.028));
         assert_eq!(p.active, ActiveDrafter::Mtp);
         assert!(!p.in_code_fence);
+    }
+
+    #[test]
+    fn adaptive_policy_resists_stochastic_temp1_variance_hysteresis() {
+        let mut p = AdaptivePolicy::new(TokenId(42), 51_000, true);
+        assert_eq!(p.active, ActiveDrafter::DFlash);
+        // One unlucky 10-step window at AL=1.8 (temp=1.0 variance) must NOT eject DFlash2!
+        for _ in 0..DFLASH_STOCHASTIC_EVAL_WINDOW {
+            assert!(!p.observe_dflash(&[TokenId(1), TokenId(2)], 0.070));
+        }
+        assert_eq!(p.active, ActiveDrafter::DFlash);
+        // Recovery window (AL=4.0) clears the streak completely.
+        let four = [TokenId(1), TokenId(2), TokenId(3), TokenId(4)];
+        for _ in 0..DFLASH_STOCHASTIC_EVAL_WINDOW {
+            assert!(!p.observe_dflash(&four, 0.070));
+        }
+        assert_eq!(p.active, ActiveDrafter::DFlash);
+        assert_eq!(p.df_low_streak, 0);
+        // Two consecutive low windows (20 steps) cleanly drop down to MTP.
+        for _ in 0..(2 * DFLASH_STOCHASTIC_EVAL_WINDOW - 1) {
+            assert!(!p.observe_dflash(&[TokenId(1), TokenId(2)], 0.070));
+        }
+        assert!(p.observe_dflash(&[TokenId(1), TokenId(2)], 0.070));
+        assert_eq!(p.active, ActiveDrafter::Mtp);
     }
 
     #[test]

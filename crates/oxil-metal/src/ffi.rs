@@ -33,6 +33,7 @@ pub(crate) mod raw {
 
     #[derive(Clone)]
     struct DFlashLinearDesc {
+        kind: u32,
         w_buf: u64,
         w_off: u64,
         s_buf: u64,
@@ -44,6 +45,22 @@ pub(crate) mod raw {
         bits: u32,
         group_size: u32,
         is_f16: bool,
+        code_id: u32,
+        rot_in: u32,
+        rot_out: u32,
+        rscale_buf: u64,
+        rscale_off: u64,
+        isign_buf: u64,
+        isign_off: u64,
+        osign_buf: u64,
+        osign_off: u64,
+        shared_isign: bool,
+        is_mixed: bool,
+        expert_codes_buf: u64,
+        expert_codes_off: u64,
+        word_offsets_buf: u64,
+        word_offsets_off: u64,
+        row_words: u32,
     }
 
     #[derive(Clone)]
@@ -95,6 +112,7 @@ pub(crate) mod raw {
         output_multiplier: f32,
         softcap: f32,
         is_causal: bool,
+        norms_is_f16: bool,
         embed_tokens: DFlashLinearDesc,
         lm_head: DFlashLinearDesc,
         fc: DFlashLinearDesc,
@@ -333,6 +351,8 @@ pub(crate) mod raw {
             logits_out_off: u64,
             oracle_out_buf: u64,
             oracle_out_off: u64,
+            hidden_out_buf: u64,
+            hidden_out_off: u64,
             in_place_commit: bool,
             prefer_metal4: bool,
         ) -> Result<Qwen4StepOut>;
@@ -345,6 +365,8 @@ pub(crate) mod raw {
             trunk_len: u32,
             fork_idx: u32,
             expected_snap_gen: u64,
+            taps_out_buf: u64,
+            taps_out_off: u64,
             prefer_metal4: bool,
         ) -> Result<Qwen4CommitOut>;
 

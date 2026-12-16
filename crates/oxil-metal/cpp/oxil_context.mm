@@ -1,4 +1,5 @@
 #import "oxil_context.hpp"
+#import "shaders/qgemm_m4_nax.hpp"
 
 #include <IOKit/IOKitLib.h>
 #include <unistd.h>
@@ -144,7 +145,18 @@ OxilContext::OxilContext() {
     if (@available(macOS 26.0, *)) {
       queue_m4_ = [device_ newMTL4CommandQueue];
       caps_.has_metal4_queue = (queue_m4_ != nil);
-      caps_.has_metal4_nax = (caps_.apple_family >= 10 && caps_.has_metal4_queue);
+      if (caps_.apple_family >= 10 && caps_.has_metal4_queue) {
+        if (@available(macOS 26.2, *)) {
+          // Probe-compile NAX Metal 4.0 shader cleanly before enabling hardware NAX dispatch.
+          MTLCompileOptions* probe_opts = [[MTLCompileOptions alloc] init];
+          probe_opts.languageVersion = static_cast<MTLLanguageVersion>(4 << 16);
+          NSError* perr = nil;
+          NSString* psrc = [NSString stringWithUTF8String:kQgemmM4NaxSource];
+          id<MTLLibrary> plib = [device_ newLibraryWithSource:psrc options:probe_opts error:&perr];
+          id<MTLFunction> pfn = plib ? [plib newFunctionWithName:@"oxil_qgemm_q4_nax_m4"] : nil;
+          caps_.has_metal4_nax = (pfn != nil);
+        }
+      }
     }
 #endif
 
@@ -171,7 +183,7 @@ void OxilContext::init_binary_archive() {
 
   std::string os_build = ns_to_std(NSProcessInfo.processInfo.operatingSystemVersionString);
   std::ostringstream oss;
-  oss << "oxil_metal_" << sanitize_tag(caps_.device_name)
+  oss << "oxil_metal_v018r2_" << sanitize_tag(caps_.device_name)
       << "_a" << caps_.apple_family
       << "_" << std::hex << std::setw(12) << std::setfill('0')
       << (fnv1a_str(os_build) & 0xFFFFFFFFFFFFULL)
@@ -289,24 +301,39 @@ id<MTLComputePipelineState> OxilContext::get_pipeline(
     MTLComputePipelineDescriptor* pdesc = [[MTLComputePipelineDescriptor alloc] init];
     pdesc.computeFunction = fn;
     pdesc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
-    if (archive_) {
-      pdesc.binaryArchives = @[ archive_ ];
+    bool archive_hit = false;
+    {
+      std::lock_guard<std::mutex> alk(archive_mu_);
+      if (archive_) {
+        pdesc.binaryArchives = @[ archive_ ];
+        err = nil;
+        pso = [device_ newComputePipelineStateWithDescriptor:pdesc
+                                                     options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                  reflection:nil
+                                                       error:&err];
+        archive_hit = (pso != nil);
+      }
     }
-    err = nil;
-    pso = [device_ newComputePipelineStateWithDescriptor:pdesc
-                                                 options:MTLPipelineOptionNone
-                                              reflection:nil
-                                                   error:&err];
+    if (!pso) {
+      pdesc.binaryArchives = nil;
+      err = nil;
+      pso = [device_ newComputePipelineStateWithDescriptor:pdesc
+                                                   options:MTLPipelineOptionNone
+                                                reflection:nil
+                                                     error:&err];
+    }
     if (!pso) {
       throw std::runtime_error(
           "oxil-metal PSO creation failed (" + cache_key + "): " +
           ns_to_std(err.localizedDescription));
     }
-    if (archive_) {
-      NSError* add_err = nil;
-      if ([archive_ addComputePipelineFunctionsWithDescriptor:pdesc error:&add_err]) {
-        std::lock_guard<std::mutex> lk(pso_mu_);
-        archive_dirty_ = true;
+    if (!archive_hit) {
+      std::lock_guard<std::mutex> alk(archive_mu_);
+      if (archive_) {
+        NSError* add_err = nil;
+        if ([archive_ addComputePipelineFunctionsWithDescriptor:pdesc error:&add_err]) {
+          archive_dirty_ = true;
+        }
       }
     }
   }
@@ -317,7 +344,7 @@ id<MTLComputePipelineState> OxilContext::get_pipeline(
 }
 
 void OxilContext::flush_binary_archive() {
-  std::lock_guard<std::mutex> lk(pso_mu_);
+  std::lock_guard<std::mutex> lk(archive_mu_);
   if (!archive_ || !archive_dirty_ || archive_path_.empty()) return;
   @autoreleasepool {
     std::string tmp = archive_path_ + ".tmp." + std::to_string(getpid());
@@ -386,6 +413,7 @@ void OxilContext::clear_weight_residency() {
     weight_allocs_.clear();
     weight_bytes_ = 0;
     weight_res_dirty_ = false;
+    ++res_epoch_;
   }
 #endif
 }
@@ -393,6 +421,11 @@ void OxilContext::clear_weight_residency() {
 std::uint64_t OxilContext::resident_weight_count() const {
   std::lock_guard<std::mutex> lk(res_mu_);
   return static_cast<std::uint64_t>(weight_allocs_.size());
+}
+
+std::uint64_t OxilContext::weight_residency_epoch() const {
+  std::lock_guard<std::mutex> lk(res_mu_);
+  return res_epoch_;
 }
 
 void OxilContext::attach_residency_m3(id<MTLCommandBuffer> cb) {

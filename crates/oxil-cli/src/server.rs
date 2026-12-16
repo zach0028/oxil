@@ -374,7 +374,7 @@ pub fn cmd_logs(cfg: &ServerConfig) -> Result<(), String> {
         .create(true)
         .append(true)
         .open(cfg.log_file());
-    let err = Command::new("tail")
+    let err = crate::discover::system_cmd("/usr/bin/tail", "tail")
         .args(["-n", "40", "-f"])
         .arg(cfg.log_file())
         .exec();

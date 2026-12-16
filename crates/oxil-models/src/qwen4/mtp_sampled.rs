@@ -333,8 +333,8 @@ impl MtpDraftModel {
             let remaining = max_new_tokens - produced;
             if remaining == 1 {
                 let tv = Instant::now();
-                let logits = model.forward(backend, &[cur_tok], target_cache)?;
-                committed_tokens.push(cur_tok);
+                let (logits, h_out, _) =
+                    model.forward_verify_batch_logits(backend, &[cur_tok], target_cache)?;
                 let dists = SparseDist::from_tensor_rows_penalized(
                     backend,
                     &logits,
@@ -345,9 +345,21 @@ impl MtpDraftModel {
                 )?;
                 let next_tok = TokenId(dists[0].sample(&mut rng));
                 verify_secs += tv.elapsed().as_secs_f64();
+                let tc = Instant::now();
+                let mtp_out = self.forward_hidden_step(
+                    backend,
+                    &pending_h,
+                    &pending_toks,
+                    &model.embed_tokens,
+                    &mut mtp_state.cache,
+                )?;
+                backend.eval(&mtp_out)?;
+                backend.eval(&h_out)?;
+                mtp_state.tail_hidden = Some(h_out);
+                committed_tokens.push(cur_tok);
+                commit_secs += tc.elapsed().as_secs_f64();
                 verify_steps += 1;
                 produced += 1;
-                mtp_state.tail_hidden = None;
                 let _ = on_token(next_tok);
                 break;
             }
@@ -388,27 +400,47 @@ impl MtpDraftModel {
             let (p0, p1) = (&p_rows[0], &p_rows[1]);
             verify_secs += tv.elapsed().as_secs_f64();
 
-            let tc = Instant::now();
             let q_d = q_dist.prob(draft_tok.0).max(1e-12);
             let p_d = p0.prob(draft_tok.0);
             let accepted = rng.next_unit() * q_d <= p_d;
-            let (keep, bonus_or_fix) = if accepted {
-                (2usize, TokenId(p1.sample(&mut rng)))
+            let bonus_or_fix = if accepted {
+                TokenId(p1.sample(&mut rng))
             } else {
-                (1usize, TokenId(p0.sample_residual(&q_dist, &mut rng)))
+                TokenId(p0.sample_residual(&q_dist, &mut rng))
             };
+
+            // Emit to `on_token` BEFORE committing so mid-block EOS/stop rolls back any post-EOS
+            // draft token and keeps `HotSession` + `HotMtpState` aligned for Turn 2 `hot_live`.
+            let mut keep_going = true;
+            let mut emitted_draft = false;
+            if accepted {
+                produced += 1;
+                if on_token(draft_tok) {
+                    emitted_draft = true;
+                } else {
+                    keep_going = false;
+                }
+            }
+            if keep_going {
+                produced += 1;
+                keep_going = on_token(bonus_or_fix);
+            }
+
+            let tc = Instant::now();
+            let keep = if emitted_draft { 2usize } else { 1usize };
             model.commit_verify_state(backend, target_cache, verify_state, keep)?;
             committed_tokens.push(cur_tok);
-            if accepted {
+            if emitted_draft {
                 committed_tokens.push(draft_tok);
             }
             if let Some(seen) = seen_tokens.as_mut() {
-                if accepted {
+                if emitted_draft {
                     seen.insert(draft_tok.0);
                 }
-                seen.insert(bonus_or_fix.0);
+                if keep_going {
+                    seen.insert(bonus_or_fix.0);
+                }
             }
-            commit_secs += tc.elapsed().as_secs_f64();
 
             verify_steps += 1;
             proposed_drafts += 1;
@@ -420,24 +452,17 @@ impl MtpDraftModel {
                 mtp_state.materialize_quest(backend)?;
             }
 
-            let mut keep_going = true;
-            if accepted {
-                produced += 1;
-                keep_going = on_token(draft_tok);
-            }
-            if keep_going {
-                produced += 1;
-                keep_going = on_token(bonus_or_fix);
-            }
             if !keep_going || produced >= max_new_tokens {
-                let acc = if accepted { &[draft_tok][..] } else { &[] };
+                let acc = if emitted_draft { &[draft_tok][..] } else { &[] };
                 mtp_state.finalize_after_verify(self, model, backend, &target_hiddens, acc)?;
+                commit_secs += tc.elapsed().as_secs_f64();
                 break;
             }
+            commit_secs += tc.elapsed().as_secs_f64();
 
             pending_h = backend.slice(&target_hiddens, &[0, 0, 0], &[1, to_i32(keep)?, width])?;
             pending_toks.clear();
-            if accepted {
+            if emitted_draft {
                 pending_toks.push(draft_tok);
             }
             pending_toks.push(bonus_or_fix);

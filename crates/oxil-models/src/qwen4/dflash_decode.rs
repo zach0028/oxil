@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use oxil_backend::oxil_metal::RawBuf;
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
 
 use crate::ModelError;
@@ -12,30 +11,15 @@ use crate::qwen4::cache::Qwen4Cache;
 use crate::qwen4::dflash::DFlash2DraftModel;
 use crate::qwen4::dflash_config::DFlashKvRing;
 use crate::qwen4::dflash_conv::to_i32;
-use crate::qwen4::direct_target::DirectVerifyState;
+use crate::qwen4::direct_spec_ops::{
+    PendingTaps, commit_block_direct_or_mlx, flush_pending_taps, propose_block_with_pending,
+    verify_block_direct_or_mlx, verify_single_direct_or_mlx,
+};
 use crate::qwen4::mtp_decode::{MtpDecodeStats, build_mtp_stats};
 use crate::qwen4::mtp_sampled::{MtpSampleConfig, SparseDist, SplitMixRng};
 use crate::qwen4::spec_tree::{
-    SpecTreePlan, gather_tree_seq_3d, spec_tree_enabled, verify_greedy_tree,
+    SpecTreePlan, additive_spec_tree_enabled, truncating_spec_tree_enabled,
 };
-use crate::qwen4::spec_verify::VerifyState;
-
-enum PendingTaps {
-    Tensor(Tensor),
-    DirectRaw {
-        buf: RawBuf,
-        is_f16: bool,
-        n_ctx: usize,
-    },
-}
-
-enum VerifyBackendState {
-    Direct(DirectVerifyState),
-    Mlx {
-        state: VerifyState,
-        taps: Option<Tensor>,
-    },
-}
 
 impl DFlash2DraftModel {
     /// Runs 100% lossless greedy `DFlash2` (`block_size = 8`) speculative decoding and returns
@@ -94,13 +78,19 @@ impl DFlash2DraftModel {
     {
         let num_props = self.config().num_proposals();
         let tap_layers = &self.config().target_layer_ids;
-        let tap_width = to_i32(tap_layers.len() * self.config().hidden_size)?;
+        let tap_width_usize = tap_layers.len() * self.config().hidden_size;
+        let tap_width = to_i32(tap_width_usize)?;
         let temp = sample_cfg.map_or(0.0, |c| c.temperature);
         let mut prng = sample_cfg.map(|c| SplitMixRng::from_seed(c.seed));
         let mut seen_tokens: Option<HashSet<u32>> = sample_cfg
             .filter(|c| c.has_presence_penalty())
             .map(|_| HashSet::from([first_token.0]));
 
+        let tail_start = committed_tokens.len().saturating_sub(64);
+        ring.observe_token_ids(&committed_tokens[tail_start..]);
+        ring.observe_token_ids(&[first_token]);
+
+        let direct_l16 = model.supports_direct_l16(backend, target_cache);
         let mut cur_tok = first_token;
         let mut verify_steps = 0usize;
         let mut proposed_drafts = 0usize;
@@ -116,75 +106,33 @@ impl DFlash2DraftModel {
         while produced < max_new_tokens {
             let remaining = max_new_tokens - produced;
             if remaining == 1 {
-                match pending_taps.take() {
-                    Some(PendingTaps::Tensor(taps)) => {
-                        self.append_context_hidden_lazy(backend, &taps, ring)?;
-                    }
-                    Some(PendingTaps::DirectRaw { buf, is_f16, n_ctx }) => {
-                        let _ = self
-                            .append_context_raw_direct(model, backend, buf, is_f16, n_ctx, ring)?;
-                    }
-                    None => {}
-                }
-                let tv = Instant::now();
-                let need_logits = sample_cfg.is_some();
-                if let Some(dir) = model.try_forward_verify_direct(
+                flush_pending_taps(
+                    self,
+                    model,
                     backend,
-                    &[cur_tok],
-                    1,
-                    0,
-                    target_cache,
-                    tap_layers,
-                    self.tap_mode(),
-                    need_logits,
-                )? {
-                    let next_tok = if let Some(logits) = dir.logits.as_ref() {
-                        select_single_token(
-                            backend,
-                            logits,
-                            sample_cfg,
-                            prng.as_mut(),
-                            seen_tokens.as_ref(),
-                        )?
-                    } else {
-                        TokenId(dir.argmax_tokens[0])
-                    };
-                    verify_secs += tv.elapsed().as_secs_f64();
-                    let tc = Instant::now();
-                    let kept_raw = model.commit_verify_direct(target_cache, &dir.state, &[0])?;
-                    committed_tokens.push(cur_tok);
-                    ring.observe_token_ids(&[cur_tok]);
-                    if let Some((buf, is_f16, n_ctx)) = kept_raw {
-                        let _ = self
-                            .append_context_raw_direct(model, backend, buf, is_f16, n_ctx, ring)?;
-                    }
-                    commit_secs += tc.elapsed().as_secs_f64();
-                    verify_steps += 1;
-                    produced += 1;
-                    let _ = on_token(next_tok);
-                    break;
-                }
-                let (logits, _, _, maybe_taps) = model.forward_verify_batch_tapped(
-                    backend,
-                    &[cur_tok],
-                    target_cache,
-                    tap_layers,
-                    self.tap_mode(),
+                    ring,
+                    pending_taps.take(),
+                    tap_width,
+                    true,
                 )?;
-                let next_tok = select_single_token(
+                let tv = Instant::now();
+                let (next_tok, _, kept_tap) = verify_single_direct_or_mlx(
+                    model,
+                    self,
                     backend,
-                    &logits,
+                    cur_tok,
+                    target_cache,
                     sample_cfg,
                     prng.as_mut(),
                     seen_tokens.as_ref(),
+                    tap_width_usize,
+                    false,
                 )?;
                 verify_secs += tv.elapsed().as_secs_f64();
                 let tc = Instant::now();
                 committed_tokens.push(cur_tok);
                 ring.observe_token_ids(&[cur_tok]);
-                if let Some(taps) = maybe_taps {
-                    self.append_context_hidden(backend, &taps, ring)?;
-                }
+                flush_pending_taps(self, model, backend, ring, kept_tap, tap_width, false)?;
                 commit_secs += tc.elapsed().as_secs_f64();
                 verify_steps += 1;
                 produced += 1;
@@ -201,45 +149,34 @@ impl DFlash2DraftModel {
                     }
                 }
             }
-            let path = match pending_taps.take() {
-                Some(PendingTaps::DirectRaw { buf, is_f16, n_ctx }) => {
-                    if let Some(p) = self.try_propose_block_direct_raw(
-                        model,
-                        backend,
-                        cur_tok,
-                        ring,
-                        Some((buf, is_f16, n_ctx)),
-                        temp,
-                        &uniforms,
-                    )? {
-                        p
-                    } else {
-                        let _ = self
-                            .append_context_raw_direct(model, backend, buf, is_f16, n_ctx, ring)?;
-                        self.propose_block_fused(
-                            model, backend, cur_tok, ring, None, temp, &uniforms,
-                        )?
-                    }
-                }
-                Some(PendingTaps::Tensor(taps)) => self.propose_block_fused(
-                    model,
-                    backend,
-                    cur_tok,
-                    ring,
-                    Some(&taps),
-                    temp,
-                    &uniforms,
-                )?,
-                None => {
-                    self.propose_block_fused(model, backend, cur_tok, ring, None, temp, &uniforms)?
-                }
-            };
+            let path = propose_block_with_pending(
+                self,
+                model,
+                backend,
+                cur_tok,
+                ring,
+                pending_taps.take(),
+                tap_width,
+                temp,
+                &uniforms,
+            )?;
             draft_secs += td.elapsed().as_secs_f64();
 
             let max_props = num_props.min(remaining - 1);
             let (tree_plan, active_props) = if sample_cfg.is_none()
                 && max_props == num_props
-                && spec_tree_enabled()
+                && direct_l16
+                && additive_spec_tree_enabled()
+                && model.can_verify_tree(target_cache)
+                && let Some(tree) = path
+                    .additive_tree
+                    .as_ref()
+                    .filter(|t| t.has_fork() && t.tokens.len() <= 16)
+            {
+                (tree.clone(), max_props)
+            } else if sample_cfg.is_none()
+                && max_props == num_props
+                && truncating_spec_tree_enabled()
                 && model.can_verify_tree(target_cache)
                 && let Some(tree) = path
                     .greedy_tree
@@ -248,7 +185,11 @@ impl DFlash2DraftModel {
             {
                 (tree.clone(), max_props)
             } else {
-                let dyn_k = path.dynamic_k.clamp(2, num_props).min(max_props);
+                let dyn_k = path
+                    .dynamic_k
+                    .min(num_props)
+                    .max(2.min(num_props))
+                    .min(max_props);
                 let mut verify_toks = Vec::with_capacity(1 + dyn_k);
                 verify_toks.push(cur_tok);
                 verify_toks.extend_from_slice(&path.tokens[..dyn_k]);
@@ -256,134 +197,27 @@ impl DFlash2DraftModel {
             };
 
             let tv = Instant::now();
-            let need_logits = sample_cfg.is_some();
-            let (accepted_toks, node_indices, bonus_or_fix, v_state) = if let Some(dir) = model
-                .try_forward_verify_direct(
-                    backend,
-                    &tree_plan.tokens,
-                    tree_plan.trunk_len,
-                    tree_plan.fork_idx,
-                    target_cache,
-                    tap_layers,
-                    self.tap_mode(),
-                    need_logits,
-                )? {
-                let (acc_t, n_idx, b_fix) = if let (Some(cfg), Some(r), Some(logits)) =
-                    (sample_cfg, prng.as_mut(), dir.logits.as_ref())
-                {
-                    let target_dists = SparseDist::from_tensor_rows_penalized(
-                        backend,
-                        logits,
-                        tree_plan.tokens.len(),
-                        cfg,
-                        seen_tokens.as_ref(),
-                        &path.tokens[..active_props],
-                    )?;
-                    let (acc, fix) = verify_stochastic_chain(
-                        &path.tokens[..active_props],
-                        &path.candidate_ids[..active_props],
-                        &path.q_rows[..active_props],
-                        &target_dists,
-                        r,
-                    );
-                    (
-                        path.tokens[..acc].to_vec(),
-                        (0..=acc).collect::<Vec<usize>>(),
-                        fix,
-                    )
-                } else {
-                    let raw_ids: Vec<i32> = dir
-                        .argmax_tokens
-                        .iter()
-                        .map(|&id| i32::try_from(id).unwrap_or(0))
-                        .collect();
-                    if tree_plan.has_fork() {
-                        let out = verify_greedy_tree(&tree_plan, &raw_ids)?;
-                        (out.accepted_tokens, out.node_indices, out.bonus_or_fix)
-                    } else {
-                        let (acc, fix) =
-                            verify_greedy_chain(&path.tokens[..active_props], &raw_ids)?;
-                        (
-                            path.tokens[..acc].to_vec(),
-                            (0..=acc).collect::<Vec<usize>>(),
-                            fix,
-                        )
-                    }
-                };
-                let _ = dir.raw_taps;
-                (acc_t, n_idx, b_fix, VerifyBackendState::Direct(dir.state))
-            } else {
-                let (logits, _, verify_state, maybe_taps) = if tree_plan.has_fork() {
-                    model.forward_verify_tree_tapped(
-                        backend,
-                        &tree_plan,
-                        target_cache,
-                        tap_layers,
-                        self.tap_mode(),
-                    )?
-                } else {
-                    model.forward_verify_batch_tapped(
-                        backend,
-                        &tree_plan.tokens,
-                        target_cache,
-                        tap_layers,
-                        self.tap_mode(),
-                    )?
-                };
-                let (acc_t, n_idx, b_fix) = if let (Some(cfg), Some(r)) =
-                    (sample_cfg, prng.as_mut())
-                {
-                    let target_dists = SparseDist::from_tensor_rows_penalized(
-                        backend,
-                        &logits,
-                        tree_plan.tokens.len(),
-                        cfg,
-                        seen_tokens.as_ref(),
-                        &path.tokens[..active_props],
-                    )?;
-                    let (acc, fix) = verify_stochastic_chain(
-                        &path.tokens[..active_props],
-                        &path.candidate_ids[..active_props],
-                        &path.q_rows[..active_props],
-                        &target_dists,
-                        r,
-                    );
-                    (
-                        path.tokens[..acc].to_vec(),
-                        (0..=acc).collect::<Vec<usize>>(),
-                        fix,
-                    )
-                } else if tree_plan.has_fork() {
-                    let raw_ids = backend.argmax_tokens(&logits)?;
-                    let out = verify_greedy_tree(&tree_plan, &raw_ids)?;
-                    (out.accepted_tokens, out.node_indices, out.bonus_or_fix)
-                } else {
-                    let raw_ids = backend.argmax_tokens(&logits)?;
-                    let (acc, fix) = verify_greedy_chain(&path.tokens[..active_props], &raw_ids)?;
-                    (
-                        path.tokens[..acc].to_vec(),
-                        (0..=acc).collect::<Vec<usize>>(),
-                        fix,
-                    )
-                };
-                (
-                    acc_t,
-                    n_idx,
-                    b_fix,
-                    VerifyBackendState::Mlx {
-                        state: verify_state,
-                        taps: maybe_taps,
-                    },
-                )
-            };
-            let accepted = accepted_toks.len();
+            let verified = verify_block_direct_or_mlx(
+                model,
+                self,
+                backend,
+                &tree_plan,
+                &path.tokens[..active_props],
+                Some(&path),
+                target_cache,
+                sample_cfg,
+                prng.as_mut(),
+                seen_tokens.as_ref(),
+                false,
+            )?;
+            let accepted = verified.accepted_toks.len();
             verify_secs += tv.elapsed().as_secs_f64();
 
             // Emit to `on_token` BEFORE committing so mid-block EOS/stop rolls back any
             // post-EOS draft tokens and keeps `HotSession` 100% aligned for Turn 2 `hot_live`!
             let mut stop = false;
             let mut emitted_drafts = 0usize;
-            for &d in &accepted_toks {
+            for &d in &verified.accepted_toks {
                 produced += 1;
                 if !on_token(d) {
                     stop = true;
@@ -393,48 +227,25 @@ impl DFlash2DraftModel {
             }
             if !stop {
                 produced += 1;
-                if !on_token(bonus_or_fix) {
+                if !on_token(verified.bonus_or_fix) {
                     stop = true;
                 }
             }
 
             let tc = Instant::now();
             let keep = emitted_drafts + 1;
-            let commit_indices = &node_indices[..keep];
-            match v_state {
-                VerifyBackendState::Direct(d_state) => {
-                    if let Some((buf, is_f16, n_ctx)) =
-                        model.commit_verify_direct(target_cache, &d_state, commit_indices)?
-                    {
-                        pending_taps = Some(PendingTaps::DirectRaw { buf, is_f16, n_ctx });
-                    }
-                }
-                VerifyBackendState::Mlx {
-                    state: verify_state,
-                    taps: maybe_taps,
-                } => {
-                    if tree_plan.has_fork() {
-                        model.commit_verify_tree_state(
-                            backend,
-                            target_cache,
-                            verify_state,
-                            commit_indices,
-                        )?;
-                    } else {
-                        model.commit_verify_state(backend, target_cache, verify_state, keep)?;
-                    }
-                    if let Some(taps) = maybe_taps {
-                        let kept_taps = gather_tree_seq_3d(
-                            backend,
-                            &taps,
-                            &tree_plan,
-                            commit_indices,
-                            tap_width,
-                        )?;
-                        pending_taps = Some(PendingTaps::Tensor(kept_taps));
-                    }
-                }
-            }
+            let commit_indices = &verified.node_indices[..keep];
+            pending_taps = commit_block_direct_or_mlx(
+                model,
+                backend,
+                target_cache,
+                &tree_plan,
+                verified.v_state,
+                commit_indices,
+                tap_width_usize,
+                tap_width,
+                true,
+            )?;
             let committed_step: Vec<TokenId> = commit_indices
                 .iter()
                 .map(|&idx| tree_plan.tokens[idx])
@@ -442,11 +253,11 @@ impl DFlash2DraftModel {
             committed_tokens.extend_from_slice(&committed_step);
             ring.observe_token_ids(&committed_step);
             if let Some(seen) = seen_tokens.as_mut() {
-                for &d in &accepted_toks[..emitted_drafts] {
+                for &d in &verified.accepted_toks[..emitted_drafts] {
                     seen.insert(d.0);
                 }
                 if !stop {
-                    seen.insert(bonus_or_fix.0);
+                    seen.insert(verified.bonus_or_fix.0);
                 }
             }
             commit_secs += tc.elapsed().as_secs_f64();
@@ -457,20 +268,20 @@ impl DFlash2DraftModel {
             if verify_steps.is_multiple_of(32) {
                 target_cache.materialize_quest(backend)?;
             }
-            cur_tok = bonus_or_fix;
+            cur_tok = verified.bonus_or_fix;
             if stop {
                 break;
             }
         }
-        match pending_taps.take() {
-            Some(PendingTaps::Tensor(taps)) => {
-                self.append_context_hidden(backend, &taps, ring)?;
-            }
-            Some(PendingTaps::DirectRaw { buf, is_f16, n_ctx }) => {
-                let _ = self.append_context_raw_direct(model, backend, buf, is_f16, n_ctx, ring)?;
-            }
-            None => {}
-        }
+        flush_pending_taps(
+            self,
+            model,
+            backend,
+            ring,
+            pending_taps.take(),
+            tap_width,
+            false,
+        )?;
         ring.materialize(backend)?;
         backend.synchronize()?;
         Ok(build_mtp_stats(
@@ -509,6 +320,13 @@ pub(super) fn verify_greedy_chain(
     drafts: &[TokenId],
     target_argmax: &[i32],
 ) -> Result<(usize, TokenId), ModelError> {
+    if target_argmax.len() < drafts.len() + 1 {
+        return Err(ModelError::InvalidShape(format!(
+            "verify_greedy_chain: expected at least {} target argmax ids, got {}",
+            drafts.len() + 1,
+            target_argmax.len()
+        )));
+    }
     let mut accepted = 0usize;
     let first = u32::try_from(target_argmax[0])
         .map_err(|_| ModelError::InvalidShape("negative target argmax id".into()))?;

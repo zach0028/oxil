@@ -56,6 +56,18 @@ pub(crate) mod raw_direct {
         fn direct_metal_selftest() -> bool;
         fn mlx_metal_inspect_buf(arr: &MlxArray) -> Result<MlxMetalBufInfoRaw>;
         fn mlx_metal_detach_copy(arr: &MlxArray) -> Result<UniquePtr<MlxArray>>;
+        fn mlx_metal_alloc_uninit(shape: &[i32], dtype_code: u32) -> Result<UniquePtr<MlxArray>>;
+        fn mlx_metal_write_u16_tensor(
+            data: &[u16],
+            shape: &[i32],
+            is_f16: bool,
+        ) -> Result<UniquePtr<MlxArray>>;
+        fn mlx_metal_copy_into_batch(
+            src_bufs: &[u64],
+            src_offs: &[u64],
+            dst_bufs: &[u64],
+            sizes: &[u64],
+        ) -> Result<()>;
         fn mlx_metal_sync_gpu();
         fn op_direct_affine_linear(
             x: &MlxArray,

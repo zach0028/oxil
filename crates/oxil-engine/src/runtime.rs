@@ -115,10 +115,18 @@ pub(crate) fn init_runtime(
 
     let warmup_secs =
         model.warmup_serving_shaders(&backend, cfg.kv_mode, mtp.as_ref(), dflash.as_ref())?;
+    let direct_qwen4_decline = model.direct_metal_decline_reason();
+    let direct_dflash_decline = dflash
+        .as_ref()
+        .and_then(DFlash2DraftModel::direct_metal_decline_reason);
     tracing::info!(
         model_id = %model_id,
         warmup_ms = format_args!("{:.1}", warmup_secs * 1_000.0),
         gpu_working_set_gib = backend.recommended_working_set_bytes().as_bytes() / (1024 * 1024 * 1024),
+        direct_qwen4 = direct_qwen4_decline.is_none(),
+        direct_qwen4_fallback = direct_qwen4_decline.unwrap_or("none"),
+        direct_dflash = dflash.is_some() && direct_dflash_decline.is_none(),
+        direct_dflash_fallback = direct_dflash_decline.unwrap_or("none"),
         "boot Metal shader warmup complete"
     );
 

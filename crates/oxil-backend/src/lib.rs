@@ -111,6 +111,12 @@ impl MlxBackend {
         mlx_abi::probe_current_mlx_abi()
     }
 
+    /// Resets MLX's peak GPU memory high-water mark so per-request `gpu_peak_gb` telemetry
+    /// measures the current request instead of the process-lifetime maximum.
+    pub fn reset_peak_memory(&self) {
+        ffi::raw::reset_peak_memory();
+    }
+
     /// Initializes the Metal `libmlx` backend after verifying C++ ABI compatibility and GPU availability.
     pub fn new() -> Result<Self, BackendError> {
         let _ = mlx_abi::enforce_mlx_abi()?;

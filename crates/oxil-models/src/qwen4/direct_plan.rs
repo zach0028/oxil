@@ -3,18 +3,20 @@
 use std::sync::OnceLock;
 
 use oxil_backend::oxil_metal::{
-    DFlashLinearDesc, Qwen4GdnDesc, Qwen4HcDesc, Qwen4LayerDesc, Qwen4MoeDesc, Qwen4PlanDesc,
-    Qwen4PleDesc, Qwen4QsaDesc,
+    Qwen4GdnDesc, Qwen4HcDesc, Qwen4LayerDesc, Qwen4MoeDesc, Qwen4PlanDesc, Qwen4PleDesc,
+    Qwen4QsaDesc,
 };
 use oxil_backend::{MlxBackend, Tensor};
 
 use crate::ModelError;
-use crate::qwen4::dflash_direct::{
-    empty_linear_desc, inspect_embedding, inspect_linear, inspect_tensor_aligned,
+use crate::qwen4::cache::{LayerCache, Qwen4Cache};
+use crate::qwen4::cache_tq4::KvQuantMode;
+use crate::qwen4::direct_inspect::{
+    empty_linear_desc, inspect_embedding, inspect_linear, inspect_linear_parts,
+    inspect_switch_weights, inspect_tensor_aligned,
 };
 use crate::qwen4::hyper_conn::GatedResidual;
 use crate::qwen4::{AttentionBranch, Qwen4MoeModel};
-use crate::weights::{LinearWeights, SwitchLinearWeights};
 
 /// Returns `true` unless the user explicitly disables direct Metal `Qwen4` via env var.
 #[must_use]
@@ -28,86 +30,10 @@ pub(super) fn direct_qwen4_enabled() -> bool {
     })
 }
 
-/// Cached pinned `MTLBuffer` descriptor plan + reusable CoW logits slots for [`Qwen4MoeModel`].
-pub(crate) struct DirectQwen4Cache {
-    pub(super) embed_key: (u64, u64),
-    pub(super) lm_head_key: (u64, u64),
-    pub(super) plan: Qwen4PlanDesc,
-    pub(super) logits_l1_buf: Option<Tensor>,
-    pub(super) logits_batch_buf: Option<(usize, Tensor)>,
-}
-
-fn inspect_linear_parts(
-    backend: &MlxBackend,
-    lin: &LinearWeights,
-) -> Result<Option<Vec<DFlashLinearDesc>>, ModelError> {
-    match lin {
-        LinearWeights::ConcatRows(parts) => {
-            if parts.is_empty() {
-                return Ok(None);
-            }
-            let mut out = Vec::with_capacity(parts.len());
-            for part in parts {
-                let Some(sub) = inspect_linear_parts(backend, part)? else {
-                    return Ok(None);
-                };
-                out.extend(sub);
-            }
-            Ok(Some(out))
-        }
-        _ => Ok(inspect_linear(backend, lin)?.map(|d| vec![d])),
-    }
-}
-
-fn inspect_switch_affine(
-    backend: &MlxBackend,
-    sw: &SwitchLinearWeights,
-) -> Result<Option<(DFlashLinearDesc, usize, usize, usize)>, ModelError> {
-    let Some((w, s, b, bits, gs)) = sw.as_quantized_affine() else {
-        return Ok(None);
-    };
-    if !matches!(bits, 2 | 3 | 4 | 5 | 6 | 8) || !matches!(gs, 32 | 64 | 128) {
-        return Ok(None);
-    }
-    let ws = w.shape();
-    let ss = s.shape();
-    if ws.len() != 3 || ss.len() != 3 {
-        return Ok(None);
-    }
-    let ne = ws[0];
-    let out_f = ws[1];
-    let in_f = ss[2].saturating_mul(usize::try_from(gs).unwrap_or(0));
-    if ne == 0 || out_f == 0 || in_f == 0 || !in_f.is_multiple_of(64) {
-        return Ok(None);
-    }
-    let (Some((wb, _)), Some((sb, s_dt)), Some((bb, b_dt))) = (
-        inspect_tensor_aligned(backend, w)?,
-        inspect_tensor_aligned(backend, s)?,
-        inspect_tensor_aligned(backend, b)?,
-    ) else {
-        return Ok(None);
-    };
-    if s_dt != b_dt || (s_dt != 0 && s_dt != 1) {
-        return Ok(None);
-    }
-    Ok(Some((
-        DFlashLinearDesc {
-            w_buf: wb.mtl_buf,
-            w_off: wb.offset,
-            s_buf: sb.mtl_buf,
-            s_off: sb.offset,
-            b_buf: bb.mtl_buf,
-            b_off: bb.offset,
-            out_features: u32::try_from(out_f).unwrap_or(0),
-            in_features: u32::try_from(in_f).unwrap_or(0),
-            bits: u32::try_from(bits).unwrap_or(0),
-            group_size: u32::try_from(gs).unwrap_or(64),
-            is_f16: s_dt == 1,
-        },
-        ne,
-        out_f,
-        in_f,
-    )))
+/// Cached pinned `MTLBuffer` descriptor plan (or negative cache) for [`Qwen4MoeModel`].
+pub(crate) enum DirectQwen4Cache {
+    Ready(Box<Qwen4PlanDesc>),
+    Unsupported(&'static str),
 }
 
 fn inspect_hc(
@@ -115,6 +41,14 @@ fn inspect_hc(
     hc: &GatedResidual,
     act_dtype: u32,
 ) -> Result<Option<Qwen4HcDesc>, ModelError> {
+    if hc.hc_count == 0
+        || hc.hc_count > 8
+        || hc.hidden_size == 0
+        || hc.hc_lowrank == 0
+        || hc.hc_lowrank.saturating_add(hc.hc_count) > 1024
+    {
+        return Ok(None);
+    }
     let (Some((nb, n_dt)), Some(down_parts), Some(up_proj)) = (
         inspect_tensor_aligned(backend, &hc.hc_norm)?,
         inspect_linear_parts(backend, &hc.down_proj)?,
@@ -122,7 +56,20 @@ fn inspect_hc(
     ) else {
         return Ok(None);
     };
-    if n_dt != act_dtype {
+    let expected_in = hc.hc_count * hc.hidden_size;
+    let expected_down_out = hc.hc_lowrank + if hc.has_fused_inject { hc.hc_count } else { 0 };
+    let down_out_sum: usize = down_parts
+        .iter()
+        .map(|p| usize::try_from(p.out_features).unwrap_or(0))
+        .sum();
+    if n_dt != act_dtype
+        || down_out_sum != expected_down_out
+        || !down_parts
+            .iter()
+            .all(|p| usize::try_from(p.in_features).unwrap_or(0) == expected_in)
+        || usize::try_from(up_proj.in_features).unwrap_or(0) != hc.hc_lowrank
+        || usize::try_from(up_proj.out_features).unwrap_or(0) != expected_in
+    {
         return Ok(None);
     }
     let norm_elems: usize = hc.hc_norm.shape().iter().product();
@@ -209,49 +156,73 @@ fn empty_qsa_desc() -> Qwen4QsaDesc {
 }
 
 impl Qwen4MoeModel {
+    fn cache_direct_unsupported(&self, reason: &'static str) -> Option<Qwen4PlanDesc> {
+        if let Ok(mut guard) = self.direct_plan.lock() {
+            *guard = Some(DirectQwen4Cache::Unsupported(reason));
+        }
+        None
+    }
+
+    /// Returns `Some(reason)` if direct Metal `Qwen4` decode was declined during plan resolution.
+    #[must_use]
+    pub fn direct_metal_decline_reason(&self) -> Option<&'static str> {
+        let guard = self.direct_plan.lock().ok()?;
+        match guard.as_ref() {
+            Some(DirectQwen4Cache::Unsupported(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
     /// Builds and caches a pinned direct Metal 3/4 execution plan for this model, returning
-    /// `Ok(None)` cleanly if any weight uses an unsupported format (e.g. FITQ `Trellis`/`Plain8`).
+    /// `Ok(None)` cleanly (and negatively caching once) if any weight uses an unsupported format.
     #[allow(clippy::too_many_lines)]
     pub(super) fn resolve_direct_plan(
         &self,
         backend: &MlxBackend,
     ) -> Result<Option<Qwen4PlanDesc>, ModelError> {
-        if !direct_qwen4_enabled()
+        if !direct_qwen4_enabled() {
+            return Ok(None);
+        }
+        if let Ok(guard) = self.direct_plan.lock() {
+            match guard.as_ref() {
+                Some(DirectQwen4Cache::Ready(plan)) => return Ok(Some((**plan).clone())),
+                Some(DirectQwen4Cache::Unsupported(_)) => return Ok(None),
+                None => {}
+            }
+        }
+        if self.config.hidden_size == 0
             || !self.config.hidden_size.is_multiple_of(64)
+            || self.config.vocab_size == 0
             || self.config.hc_count == 0
+            || self.config.hc_count > 8
             || self.layers.is_empty()
         {
-            return Ok(None);
+            return Ok(self.cache_direct_unsupported("unsupported_model_geometry"));
         }
         let Some(embed_tokens) =
             inspect_embedding(backend, &self.embed_tokens, self.config.hidden_size)?
         else {
-            return Ok(None);
+            return Ok(self.cache_direct_unsupported("unsupported_embed_tokens"));
         };
         let Some(lm_head) = inspect_linear(backend, &self.lm_head)? else {
-            return Ok(None);
+            return Ok(self.cache_direct_unsupported("unsupported_lm_head"));
         };
-        let embed_key = (embed_tokens.w_buf, embed_tokens.w_off);
-        let lm_head_key = (lm_head.w_buf, lm_head.w_off);
-
-        if let Ok(guard) = self.direct_plan.lock()
-            && let Some(cached) = guard.as_ref()
-            && cached.embed_key == embed_key
-            && cached.lm_head_key == lm_head_key
+        if usize::try_from(lm_head.in_features).unwrap_or(0) != self.config.hidden_size
+            || usize::try_from(lm_head.out_features).unwrap_or(0) != self.config.vocab_size
         {
-            return Ok(Some(cached.plan.clone()));
+            return Ok(self.cache_direct_unsupported("unsupported_lm_head_shape"));
         }
 
         let Some((_, act_dtype)) =
             inspect_tensor_aligned(backend, &self.hyper_connection_mixer.hc_norm)?
         else {
-            return Ok(None);
+            return Ok(self.cache_direct_unsupported("unaligned_final_hc_norm"));
         };
         if act_dtype != 0 && act_dtype != 1 {
-            return Ok(None);
+            return Ok(self.cache_direct_unsupported("unsupported_act_dtype"));
         }
         let Some(final_hc) = inspect_hc(backend, &self.hyper_connection_mixer, act_dtype)? else {
-            return Ok(None);
+            return Ok(self.cache_direct_unsupported("unsupported_final_hc"));
         };
 
         let h = self.config.hidden_size;
@@ -263,18 +234,18 @@ impl Qwen4MoeModel {
                 inspect_hc(backend, &layer.attn_hc, act_dtype)?,
                 inspect_hc(backend, &layer.mlp_hc, act_dtype)?,
             ) else {
-                return Ok(None);
+                return Ok(self.cache_direct_unsupported("unsupported_layer_hc"));
             };
             let ple_desc = if let Some(ple) = layer.ple.as_ref() {
                 ple_count += 1;
                 if ple_count > 1 || ple.short_conv_state_len > 16 || ple.conv_dilation == 0 {
-                    return Ok(None);
+                    return Ok(self.cache_direct_unsupported("unsupported_ple_geometry"));
                 }
                 let (
                     Some(kv_proj),
-                    Some((nk, nk_dt)),
-                    Some((nq, nq_dt)),
-                    Some((nc, nc_dt)),
+                    Some((nk, key_norm_dt)),
+                    Some((nq, query_norm_dt)),
+                    Some((nc, conv_norm_dt)),
                     Some((cw, cw_dt)),
                 ) = (
                     inspect_linear_parts(backend, &ple.kv_proj)?,
@@ -284,14 +255,14 @@ impl Qwen4MoeModel {
                     inspect_tensor_aligned(backend, &ple.conv1d_weight)?,
                 )
                 else {
-                    return Ok(None);
+                    return Ok(self.cache_direct_unsupported("unsupported_ple_weights"));
                 };
-                if nk_dt != act_dtype
-                    || nq_dt != act_dtype
-                    || nc_dt != act_dtype
+                if key_norm_dt != act_dtype
+                    || query_norm_dt != act_dtype
+                    || conv_norm_dt != act_dtype
                     || cw_dt != act_dtype
                 {
-                    return Ok(None);
+                    return Ok(self.cache_direct_unsupported("ple_dtype_mismatch"));
                 }
                 let k_size = ple.short_conv_state_len / ple.conv_dilation + 1;
                 let grp = |t: &Tensor| -> u32 {
@@ -323,8 +294,14 @@ impl Qwen4MoeModel {
 
             let (is_full_attn, gdn_desc, qsa_desc) = match &layer.attn_branch {
                 AttentionBranch::Gdn(g) => {
-                    if g.conv_kernel_size != 4 || g.head_k_dim != 128 || g.head_v_dim != 128 {
-                        return Ok(None);
+                    if g.conv_kernel_size != 4
+                        || g.head_k_dim != 128
+                        || g.head_v_dim != 128
+                        || g.num_k_heads == 0
+                        || g.num_v_heads == 0
+                        || !g.num_v_heads.is_multiple_of(g.num_k_heads)
+                    {
+                        return Ok(self.cache_direct_unsupported("unsupported_gdn_geometry"));
                     }
                     let (
                         Some(in_proj),
@@ -342,10 +319,10 @@ impl Qwen4MoeModel {
                         inspect_linear(backend, &g.out_proj)?,
                     )
                     else {
-                        return Ok(None);
+                        return Ok(self.cache_direct_unsupported("unsupported_gdn_weights"));
                     };
                     if cw_dt != act_dtype || db_dt != act_dtype || nw_dt != act_dtype || al_dt > 2 {
-                        return Ok(None);
+                        return Ok(self.cache_direct_unsupported("gdn_dtype_mismatch"));
                     }
                     (
                         false,
@@ -371,21 +348,26 @@ impl Qwen4MoeModel {
                 }
                 AttentionBranch::Full(fa) => {
                     if fa.rotary_dim != 64
+                        || fa.num_heads == 0
+                        || fa.num_kv_heads == 0
+                        || !fa.num_heads.is_multiple_of(fa.num_kv_heads)
                         || fa.head_dim == 0
                         || fa.head_dim > 256
                         || !fa.head_dim.is_multiple_of(64)
+                        || fa.indexer.n_heads == 0
+                        || fa.indexer.n_heads > 8
                         || fa.indexer.head_dim != 128
                         || fa.indexer.compress_ratio != 4
                         || fa.indexer.block_topk > 512
                     {
-                        return Ok(None);
+                        return Ok(self.cache_direct_unsupported("unsupported_qsa_geometry"));
                     }
                     let (
                         Some(qkv_idx),
-                        Some((qn, qn_dt)),
-                        Some((kn, kn_dt)),
-                        Some((qiln, qi_dt)),
-                        Some((kiln, ki_dt)),
+                        Some((qn, qnorm_dt)),
+                        Some((kn, knorm_dt)),
+                        Some((qiln, q_idx_dt)),
+                        Some((kiln, k_idx_dt)),
                         Some(o_proj),
                     ) = (
                         inspect_linear_parts(backend, &fa.qkv_idx_proj)?,
@@ -396,14 +378,14 @@ impl Qwen4MoeModel {
                         inspect_linear(backend, &fa.o_proj)?,
                     )
                     else {
-                        return Ok(None);
+                        return Ok(self.cache_direct_unsupported("unsupported_qsa_weights"));
                     };
-                    if qn_dt != act_dtype
-                        || kn_dt != act_dtype
-                        || qi_dt != act_dtype
-                        || ki_dt != act_dtype
+                    if qnorm_dt != act_dtype
+                        || knorm_dt != act_dtype
+                        || q_idx_dt != act_dtype
+                        || k_idx_dt != act_dtype
                     {
-                        return Ok(None);
+                        return Ok(self.cache_direct_unsupported("qsa_dtype_mismatch"));
                     }
                     (
                         true,
@@ -435,19 +417,33 @@ impl Qwen4MoeModel {
 
             let moe = &layer.mlp;
             let (Some((rt_gu, ne, gu_out, _)), Some((rt_dn, ne2, _, ni))) = (
-                inspect_switch_affine(backend, &moe.switch_gate_up)?,
-                inspect_switch_affine(backend, &moe.switch_down)?,
+                inspect_switch_weights(backend, &moe.switch_gate_up)?,
+                inspect_switch_weights(backend, &moe.switch_down)?,
             ) else {
-                return Ok(None);
+                return Ok(self.cache_direct_unsupported("unsupported_moe_switch_weights"));
             };
-            if ne != ne2 || ne > 512 || moe.top_k > 8 || gu_out != 2 * ni || !ni.is_multiple_of(64)
+            let is_fitq_moe = rt_gu.kind == 2 && rt_dn.kind == 2;
+            let ni_ok = if is_fitq_moe {
+                ni.is_multiple_of(16)
+                    && ni.is_multiple_of(usize::try_from(rt_gu.rot_out.max(1)).unwrap_or(1))
+            } else {
+                ni.is_multiple_of(64)
+            };
+            if rt_gu.kind != rt_dn.kind
+                || ne != ne2
+                || ne > 512
+                || moe.top_k == 0
+                || moe.top_k > 8
+                || ne < moe.top_k
+                || gu_out != 2 * ni
+                || !ni_ok
             {
-                return Ok(None);
+                return Ok(self.cache_direct_unsupported("unsupported_moe_geometry"));
             }
             let (has_packed_sg, router, sh_gate) =
                 if let Some(rws) = moe.router_with_shgate.as_ref() {
                     let Some(r) = inspect_linear(backend, rws)? else {
-                        return Ok(None);
+                        return Ok(self.cache_direct_unsupported("unsupported_moe_router"));
                     };
                     (true, r, empty_linear_desc())
                 } else {
@@ -455,18 +451,46 @@ impl Qwen4MoeModel {
                         inspect_linear(backend, &moe.router)?,
                         inspect_linear(backend, &moe.shared_expert_gate)?,
                     ) else {
-                        return Ok(None);
+                        return Ok(self.cache_direct_unsupported("unsupported_moe_router"));
                     };
                     (false, r, sg)
                 };
+            if usize::try_from(router.in_features).unwrap_or(0) != h
+                || usize::try_from(router.out_features).unwrap_or(0)
+                    != ne + usize::from(has_packed_sg)
+                || (!has_packed_sg
+                    && (usize::try_from(sh_gate.in_features).unwrap_or(0) != h
+                        || sh_gate.out_features != 1))
+            {
+                return Ok(self.cache_direct_unsupported("unsupported_moe_router_shape"));
+            }
             let (Some(sh_gu), Some(sh_dn)) = (
                 inspect_linear(backend, &moe.shared_gate_up)?,
                 inspect_linear(backend, &moe.shared_down_proj)?,
             ) else {
-                return Ok(None);
+                return Ok(self.cache_direct_unsupported("unsupported_moe_shared_expert"));
             };
-            if sh_gu.bits == 0 || sh_dn.bits == 0 {
-                return Ok(None);
+            let sh_ni = usize::try_from(sh_dn.in_features).unwrap_or(0);
+            let sh_ok = if is_fitq_moe {
+                sh_ni > 0
+                    && usize::try_from(sh_gu.out_features).unwrap_or(0) == 2 * sh_ni
+                    && usize::try_from(sh_gu.in_features).unwrap_or(0) == h
+                    && usize::try_from(sh_dn.out_features).unwrap_or(0) == h
+            } else {
+                sh_gu.kind == 1
+                    && sh_dn.kind == 1
+                    && sh_gu.bits > 0
+                    && sh_dn.bits > 0
+                    && sh_ni == ni
+                    && usize::try_from(sh_gu.out_features).unwrap_or(0) == 2 * ni
+                    && usize::try_from(sh_gu.in_features).unwrap_or(0) == h
+                    && usize::try_from(sh_dn.out_features).unwrap_or(0) == h
+            };
+            if !sh_ok
+                || usize::try_from(rt_gu.in_features).unwrap_or(0) != h
+                || usize::try_from(rt_dn.out_features).unwrap_or(0) != h
+            {
+                return Ok(self.cache_direct_unsupported("unsupported_moe_shared_shape"));
             }
 
             layers.push(Qwen4LayerDesc {
@@ -504,14 +528,85 @@ impl Qwen4MoeModel {
             layers,
         };
         if let Ok(mut guard) = self.direct_plan.lock() {
-            *guard = Some(DirectQwen4Cache {
-                embed_key,
-                lm_head_key,
-                plan: plan.clone(),
-                logits_l1_buf: None,
-                logits_batch_buf: None,
-            });
+            *guard = Some(DirectQwen4Cache::Ready(Box::new(plan.clone())));
         }
         Ok(Some(plan))
+    }
+
+    /// Read-only pre-validation across every cache layer before mutating any buffer on fallback.
+    pub(super) fn validate_caches_readonly(
+        &self,
+        backend: &MlxBackend,
+        cache: &Qwen4Cache,
+        act_dt: u32,
+    ) -> Result<bool, ModelError> {
+        if self.layers.len() != cache.layers.len() {
+            return Ok(false);
+        }
+        for (layer, slot) in self.layers.iter().zip(cache.layers.iter()) {
+            match (&layer.attn_branch, slot) {
+                (AttentionBranch::Gdn(_), LayerCache::Gdn(c)) => {
+                    if let Some(st) = c.recurrent_state.as_ref()
+                        && backend.inspect_metal_buf(st)?.dtype != 2
+                    {
+                        return Ok(false);
+                    }
+                    if let Some(cv) = c.conv_state.as_ref()
+                        && backend.inspect_metal_buf(cv)?.dtype != act_dt
+                    {
+                        return Ok(false);
+                    }
+                    if layer.ple.is_some()
+                        && let Some(pc) = c.ple_conv_state.as_ref()
+                        && backend.inspect_metal_buf(pc)?.dtype != act_dt
+                    {
+                        return Ok(false);
+                    }
+                }
+                (AttentionBranch::Full(fa), LayerCache::Attention(c)) => {
+                    let is_tq4 = c.kv_mode == KvQuantMode::TurboQuant4;
+                    if is_tq4 && (fa.head_dim != 256 || fa.num_heads != fa.num_kv_heads * 8) {
+                        return Ok(false);
+                    }
+                    if c.offset > 0 {
+                        if is_tq4 {
+                            let (Some(kt), Some(vt)) = (c.k_tq4.as_ref(), c.v_tq4.as_ref()) else {
+                                return Ok(false);
+                            };
+                            if backend.inspect_metal_buf(&kt.codes)?.dtype != 4
+                                || backend.inspect_metal_buf(&vt.codes)?.dtype != 4
+                                || backend.inspect_metal_buf(&kt.scales)?.dtype != 1
+                                || backend.inspect_metal_buf(&vt.scales)?.dtype != 1
+                            {
+                                return Ok(false);
+                            }
+                        } else {
+                            let (Some(k), Some(v)) = (c.keys.as_ref(), c.values.as_ref()) else {
+                                return Ok(false);
+                            };
+                            if backend.inspect_metal_buf(k)?.dtype != act_dt
+                                || backend.inspect_metal_buf(v)?.dtype != act_dt
+                            {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    if c.pooled_blocks > 0
+                        && let Some(p) = c.pooled_index_keys.as_ref()
+                        && backend.inspect_metal_buf(p)?.dtype != act_dt
+                    {
+                        return Ok(false);
+                    }
+                    if c.raw_index_tail_len > 0
+                        && let Some(rt) = c.raw_index_tail.as_ref()
+                        && backend.inspect_metal_buf(rt)?.dtype != act_dt
+                    {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 }

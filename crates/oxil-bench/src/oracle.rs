@@ -1,6 +1,7 @@
 //! Layer-by-layer and logit KL numerical oracle runner for `Qwen4-35B-A3B` (`oxil-bench oracle`).
 
 use std::error::Error;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
@@ -155,14 +156,10 @@ pub fn run_oracle(model_dir: &Path, opts: &OracleOpts) -> Result<OracleReport, B
             model.forward_verify_batch_oracle(&backend, &ref_tokens[..8], &mut cache)?;
         backend.eval(&l8_logits)?;
         let vocab_i32 = i32::try_from(model.config().vocab_size)?;
-        for pos in 0..8usize {
+        for (pos, ref_l) in ref_logits_list.iter().enumerate().take(8usize) {
             let p = i32::try_from(pos)?;
             let row = backend.slice(&l8_logits, &[0, p, 0], &[1, p + 1, vocab_i32])?;
-            l8_positions.push(compute_logit_oracle_metrics(
-                &backend,
-                &row,
-                &ref_logits_list[pos],
-            )?);
+            l8_positions.push(compute_logit_oracle_metrics(&backend, &row, ref_l)?);
         }
     }
 
@@ -191,20 +188,23 @@ pub fn run_oracle(model_dir: &Path, opts: &OracleOpts) -> Result<OracleReport, B
         None
     };
 
-    let l1_max_kl_fwd = l1_steps.iter().map(|m| m.kl_fwd).fold(0.0_f64, f64::max);
-    let l1_max_kl_rev = l1_steps.iter().map(|m| m.kl_rev).fold(0.0_f64, f64::max);
+    let nan_max = |a: f64, b: f64| -> f64 {
+        if a.is_nan() || b.is_nan() {
+            f64::NAN
+        } else {
+            a.max(b)
+        }
+    };
+    let l1_max_kl_fwd = l1_steps.iter().map(|m| m.kl_fwd).fold(0.0_f64, nan_max);
+    let l1_max_kl_rev = l1_steps.iter().map(|m| m.kl_rev).fold(0.0_f64, nan_max);
     let top1_hits = l1_steps.iter().filter(|m| m.top1_match).count();
     let l1_top1_rate = if l1_steps.is_empty() {
         1.0
     } else {
         top1_hits as f64 / l1_steps.len() as f64
     };
-    let l8_max_kl_fwd = (!l8_positions.is_empty()).then(|| {
-        l8_positions
-            .iter()
-            .map(|m| m.kl_fwd)
-            .fold(0.0_f64, f64::max)
-    });
+    let l8_max_kl_fwd = (!l8_positions.is_empty())
+        .then(|| l8_positions.iter().map(|m| m.kl_fwd).fold(0.0_f64, nan_max));
 
     Ok(OracleReport {
         load_secs,
@@ -276,7 +276,8 @@ fn build_deterministic_prompt(
         );
         let mut sec = 0usize;
         while text.len() < target * 5 {
-            text.push_str(&format!(
+            let _ = write!(
+                text,
                 "### Module {sec}: RingBufferShard_{sec}\n\
                  fn update_slot_{sec}(buf: &mut [u32], idx: usize, key: u64) -> u64 {{\n\
                      let mask = buf.len().saturating_sub(1);\n\
@@ -288,7 +289,7 @@ fn build_deterministic_prompt(
                  // Audit note {sec}: latency budget = {} us, checksum = {:08x}\n",
                 120 + (sec * 17) % 400,
                 sec.wrapping_mul(2_654_435_761) & 0xFFFF_FFFF,
-            ));
+            );
             sec += 1;
         }
         let mut ids = tok.encode_segment(&text, true);
@@ -302,7 +303,8 @@ fn build_deterministic_prompt(
     let bound = u32::try_from(vocab_size.clamp(64, 50_000)).unwrap_or(50_000);
     (0..target)
         .map(|i| {
-            let v = ((i as u64).wrapping_mul(2_654_435_761) >> 16) as u32;
+            let v = u32::try_from(((i as u64).wrapping_mul(2_654_435_761) >> 16) & 0xFFFF_FFFF)
+                .unwrap_or(0);
             TokenId(100 + (v % (bound - 100)))
         })
         .collect()

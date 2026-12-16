@@ -15,7 +15,9 @@ mod dflash_direct;
 mod dflash_layer;
 mod dflash_selector;
 mod dflash_taps;
+mod direct_inspect;
 mod direct_plan;
+mod direct_spec_ops;
 mod direct_target;
 mod gdn;
 mod hot_mtp;
@@ -146,8 +148,11 @@ impl Qwen4DecoderLayer {
     }
 }
 
+static NEXT_MODEL_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Complete text backbone for `Qwen4-35B-A3B` (`qwen4_moe`) loaded from MLX safetensors.
 pub struct Qwen4MoeModel {
+    pub(super) model_uid: u64,
     pub(super) config: Qwen4MoeTextConfig,
     pub(super) embed_tokens: EmbeddingWeights,
     pub(super) layers: Vec<Qwen4DecoderLayer>,
@@ -307,6 +312,7 @@ impl Qwen4MoeModel {
         backend.clear_cache();
 
         let model = Self {
+            model_uid: NEXT_MODEL_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             config: *text_cfg,
             embed_tokens,
             layers,
@@ -368,6 +374,13 @@ impl Qwen4MoeModel {
         Qwen4Cache::new_with_kv_mode(&self.config, kv_mode)
     }
 
+    /// Returns whether this model's activation tensors use `F16` (`true`) instead of `BF16`.
+    pub(crate) fn act_is_f16(&self, backend: &MlxBackend) -> bool {
+        backend
+            .inspect_metal_buf(&self.hyper_connection_mixer.hc_norm)
+            .is_ok_and(|info| info.dtype == 1)
+    }
+
     /// Allocates and pre-reserves exact KV, QSA, and `Quest` buffers for `total_tokens` (`+256` headroom).
     pub fn new_cache_reserved(
         &self,
@@ -376,7 +389,12 @@ impl Qwen4MoeModel {
         total_tokens: usize,
     ) -> Result<Qwen4Cache, ModelError> {
         let mut cache = Qwen4Cache::new_with_kv_mode(&self.config, kv_mode);
-        cache.reserve_tokens(backend, &self.config, total_tokens)?;
+        cache.reserve_tokens_typed(
+            backend,
+            &self.config,
+            total_tokens,
+            self.act_is_f16(backend),
+        )?;
         Ok(cache)
     }
 
@@ -525,6 +543,7 @@ fn join_prefix(root: &str, suffix: &str) -> String {
 
 impl Drop for Qwen4MoeModel {
     fn drop(&mut self) {
+        oxil_backend::oxil_metal::clear_weight_residency();
         if let Ok(backend) = MlxBackend::new() {
             backend.clear_residency();
         }
@@ -546,3 +565,7 @@ mod oqh_e2e_tests;
 #[cfg(test)]
 #[path = "oracle_tests.rs"]
 mod oracle_tests;
+
+#[cfg(test)]
+#[path = "direct_verify_tests.rs"]
+mod direct_verify_tests;

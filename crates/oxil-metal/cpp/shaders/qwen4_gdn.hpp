@@ -73,8 +73,7 @@ kernel void oxil_q4_gdn_prep(
     const device OxilActT* f_tok = fused + size_t(step) * f_stride;
     const float x3 = act_ld(f_tok[c]);
     const float y = act_ld(act_st(s0 * w0 + s1 * w1 + s2 * w2 + x3 * w3));
-    const float ey = 1.0f / (1.0f + metal::precise::exp(metal::abs(y)));
-    const float yt = act_ld(act_st(y * ((y < 0.0f) ? ey : (1.0f - ey))));
+    const float yt = act_ld(act_st(y * oxil_sigmoid(y)));
     s0 = s1; s1 = s2; s2 = x3;
     if (has_fork && step == p.fork_idx) {
       fs0 = s0; fs1 = s1; fs2 = s2;
@@ -110,8 +109,7 @@ kernel void oxil_q4_gdn_prep(
       for (uint h = tid; h < p.HV; h += p.D) {
         const float b_raw = act_ld(f_tok[conv_dim + z_dim + size_t(h)]);
         const float a_raw = act_ld(f_tok[conv_dim + z_dim + size_t(p.HV) + size_t(h)]);
-        const float eb = 1.0f / (1.0f + metal::precise::exp(metal::abs(b_raw)));
-        beta_out[size_t(step) * size_t(p.HV) + size_t(h)] = act_st((b_raw < 0.0f) ? eb : (1.0f - eb));
+        beta_out[size_t(step) * size_t(p.HV) + size_t(h)] = act_st(oxil_sigmoid(b_raw));
         const float sum_t = act_ld(act_st(a_raw + act_ld(dt_bias[h])));
         const float sp_f = (sum_t > 0.0f)
             ? (sum_t + metal::precise::log(1.0f + metal::precise::exp(-sum_t)))
@@ -131,7 +129,7 @@ kernel void oxil_q4_gdn_prep(
   next_conv_out[2u * conv_dim + c] = act_st(s2);
 }
 
-// Register-resident FP32 GDN recurrent delta-rule update for L=1..8 (linear OR 2-branch tree, D=128).
+// Register-resident FP32 GDN recurrent delta-rule update for L=1..16 (linear OR 2-branch tree, D=128).
 // Reads `state_in` and writes trunk-end state into `state_out` (can alias `state_in` ONLY on L=1!).
 // Grid: {8, HV, 1}, TG: {128, 1, 1} (4 SGs x 4 rows/SG = 16 rows/TG, float4 coalesced).
 kernel void oxil_q4_gdn_verify(
@@ -158,11 +156,11 @@ kernel void oxil_q4_gdn_verify(
   const uint dv_base = tile * 16u + sg * ROWS_SG;
   const uint kh = hv / (p.HV / p.HK);
 
-  threadgroup float4 tg_q[8 * 32];
-  threadgroup float4 tg_k[8 * 32];
-  threadgroup float tg_v[8 * 16];
-  threadgroup float tg_g[8];
-  threadgroup float tg_b[8];
+  threadgroup float4 tg_q[16 * 32];
+  threadgroup float4 tg_k[16 * 32];
+  threadgroup float tg_v[16 * 16];
+  threadgroup float tg_g[16];
+  threadgroup float tg_b[16];
 
   if (sg == 0u) {
     for (uint t = 0u; t < steps; ++t) {
@@ -179,12 +177,12 @@ kernel void oxil_q4_gdn_verify(
     tg_g[lane] = g[gb];
     tg_b[lane] = act_ld(beta[gb]);
   }
-  if (tid < steps * 16u) {
-    const uint vt_idx = tid >> 4u;
-    const uint dv_loc = tid & 15u;
+  for (uint idx = tid; idx < steps * 16u; idx += 128u) {
+    const uint vt_idx = idx >> 4u;
+    const uint dv_loc = idx & 15u;
     const size_t v_off =
         (size_t(vt_idx) * size_t(p.HV) + size_t(hv)) * D_FIX + size_t(tile * 16u + dv_loc);
-    tg_v[tid] = act_ld(v[v_off]);
+    tg_v[idx] = act_ld(v[v_off]);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -256,7 +254,7 @@ kernel void oxil_q4_gdn_norm_gate(
   for (uint k = tid; k < p.D; k += 128u) {
     const float y = act_ld(act_st(act_ld(xp[k]) * inv * act_ld(w[k])));
     const float gv = act_ld(gp[k]);
-    const float s = 1.0f / (1.0f + metal::exp(-gv));
+    const float s = oxil_sigmoid(gv);
     const float act = (p.use_sigmoid_gate != 0u) ? s : (gv * s);
     op[k] = act_st(y * act);
   }
@@ -271,7 +269,7 @@ struct Q4GdnCommitParams {
   uint pad0;
   uint pad1;
   uint pad2;
-  uint commit_idx[8];
+  uint commit_idx[16];
 };
 
 // State-only GDN commit/rollback: replays ONLY `commit_idx[0..keep)` in-place into `state`!
@@ -296,10 +294,10 @@ kernel void oxil_q4_gdn_commit_state(
   const uint dv_base = tile * 16u + sg * ROWS_SG;
   const uint kh = hv / (p.HV / p.HK);
 
-  threadgroup float4 tg_k[8 * 32];
-  threadgroup float tg_v[8 * 16];
-  threadgroup float tg_g[8];
-  threadgroup float tg_b[8];
+  threadgroup float4 tg_k[16 * 32];
+  threadgroup float tg_v[16 * 16];
+  threadgroup float tg_g[16];
+  threadgroup float tg_b[16];
 
   if (sg == 0u) {
     for (uint i = 0u; i < keep; ++i) {
@@ -313,13 +311,13 @@ kernel void oxil_q4_gdn_commit_state(
     tg_g[lane] = g[gb];
     tg_b[lane] = act_ld(beta[gb]);
   }
-  if (tid < keep * 16u) {
-    const uint i = tid >> 4u;
-    const uint dv_loc = tid & 15u;
+  for (uint idx = tid; idx < keep * 16u; idx += 128u) {
+    const uint i = idx >> 4u;
+    const uint dv_loc = idx & 15u;
     const uint src = p.commit_idx[i];
     const size_t v_off =
         (size_t(src) * size_t(p.HV) + size_t(hv)) * D_FIX + size_t(tile * 16u + dv_loc);
-    tg_v[tid] = act_ld(v[v_off]);
+    tg_v[idx] = act_ld(v[v_off]);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 

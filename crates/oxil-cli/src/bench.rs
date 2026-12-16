@@ -291,16 +291,16 @@ fn round1(v: f64) -> f64 {
 
 fn format_tui_card(r: &BenchReport) -> String {
     let chip_short: String = r.chip.chars().take(16).collect();
-    let macos_short: String = r.macos.chars().take(7).collect();
+    let macos_short: String = r.macos.chars().take(9).collect();
     let greedy_tok = if r.quick_mode { 200 } else { 450 };
     let mut s = format!(
-        "┌───────────────────────────────────────┬────────────────────────┐\n\
-         │ oxil Mac Benchmark · {chip_short:<16} │ {:3} GB · macOS {macos_short:<7} │\n\
-         ├───────────────────────────────────────┼────────────────────────┤\n",
+        "┌───────────────────────────────────────┬──────────────────────────┐\n\
+         │ oxil Mac Benchmark · {chip_short:<16} │ {:3} GB · macOS {macos_short:<9} │\n\
+         ├───────────────────────────────────────┼──────────────────────────┤\n",
         r.ram_gb
     );
     let mut row = |k: &str, v: String| {
-        let _ = writeln!(s, "│ {k:<37} │ {v:>21}  │");
+        let _ = writeln!(s, "│ {k:<37} │ {v:>23}  │");
     };
     row(
         "Cold Short Request TTFT",
@@ -330,7 +330,7 @@ fn format_tui_card(r: &BenchReport) -> String {
             format!("{ms:.1} ms"),
         );
     }
-    s.push_str("└───────────────────────────────────────┴────────────────────────┘\n");
+    s.push_str("└───────────────────────────────────────┴──────────────────────────┘\n");
     s
 }
 

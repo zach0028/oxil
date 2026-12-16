@@ -184,11 +184,17 @@ fn rand_vec(rng: &mut Rng, len: usize, scale: f32) -> Vec<f32> {
     (0..len).map(|_| rng.next_f32() * scale).collect()
 }
 
-fn build_mini_affine_qwen4(
+pub(super) fn build_mini_affine_qwen4_layers(
     backend: &MlxBackend,
     dir: &Path,
+    num_layers: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut rng = Rng::new(0x04_0180_0001);
+    let seed = if num_layers == 4 {
+        0x04_0180_0001
+    } else {
+        0x04_0180_0001 ^ (num_layers as u64)
+    };
+    let mut rng = Rng::new(seed);
     let (h, hc, lr, vocab, ne, top_k, ni, ns) = (256usize, 4, 128, 128, 8, 2, 128, 128);
     let (hk, hv, gdn_d, conv_k) = (2usize, 2, 128, 4);
     let (ple_dim, ple_shards) = (128usize, 2);
@@ -243,7 +249,7 @@ fn build_mini_affine_qwen4(
         false,
     );
 
-    for idx in 0..4usize {
+    for idx in 0..num_layers {
         let lp = format!("language_model.model.layers.{idx}");
         add_hc(
             &mut st,
@@ -298,7 +304,7 @@ fn build_mini_affine_qwen4(
             );
         }
 
-        if idx != 2 {
+        if idx % 4 != 2 {
             let conv_dim = (2 * hk + hv) * gdn_d;
             let z_dim = hv * gdn_d;
             st.push_affine_2d(
@@ -499,14 +505,23 @@ fn build_mini_affine_qwen4(
         quant_obj.insert(k, v);
     }
 
+    let layer_types: Vec<&str> = (0..num_layers)
+        .map(|i| {
+            if i % 4 == 2 {
+                "full_attention"
+            } else {
+                "linear_attention"
+            }
+        })
+        .collect();
     let cfg = json!({
         "model_type": "qwen4_moe",
         "quantization": Value::Object(quant_obj),
         "text_config": {
             "vocab_size": vocab,
             "hidden_size": h,
-            "num_hidden_layers": 4,
-            "layer_types": ["linear_attention", "linear_attention", "full_attention", "linear_attention"],
+            "num_hidden_layers": num_layers,
+            "layer_types": layer_types,
             "num_attention_heads": fn_heads,
             "num_key_value_heads": fn_kv,
             "head_dim": fhd,
@@ -547,10 +562,13 @@ fn build_mini_affine_qwen4(
 #[test]
 fn affine_qwen4_numerical_oracle_decode_l8_and_cow_snapshot()
 -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = crate::qwen4::direct_target::DIRECT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let backend = require_metal_backend!();
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let dir = std::env::temp_dir().join(format!("oxil_oracle_v018_{stamp}"));
-    build_mini_affine_qwen4(&backend, &dir)?;
+    build_mini_affine_qwen4_layers(&backend, &dir, 4)?;
 
     let model = Qwen4MoeModel::load_with_options(
         &dir,
@@ -714,6 +732,7 @@ fn affine_qwen4_numerical_oracle_decode_l8_and_cow_snapshot()
                 &[],
                 crate::qwen4::DFlashTapMode::LayerOutputMean,
                 true,
+                false,
             )?
             .ok_or("expected direct metal Qwen4 plan in oracle_tests")?;
         let dir_tree_logits = dir_tree
@@ -722,7 +741,14 @@ fn affine_qwen4_numerical_oracle_decode_l8_and_cow_snapshot()
             .ok_or("missing tree logits")?
             .clone();
         // Commit winning alt path [0, 5, 6, 7] via 1-CB GPU commit IMMEDIATELY after verify!
-        let _ = model.commit_verify_direct(&mut c_dir_tree, &dir_tree.state, &[0, 5, 6, 7])?;
+        let _ = model.commit_verify_direct(
+            &backend,
+            &mut c_dir_tree,
+            &dir_tree.state,
+            &[0, 5, 6, 7],
+            0,
+            false,
+        )?;
         let follow_tree = model.forward_decode_one(&backend, TokenId(11), &mut c_dir_tree)?;
 
         let alt_seq = [

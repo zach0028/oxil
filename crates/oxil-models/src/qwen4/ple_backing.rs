@@ -8,7 +8,7 @@ use oxil_backend::{ComputeBackend, MlxBackend, QuantArgs, Tensor, TensorShape};
 use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
 use crate::fitq::{MmapFitqTable, TrellisCode, gather_sharded_fitq_rows};
-use crate::mmap_weights::{MmapQuantizedTable, gather_sharded_rows};
+use crate::mmap_weights::{MmapQuantizedTable, gather_sharded_rows_shaped};
 use crate::qwen4::hypic_probe::concat_axis;
 use crate::qwen4::ple_config::ResolvedPleBacking;
 use crate::row_cache::{QuantizedRowCache, RowCacheStats};
@@ -223,11 +223,15 @@ impl PleBacking {
                         resolve_shard_slot(shard_offsets, tables.len(), global_id)?;
                     lookups.push((tid, local_id));
                 }
-                let flat = {
-                    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-                    gather_sharded_rows(backend, tables, &lookups, Some(&mut guard))?
-                };
-                Ok(backend.reshape(&flat, &[1, to_i32(seq_len)?, to_i32(ple_embed_dim)?])?)
+                let shape = [1, to_i32(seq_len)?, to_i32(ple_embed_dim)?];
+                let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                gather_sharded_rows_shaped(
+                    backend,
+                    tables,
+                    &lookups,
+                    Some(&mut guard),
+                    Some(&shape),
+                )
             }
             Self::MmapFitq {
                 shard_offsets,

@@ -195,9 +195,18 @@ impl SuffixLookup {
 
     /// Returns a zero-GPU-cost continuation proposal when the current suffix has a strong prior
     /// match and the adaptive acceptance gate permits bypassing the neural draft model.
+    ///
+    /// Proposes up to `base_props` (`7`, i.e., `L = 8`) on standard matches (`match_len >= 6`),
+    /// and scales up to `max_props` (`15`, i.e., `L = 16` under Direct Metal) when a strong
+    /// `>= 8`-token exact match has enough continuation tokens available.
     #[must_use]
-    pub(crate) fn try_propose_greedy(&mut self, active_props: usize) -> Option<Vec<TokenId>> {
-        if active_props == 0 {
+    pub(crate) fn try_propose_greedy_bounded(
+        &mut self,
+        base_props: usize,
+        max_props: usize,
+    ) -> Option<Vec<TokenId>> {
+        let base = base_props.min(max_props);
+        if base == 0 {
             return None;
         }
         if self.cooldown > 0 {
@@ -217,16 +226,24 @@ impl SuffixLookup {
             return None;
         }
         let avail = self.tokens.len() - begin;
-        // Require either a full block of proposals or a >=8-token exact match with >=4 tokens.
-        if avail < active_props && !(self.match_len >= 8 && avail >= 4) {
+        // Require either a full base block or a >=8-token exact match with >=4 tokens.
+        if avail < base && !(self.match_len >= 8 && avail >= 4) {
             return None;
         }
-        let take = avail.min(active_props);
+        let cap = if self.match_len >= 8 { max_props } else { base };
+        let take = avail.min(cap);
         let mut out = Vec::with_capacity(take);
         for &tok in &self.tokens[begin..begin + take] {
             out.push(TokenId(tok));
         }
         Some(out)
+    }
+
+    /// Convenience wrapper capping proposals at `active_props`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn try_propose_greedy(&mut self, active_props: usize) -> Option<Vec<TokenId>> {
+        self.try_propose_greedy_bounded(active_props, active_props)
     }
 
     /// Updates adaptive lookup confidence after verifying a lookup-proposed block.
@@ -341,5 +358,38 @@ mod tests {
         assert!(sam.try_propose_greedy(6).is_none());
         assert!(sam.try_propose_greedy(6).is_none());
         assert!(sam.try_propose_greedy(6).is_some());
+    }
+
+    #[test]
+    fn suffix_lookup_scales_to_15_proposals_on_strong_match() {
+        let mut prompt: Vec<TokenId> = Vec::new();
+        // 8-token prefix `[1..=8]` followed by 15 continuation tokens `[101..=115]`.
+        for t in 1u32..=8 {
+            prompt.push(TokenId(t));
+        }
+        for t in 101u32..=115 {
+            prompt.push(TokenId(t));
+        }
+        prompt.extend([999u32, 998].into_iter().map(TokenId));
+        // Query suffix of length 6 (`[3..=8]`) -> stays at base 7 proposals.
+        for t in 3u32..=8 {
+            prompt.push(TokenId(t));
+        }
+        let mut sam = SuffixLookup::with_capacity(64);
+        sam.extend_tokens(&prompt);
+        let p6 = sam.try_propose_greedy_bounded(7, 15);
+        assert_eq!(p6.as_ref().map(Vec::len), Some(7));
+
+        // Now feed full 8-token match `[1..=8]` -> scales up to 15 proposals (`L = 16`)!
+        sam.extend(997);
+        for t in 1u32..=8 {
+            sam.extend(t);
+        }
+        let p8 = sam.try_propose_greedy_bounded(7, 15);
+        assert_eq!(p8.as_ref().map(Vec::len), Some(15));
+        if let Some(p8) = p8 {
+            assert_eq!(p8[0], TokenId(101));
+            assert_eq!(p8[14], TokenId(115));
+        }
     }
 }

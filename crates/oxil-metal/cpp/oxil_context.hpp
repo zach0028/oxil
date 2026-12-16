@@ -62,6 +62,7 @@ class OxilContext {
   void commit_weight_residency();
   void clear_weight_residency();
   std::uint64_t resident_weight_count() const;
+  std::uint64_t weight_residency_epoch() const;
 
   // Attaches static weight residency set to a Metal 3 command buffer (no-op if unsupported).
   void attach_residency_m3(id<MTLCommandBuffer> cb);
@@ -87,12 +88,14 @@ class OxilContext {
 
   mutable std::mutex pso_mu_;
   std::unordered_map<std::string, id<MTLComputePipelineState>> pso_cache_;
+  mutable std::mutex archive_mu_;
 
   mutable std::mutex res_mu_;
   id weight_res_set_ = nil; // id<MTLResidencySet> on macOS 15+
   std::unordered_map<const void*, std::uint64_t> weight_allocs_;
   std::uint64_t weight_bytes_ = 0;
   std::uint64_t max_residency_bytes_ = 0;
+  std::uint64_t res_epoch_ = 1;
   bool weight_res_dirty_ = false;
 };
 

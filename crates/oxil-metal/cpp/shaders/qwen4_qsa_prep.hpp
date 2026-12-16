@@ -232,8 +232,7 @@ kernel void oxil_q4_qsa_gate(
                        + size_t(p.N_IDX + 1u) * size_t(p.D_IDX);
   const float a = act_ld(attn[(size_t(h) * size_t(p.L) + size_t(tok)) * size_t(p.D) + size_t(d)]);
   const float g = act_ld(fused[size_t(tok) * fused_w + size_t(h) * size_t(2u * p.D) + size_t(p.D) + size_t(d)]);
-  const float eg = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
-  const float sig = act_ld(act_st((g < 0.0f) ? eg : (1.0f - eg)));
+  const float sig = act_ld(act_st(oxil_sigmoid(g)));
   out[(size_t(tok) * size_t(p.NQ) + size_t(h)) * size_t(p.D) + size_t(d)] = act_st(a * sig);
 }
 
@@ -246,7 +245,7 @@ struct Q4QsaPoolParams {
   uint commit_mode;   // 0: verify temp pool, 1: commit pool + update tail in-place
   float neg_log2_step;
   float eps;
-  uint commit_idx[8];
+  uint commit_idx[16];
 };
 
 // Pools newly completed `compress`-token blocks from `[tail | raw_k_idx]` (D_IDX=128) -> `pooled_out`
@@ -272,10 +271,10 @@ kernel void oxil_q4_qsa_pool_step(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  if (sg < n_new) {
+  for (uint blk_i = sg; blk_i < n_new; blk_i += 4u) {
     float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
     for (uint j = 0u; j < p.compress; ++j) {
-      const uint pos = sg * p.compress + j;
+      const uint pos = blk_i * p.compress + j;
       if (pos < p.tail_len) {
         m0 += tail_s[pos * 128u + lane];
         m1 += tail_s[pos * 128u + lane + 32u];
@@ -303,11 +302,11 @@ kernel void oxil_q4_qsa_pool_step(
     y2 = act_ld(act_st(y2 * inv_rms * (1.0f + act_ld(k_ln[lane + 64u]))));
     y3 = act_ld(act_st(y3 * inv_rms * (1.0f + act_ld(k_ln[lane + 96u]))));
 
-    const float pos = float(p.rope_blk_off + int(sg)) * float(p.compress);
+    const float pos = float(p.rope_blk_off + int(blk_i)) * float(p.compress);
     const float angle = pos * metal::precise::exp2(float(lane) * p.neg_log2_step);
     const float cs = metal::precise::cos(angle);
     const float sn = metal::precise::sin(angle);
-    device OxilActT* dst = pooled_out + size_t(p.prev_blocks + sg) * 128u;
+    device OxilActT* dst = pooled_out + size_t(p.prev_blocks + blk_i) * 128u;
     dst[lane] = act_st(y0 * cs - y1 * sn);
     dst[lane + 32u] = act_st(y0 * sn + y1 * cs);
     dst[lane + 64u] = act_st(y2);
@@ -501,9 +500,10 @@ kernel void oxil_q4_qsa_select_topk(
   const uint active = do_remap ? n_items : metal::min((p.past_len + qi + 1u) / p.compress, n_items);
   device int* out_row = out_ids + size_t(qi) * size_t(k_sel);
 
+  const device float* row_s = scores + size_t(qi) * size_t(n_items);
   if (active <= k_sel) {
     for (uint i = tid; i < k_sel; i += TG) {
-      int id = (i < active) ? int(i) : -1;
+      int id = (i < active && row_s[i] >= 0.0f) ? int(i) : -1;
       if (do_remap && id >= 0) {
         const int pid = page_ids[size_t(qi) * size_t(p.k_pages) + size_t(i / p.page_blk)];
         id = (pid >= 0) ? (pid * int(p.page_blk) + int(i % p.page_blk)) : -1;
@@ -518,13 +518,12 @@ kernel void oxil_q4_qsa_select_topk(
   threadgroup uint gt_idx[1024];
   threadgroup uint eq_idx[2048];
   threadgroup uint eq_key[2048];
-  const device float* row_s = scores + size_t(qi) * size_t(n_items);
 
   for (uint i = tid; i < 2048u; i += TG) atomic_store_explicit(&hist2k[i], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint e = tid; e < active; e += TG) {
     const float sc = row_s[e];
-    const uint k = (sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((as_type<uint>(sc) << 1u) | 1u));
+    const uint k = !(sc >= 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((as_type<uint>(sc) << 1u) | 1u));
     if (k != 0u) atomic_fetch_add_explicit(&hist2k[k >> 21u], 1u, memory_order_relaxed);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -543,15 +542,16 @@ kernel void oxil_q4_qsa_select_topk(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const uint hi_bin = st[0];
+  const uint raw_eq_cnt = st[2];
   for (uint e = tid; e < active; e += TG) {
     const float sc = row_s[e];
-    const uint k = (sc < 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((as_type<uint>(sc) << 1u) | 1u));
+    const uint k = !(sc >= 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((as_type<uint>(sc) << 1u) | 1u));
     if (k == 0u) continue;
     const uint b = k >> 21u;
     if (b > hi_bin) {
       const uint pos = atomic_fetch_add_explicit(&hist2k[0], 1u, memory_order_relaxed);
       if (pos < k_sel && pos < 1024u) gt_idx[pos] = e;
-    } else if (b == hi_bin) {
+    } else if (b == hi_bin && raw_eq_cnt <= 2048u) {
       const uint pos = atomic_fetch_add_explicit(&hist2k[1], 1u, memory_order_relaxed);
       if (pos < 2048u) { eq_idx[pos] = e; eq_key[pos] = k & 0xFFFFFF00u; }
     }
@@ -559,9 +559,9 @@ kernel void oxil_q4_qsa_select_topk(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const uint real_gt = metal::min(atomic_load_explicit(&hist2k[0], memory_order_relaxed), k_sel);
-  const uint real_eq = metal::min(atomic_load_explicit(&hist2k[1], memory_order_relaxed), 2048u);
   const uint need = k_sel - real_gt;
-  if (need > 0u) {
+  if (need > 0u && raw_eq_cnt <= 2048u) {
+    const uint real_eq = metal::min(atomic_load_explicit(&hist2k[1], memory_order_relaxed), 2048u);
     if (tid == 0u) { st[0] = hi_bin << 21u; st[1] = need; st[2] = real_eq; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int pass = 0; pass < 2; ++pass) {
@@ -606,19 +606,81 @@ kernel void oxil_q4_qsa_select_topk(
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else if (need > 0u) {
+    // Exact global 3-pass radix refinement when >2048 items share the boundary 11-bit bin (131K..1M ctx).
+    if (tid == 0u) { st[0] = hi_bin << 21u; st[1] = need; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint shifts[3] = {14u, 8u, 0u};
+    const uint widths[3] = {7u, 6u, 8u};
+    for (int pass = 0; pass < 3; ++pass) {
+      const uint sh = shifts[pass], nbins = 1u << widths[pass], bmask = nbins - 1u;
+      const uint pmask = ~0u << (sh + widths[pass]);
+      const uint pref = st[0];
+      if (tid < nbins) atomic_store_explicit(&hist2k[tid], 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint e = tid; e < active; e += TG) {
+        const float sc = row_s[e];
+        const uint k = !(sc >= 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((as_type<uint>(sc) << 1u) | 1u));
+        if (k != 0u && (k & pmask) == pref) {
+          atomic_fetch_add_explicit(&hist2k[(k >> sh) & bmask], 1u, memory_order_relaxed);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid == 0u) {
+        uint rem = st[1], acc = 0u;
+        for (int b = int(nbins) - 1; b >= 0; --b) {
+          const uint c = atomic_load_explicit(&hist2k[b], memory_order_relaxed);
+          if (acc + c >= rem) { st[0] = pref | (uint(b) << sh); st[1] = rem - acc; break; }
+          acc += c;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const uint thresh32 = st[0];
+    if (tid == 0u) atomic_store_explicit(&hist2k[0], real_gt, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < active; e += TG) {
+      const float sc = row_s[e];
+      const uint k = !(sc >= 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((as_type<uint>(sc) << 1u) | 1u));
+      if (k != 0u && (k >> 21u) == hi_bin && k > thresh32) {
+        const uint pos = atomic_fetch_add_explicit(&hist2k[0], 1u, memory_order_relaxed);
+        if (pos < k_sel && pos < 1024u) gt_idx[pos] = e;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < active; e += TG) {
+      const float sc = row_s[e];
+      const uint k = !(sc >= 0.0f) ? 0u : ((sc == 0.0f) ? 1u : ((as_type<uint>(sc) << 1u) | 1u));
+      if (k != 0u && k == thresh32) {
+        const uint pos = atomic_fetch_add_explicit(&hist2k[0], 1u, memory_order_relaxed);
+        if (pos < k_sel && pos < 1024u) gt_idx[pos] = e;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   const uint picked = metal::min(atomic_load_explicit(&hist2k[0], memory_order_relaxed), k_sel);
+  // In-place 10-stage SRAM bitonic sort (55 compares vs 1024-step O(K^2) scan at 500K-1M ctx!).
+  if (tid >= picked) gt_idx[tid] = 0xFFFFFFFFu;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint size = 2u; size <= 1024u; size <<= 1u) {
+    const bool dir = ((tid & size) == 0u);
+    for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+      const uint partner = tid ^ stride;
+      if (partner > tid) {
+        const uint a = gt_idx[tid], b = gt_idx[partner];
+        if ((a > b) == dir) { gt_idx[tid] = b; gt_idx[partner] = a; }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
   if (tid < k_sel) {
     if (tid < picked) {
-      const uint my_e = gt_idx[tid];
-      uint r = 0u;
-      for (uint j = 0u; j < picked; ++j) if (gt_idx[j] < my_e) ++r;
-      int out_id = int(my_e);
+      int out_id = int(gt_idx[tid]);
       if (do_remap) {
-        const int pid = page_ids[size_t(qi) * size_t(p.k_pages) + size_t(my_e / p.page_blk)];
-        out_id = (pid >= 0) ? (pid * int(p.page_blk) + int(my_e % p.page_blk)) : -1;
+        const int pid = page_ids[size_t(qi) * size_t(p.k_pages) + size_t(uint(out_id) / p.page_blk)];
+        out_id = (pid >= 0) ? (pid * int(p.page_blk) + int(uint(out_id) % p.page_blk)) : -1;
       }
-      out_row[r] = out_id;
+      out_row[tid] = out_id;
     } else {
       out_row[tid] = -1;
     }

@@ -1,14 +1,19 @@
 #import "oxil_encoder.hpp"
 #import "oxil_arena.hpp"
 
+#include <atomic>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <string>
 
 namespace oxil::metal {
 
 namespace {
 constexpr std::uint64_t kUniformRingBytes = 256ULL * 1024ULL;
-}
+constexpr int kMaxM4WaitChunks = 6; // 6 * 5000 ms = 30 s bounded GPU fault guard
+}  // namespace
 
 OxilCommandStream::OxilCommandStream(bool prefer_metal4) {
   auto& ctx = OxilContext::instance();
@@ -23,22 +28,7 @@ OxilCommandStream::OxilCommandStream(bool prefer_metal4) {
 }
 
 OxilCommandStream::~OxilCommandStream() {
-  if (enc_m3_) {
-    [enc_m3_ endEncoding];
-    enc_m3_ = nil;
-  }
-  cb_m3_ = nil;
-#if OXIL_HAS_METAL4_SDK
-  if (@available(macOS 26.0, *)) {
-    if (enc_m4_) {
-      [enc_m4_ endEncoding];
-      enc_m4_ = nil;
-    }
-    if (cb_m4_) {
-      cb_m4_ = nil;
-    }
-  }
-#endif
+  abort();
 }
 
 void OxilCommandStream::ensure_m4_resources() {
@@ -54,9 +44,8 @@ void OxilCommandStream::ensure_m4_resources() {
         use_m4_ = false;
         return;
       }
-      ctx.pin_weight_buffer(uniform_ring_[i]);
+      uniform_ring_[i].label = @"oxil.metal.m4_uniform_ring";
     }
-    ctx.commit_weight_residency();
     cb_m4_ = [dev newCommandBuffer];
     MTL4ArgumentTableDescriptor* atd = [[MTL4ArgumentTableDescriptor alloc] init];
     atd.maxBufferBindCount = 16;
@@ -71,24 +60,42 @@ void OxilCommandStream::ensure_m4_resources() {
 }
 
 void OxilCommandStream::begin() {
+  if (cb_open_ || committed_pending_) {
+    abort();
+  }
   auto& ctx = OxilContext::instance();
   bound_pso_ = nil;
   if (use_m4_) {
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
+      ctx.commit_weight_residency();
       ring_slot_ ^= 1u;
       uniform_cursor_ = 0;
       [alloc_m4_[ring_slot_] reset];
       [cb_m4_ beginCommandBufferWithAllocator:alloc_m4_[ring_slot_]];
+      cb_open_ = true;
       enc_m4_ = [cb_m4_ computeCommandEncoder];
+      if (!enc_m4_) {
+        [cb_m4_ endCommandBuffer];
+        cb_open_ = false;
+        throw std::runtime_error("oxil-metal: failed to create MTL4ComputeCommandEncoder");
+      }
       [enc_m4_ setArgumentTable:arg_table_];
       return;
     }
 #endif
   }
   cb_m3_ = [ctx.queue_m3() commandBufferWithUnretainedReferences];
+  if (!cb_m3_) {
+    throw std::runtime_error("oxil-metal: failed to create MTLCommandBuffer");
+  }
   ctx.attach_residency_m3(cb_m3_);
   enc_m3_ = [cb_m3_ computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+  if (!enc_m3_) {
+    cb_m3_ = nil;
+    throw std::runtime_error("oxil-metal: failed to create MTLComputeCommandEncoder");
+  }
+  cb_open_ = true;
 }
 
 #if OXIL_HAS_METAL32_SDK
@@ -105,6 +112,19 @@ void OxilCommandStream::use_residency_set(id<MTLResidencySet> set) {
   if (@available(macOS 15.0, *)) {
     if (cb_m3_) [cb_m3_ useResidencySet:set];
   }
+}
+
+void OxilCommandStream::add_internal_residency(id<MTLResidencySet> set) const {
+  if (!set) return;
+#if OXIL_HAS_METAL4_SDK
+  if (use_m4_) {
+    if (@available(macOS 26.0, *)) {
+      for (int i = 0; i < 2; ++i) {
+        if (uniform_ring_[i]) [set addAllocation:uniform_ring_[i]];
+      }
+    }
+  }
+#endif
 }
 #endif
 
@@ -205,12 +225,16 @@ void OxilCommandStream::commit() {
         [enc_m4_ endEncoding];
         enc_m4_ = nil;
       }
-      [cb_m4_ endCommandBuffer];
+      if (cb_open_) {
+        [cb_m4_ endCommandBuffer];
+        cb_open_ = false;
+      }
       id<MTL4CommandBuffer> cbs[1] = {cb_m4_};
       id<MTL4CommandQueue> q = OxilContext::instance().queue_m4();
       [q commit:cbs count:1];
       const std::uint64_t target = ++event_val_;
       [q signalEvent:event_m4_ value:target];
+      committed_pending_ = true;
       return;
     }
 #endif
@@ -219,13 +243,18 @@ void OxilCommandStream::commit() {
     [enc_m3_ endEncoding];
     enc_m3_ = nil;
   }
+  cb_open_ = false;
   if (cb_m3_) {
     [cb_m3_ commit];
+    committed_pending_ = true;
   }
 }
 
 void OxilCommandStream::wait_for(const OxilCommandStream& prev) {
-  if (use_m4_ && prev.use_m4_) {
+  if (use_m4_ != prev.use_m4_) {
+    throw std::runtime_error("oxil-metal: mismatched Metal 3/4 streams in wait_for()");
+  }
+  if (use_m4_) {
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
       if (prev.event_m4_ && prev.event_val_ > 0ULL) {
@@ -236,31 +265,133 @@ void OxilCommandStream::wait_for(const OxilCommandStream& prev) {
   }
 }
 
+void OxilCommandStream::wait_and_check_committed() {
+  if (!committed_pending_) return;
+  if (use_m4_) {
+#if OXIL_HAS_METAL4_SDK
+    if (@available(macOS 26.0, *)) {
+      const std::uint64_t target = event_val_;
+      bool done = (event_m4_.signaledValue >= target);
+      for (int attempt = 0; !done && attempt < kMaxM4WaitChunks; ++attempt) {
+        [event_m4_ waitUntilSignaledValue:target timeoutMS:5000];
+        done = (event_m4_.signaledValue >= target);
+      }
+      committed_pending_ = false;
+      if (!done) {
+        throw std::runtime_error("oxil-metal: Metal 4 GPU wait timed out after 30s");
+      }
+      return;
+    }
+#endif
+  }
+  if (cb_m3_) {
+    [cb_m3_ waitUntilCompleted];
+    const CFTimeInterval gs = cb_m3_.GPUStartTime;
+    const CFTimeInterval ge = cb_m3_.GPUEndTime;
+    last_gpu_ms_ = (ge > gs) ? ((ge - gs) * 1000.0) : 0.0;
+    const MTLCommandBufferStatus st = cb_m3_.status;
+    std::string msg;
+    if (st == MTLCommandBufferStatusError) {
+      msg = cb_m3_.error.localizedDescription.UTF8String
+          ? cb_m3_.error.localizedDescription.UTF8String
+          : "unknown Metal GPU error";
+    }
+    cb_m3_ = nil;
+    committed_pending_ = false;
+    if (st == MTLCommandBufferStatusError) {
+      throw std::runtime_error("oxil-metal command buffer failed: " + msg);
+    }
+  } else {
+    committed_pending_ = false;
+  }
+}
+
 void OxilCommandStream::commit_and_wait() {
   if (use_m4_) {
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
-      commit();
-      const std::uint64_t target = event_val_;
-      while (event_m4_.signaledValue < target) {
+      if (enc_m4_) {
+        [enc_m4_ endEncoding];
+        enc_m4_ = nil;
+      }
+      if (cb_open_) {
+        [cb_m4_ endCommandBuffer];
+        cb_open_ = false;
+      }
+      struct FeedbackState {
+        std::mutex mu;
+        std::string err_msg;
+        std::atomic<bool> failed{false};
+      };
+      auto fb_state = std::make_shared<FeedbackState>();
+      MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
+      [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        if (feedback.error != nil) {
+          std::lock_guard<std::mutex> lk(fb_state->mu);
+          fb_state->err_msg = feedback.error.localizedDescription.UTF8String
+              ? feedback.error.localizedDescription.UTF8String
+              : "unknown Metal 4 GPU error";
+          fb_state->failed.store(true, std::memory_order_release);
+        }
+      }];
+      id<MTL4CommandBuffer> cbs[1] = {cb_m4_};
+      id<MTL4CommandQueue> q = OxilContext::instance().queue_m4();
+      [q commit:cbs count:1 options:opts];
+      const std::uint64_t target = ++event_val_;
+      [q signalEvent:event_m4_ value:target];
+      committed_pending_ = true;
+
+      bool done = (event_m4_.signaledValue >= target);
+      for (int attempt = 0; !done && attempt < kMaxM4WaitChunks; ++attempt) {
         [event_m4_ waitUntilSignaledValue:target timeoutMS:5000];
+        done = (event_m4_.signaledValue >= target);
+        if (fb_state->failed.load(std::memory_order_acquire)) break;
+      }
+      committed_pending_ = false;
+      if (fb_state->failed.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(fb_state->mu);
+        throw std::runtime_error("oxil-metal Metal 4 command buffer failed: " + fb_state->err_msg);
+      }
+      if (!done) {
+        throw std::runtime_error("oxil-metal: Metal 4 GPU commit timed out after 30s");
       }
       return;
     }
 #endif
   }
   commit();
-  if (cb_m3_) {
-    [cb_m3_ waitUntilCompleted];
-    if (cb_m3_.status == MTLCommandBufferStatusError) {
-      std::string msg = cb_m3_.error.localizedDescription.UTF8String
-          ? cb_m3_.error.localizedDescription.UTF8String
-          : "unknown Metal GPU error";
-      cb_m3_ = nil;
-      throw std::runtime_error("oxil-metal command buffer failed: " + msg);
+  wait_and_check_committed();
+}
+
+void OxilCommandStream::abort() noexcept {
+  @try {
+    if (enc_m3_) {
+      [enc_m3_ endEncoding];
+      enc_m3_ = nil;
+    }
+    if (committed_pending_ && cb_m3_) {
+      [cb_m3_ waitUntilCompleted];
     }
     cb_m3_ = nil;
+#if OXIL_HAS_METAL4_SDK
+    if (@available(macOS 26.0, *)) {
+      if (enc_m4_) {
+        [enc_m4_ endEncoding];
+        enc_m4_ = nil;
+      }
+      if (cb_open_ && cb_m4_) {
+        [cb_m4_ endCommandBuffer];
+      }
+      if (committed_pending_ && event_m4_) {
+        [event_m4_ waitUntilSignaledValue:event_val_ timeoutMS:5000];
+      }
+    }
+#endif
+  } @catch (...) {
   }
+  cb_open_ = false;
+  committed_pending_ = false;
+  bound_pso_ = nil;
 }
 
 }  // namespace oxil::metal

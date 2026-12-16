@@ -31,6 +31,8 @@ class OxilCommandStream {
 #if OXIL_HAS_METAL32_SDK
   // Attaches a transient residency set to the active command buffer (required for dynamic buffers on Metal 4).
   void use_residency_set(id<MTLResidencySet> set) API_AVAILABLE(macos(15.0));
+  // Adds stream-owned dynamic uniform rings to `set` before committing `set`.
+  void add_internal_residency(id<MTLResidencySet> set) const API_AVAILABLE(macos(15.0));
 #endif
 
   void set_pipeline(id<MTLComputePipelineState> pso);
@@ -49,13 +51,25 @@ class OxilCommandStream {
   // Ends encoding if active, commits, and waits until GPU execution completes.
   void commit_and_wait();
 
+  // Waits for an already-committed async stream (`commit()`) and verifies zero GPU errors.
+  void wait_and_check_committed();
+
+  // Hardware GPU execution time (milliseconds) of the last completed Metal 3 CB.
+  double last_gpu_ms() const noexcept { return last_gpu_ms_; }
+
+  // Safely closes any open encoder/CB on exception unwind (and drains already-committed work).
+  void abort() noexcept;
+
  private:
   void ensure_m4_resources();
 
   bool use_m4_ = false;
+  bool cb_open_ = false;
+  bool committed_pending_ = false;
   id<MTLCommandBuffer> cb_m3_ = nil;
   id<MTLComputeCommandEncoder> enc_m3_ = nil;
   id<MTLComputePipelineState> bound_pso_ = nil;
+  double last_gpu_ms_ = 0.0;
 
 #if OXIL_HAS_METAL4_SDK
   id<MTL4CommandAllocator> alloc_m4_[2] API_AVAILABLE(macos(26.0)) = {nil, nil};

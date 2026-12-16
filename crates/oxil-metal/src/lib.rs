@@ -294,12 +294,14 @@ pub fn qwen4_forward_step(
     tap_mode: u32,
     logits_out: Option<RawBuf>,
     oracle_out: Option<RawBuf>,
+    hidden_out: Option<RawBuf>,
     in_place_commit: bool,
     prefer_metal4: bool,
 ) -> Result<Qwen4StepOut, MetalError> {
     let (pe_b, pe_o, pe_f16) = ple_emb.map_or((0, 0, false), |(r, f)| (r.mtl_buf, r.offset, f));
     let (lg_b, lg_o) = logits_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
     let (or_b, or_o) = oracle_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
+    let (hd_b, hd_o) = hidden_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
     Ok(ffi::raw::oxil_metal_qwen4_forward_step(
         plan,
         caches,
@@ -315,13 +317,15 @@ pub fn qwen4_forward_step(
         lg_o,
         or_b,
         or_o,
+        hd_b,
+        hd_o,
         in_place_commit,
         prefer_metal4,
     )?)
 }
 
 /// Commits the winning speculative path `commit_indices` across all 30 GDN + 1 PLE + 10 QSA
-/// layers (plus optional alt-branch tap gather) in ONE Metal 3/4 Command Buffer.
+/// layers (plus optional owned tap gather) in ONE Metal 3/4 Command Buffer.
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_commit_step(
     plan: &Qwen4PlanDesc,
@@ -330,8 +334,10 @@ pub fn qwen4_commit_step(
     trunk_len: u32,
     fork_idx: u32,
     expected_snap_gen: u64,
+    taps_out: Option<RawBuf>,
     prefer_metal4: bool,
 ) -> Result<Qwen4CommitOut, MetalError> {
+    let (tp_b, tp_o) = taps_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
     Ok(ffi::raw::oxil_metal_qwen4_commit_step(
         plan,
         caches,
@@ -339,6 +345,8 @@ pub fn qwen4_commit_step(
         trunk_len,
         fork_idx,
         expected_snap_gen,
+        tp_b,
+        tp_o,
         prefer_metal4,
     )?)
 }
@@ -421,26 +429,25 @@ mod tests {
             &[false][..]
         } {
             for &bits in &[2u32, 3, 4, 5, 6, 8] {
-                let err_l1 = verify_qgemm_parity(1, 128, 512, bits, 64, use_m4, 0)?;
-                let err_three = verify_qgemm_parity(3, 128, 512, bits, 64, use_m4, 0)?;
-                let err_eight = verify_qgemm_parity(8, 128, 512, bits, 64, use_m4, 1)?;
-                let err_arg = verify_qgemm_parity(8, 256, 512, bits, 64, use_m4, 2)?;
-                eprintln!(
-                    "  PARITY m4={use_m4:<5} Q{bits}: qmv_l1={err_l1:.2e} mma_m3={err_three:.2e} mma_m8={err_eight:.2e} argmax={err_arg:.1e}"
-                );
-                assert!(err_l1 < 5e-3, "qmv_l1 Q{bits} parity failed: {err_l1}");
-                assert!(
-                    err_three < 8e-3,
-                    "mma_m3 Q{bits} parity failed: {err_three}"
-                );
-                assert!(
-                    err_eight < 8e-3,
-                    "mma_m8 Q{bits} parity failed: {err_eight}"
-                );
+                for &(rows, var, tag, tol) in &[
+                    (1u32, 0u32, "qmv_l1", 5e-3),
+                    (8, 0, "mma_m8", 8e-3),
+                    (8, 1, "mma_wn4", 8e-3),
+                    (8, 2, "argmax_m8", 8e-3),
+                    (12, 0, "mma_m12", 8e-3),
+                    (12, 1, "mma_wn12", 8e-3),
+                    (12, 2, "argmax_m12", 8e-3),
+                    (16, 0, "mma_m16", 8e-3),
+                    (16, 1, "mma_wn16", 8e-3),
+                    (16, 2, "argmax_m16", 8e-3),
+                ] {
+                    let rel_err = verify_qgemm_parity(rows, 128, 512, bits, 64, use_m4, var)?;
+                    assert!(rel_err < tol, "{tag} Q{bits} parity failed: {rel_err}");
+                }
             }
         }
 
-        // 2. Auto-dispatched Qwen4-35B-A3B bandwidth check (Metal 3 & Metal 4)!
+        // 2. Microbenchmark across key Qwen4 Q3/Q4/Q8 shapes (`L = 1, 8, 12, 16`).
         let shapes = [
             (
                 "GDN in_proj_all Q4 L=8",
@@ -448,6 +455,30 @@ mod tests {
                 12352u32,
                 2048u32,
                 4u32,
+                64u32,
+            ),
+            (
+                "GDN in_proj_all Q4 L=12",
+                12u32,
+                12352u32,
+                2048u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "GDN in_proj_all Q4 L=16",
+                16u32,
+                12352u32,
+                2048u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "GDN in_proj_all Q3 L=8",
+                8u32,
+                12352u32,
+                2048u32,
+                3u32,
                 64u32,
             ),
             (
@@ -467,7 +498,7 @@ mod tests {
                 64u32,
             ),
             (
-                "lm_head         Q4 L=8",
+                "lm_head argmax  Q4 L=8",
                 8u32,
                 151_936_u32,
                 2048u32,
@@ -475,27 +506,27 @@ mod tests {
                 64u32,
             ),
             (
-                "lm_head         Q8 L=8",
-                8u32,
-                248_320_u32,
-                2048u32,
-                8u32,
-                64u32,
-            ),
-            (
-                "GDN in_proj_all Q4 L=1",
-                1u32,
-                12352u32,
+                "lm_head argmax  Q4 L=12",
+                12u32,
+                151_936_u32,
                 2048u32,
                 4u32,
                 64u32,
             ),
             (
-                "GDN out_proj    Q4 L=1",
-                1u32,
+                "lm_head argmax  Q4 L=16",
+                16u32,
+                151_936_u32,
                 2048u32,
-                4096u32,
                 4u32,
+                64u32,
+            ),
+            (
+                "lm_head argmax  Q3 L=8",
+                8u32,
+                151_936_u32,
+                2048u32,
+                3u32,
                 64u32,
             ),
             (
@@ -506,30 +537,21 @@ mod tests {
                 4u32,
                 64u32,
             ),
+            (
+                "lm_head         Q3 L=1",
+                1u32,
+                151_936_u32,
+                2048u32,
+                3u32,
+                64u32,
+            ),
         ];
         for (label, m, n, k, bits, gs) in shapes {
-            let v0 = bench_qgemm(m, n, k, bits, gs, 8, false, 0)?;
-            let varg = if n > 100_000 {
-                let r = bench_qgemm(m, n, k, bits, gs, 8, false, 2)?;
-                format!(
-                    " | argmax: {:6.1}us ({:5.1} GB/s)",
-                    r.median_us, r.achieved_gb_s
-                )
-            } else {
-                String::new()
-            };
-            let vm4 = if caps.has_metal4_queue {
-                let r = bench_qgemm(m, n, k, bits, gs, 8, true, if n > 100_000 { 2 } else { 0 })?;
-                format!(
-                    " | M4: {:6.1}us ({:5.1} GB/s)",
-                    r.median_us, r.achieved_gb_s
-                )
-            } else {
-                String::new()
-            };
+            let var = if label.contains("argmax") { 2u32 } else { 0u32 };
+            let r = bench_qgemm(m, n, k, bits, gs, 6, false, var)?;
             eprintln!(
-                "  {label:<24} | auto M3: {:6.1}us ({:5.1} GB/s){varg}{vm4}",
-                v0.median_us, v0.achieved_gb_s
+                "  {label:<24} | {:6.1}us ({:5.1} GB/s)",
+                r.median_us, r.achieved_gb_s
             );
         }
         Ok(())

@@ -485,7 +485,17 @@ pub fn unified_ram_bytes() -> Option<u64> {
     if let Some(bytes) = sysctlbyname_u64("hw.memsize") {
         return Some(bytes);
     }
-    sysctl_string("hw.memsize")?.parse::<u64>().ok()
+    let out = system_cmd("/usr/sbin/sysctl", "sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
 /// Returns macOS product version (e.g., `26.6.2`) via `kern.osproductversion` or `/usr/bin/sw_vers`.

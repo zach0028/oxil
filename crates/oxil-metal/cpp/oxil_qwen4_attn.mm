@@ -46,7 +46,7 @@ struct Q4QsaPoolParams {
   std::uint32_t commit_mode;
   float neg_log2_step;
   float eps;
-  std::uint32_t commit_idx[8];
+  std::uint32_t commit_idx[16];
 };
 
 struct Q4QsaSelectParams {
@@ -99,7 +99,7 @@ void encode_q4_gdn_branch(
     bool in_place_commit) {
   const auto& g = ly.gdn;
   const bool f16 = plan.act_is_f16;
-  encode_q4_linear_parts(stream, arena, g.in_proj_all, sc.mixed_in, gs.fused, sc.concat_tmp, L, sc.x_mma, sc.x_unscale, f16, f16);
+  encode_q4_linear_parts(stream, arena, g.in_proj_all, sc.mixed_in, gs.fused, L, sc, f16, f16);
   stream.barrier();
 
   const BufRef conv_in{lc.gdn_conv_buf, lc.gdn_conv_off, 0};
@@ -145,7 +145,7 @@ void encode_q4_gdn_branch(
   stream.dispatch(MTLSizeMake(1, L * g.num_v_heads, 1), MTLSizeMake(128, 1, 1));
   stream.barrier();
 
-  encode_q4_linear(stream, arena, g.out_proj, sc.gdn_gated, sc.branch_out, L, sc.x_mma, sc.x_unscale, f16, f16);
+  encode_q4_linear(stream, arena, g.out_proj, sc.gdn_gated, sc.branch_out, L, sc, f16, f16);
   stream.barrier();
 }
 
@@ -163,7 +163,7 @@ void encode_q4_qsa_branch(
     bool in_place_commit) {
   const auto& qa = ly.qsa;
   const bool f16 = plan.act_is_f16;
-  encode_q4_linear_parts(stream, arena, qa.qkv_idx_proj, sc.mixed_in, sc.qsa_fused, sc.concat_tmp, L, sc.x_mma, sc.x_unscale, f16, f16);
+  encode_q4_linear_parts(stream, arena, qa.qkv_idx_proj, sc.mixed_in, sc.qsa_fused, L, sc, f16, f16);
   stream.barrier();
 
   const float neg_log2_step = static_cast<float>(-std::log2(static_cast<double>(qa.rope_theta)) / 32.0);
@@ -198,7 +198,8 @@ void encode_q4_qsa_branch(
     Q4QsaPoolParams pool_p{
         lc.raw_tail_len, L, qa.compress_ratio, lc.pooled_blocks,
         static_cast<std::int32_t>(lc.pooled_blocks), in_place_commit ? 1u : 0u,
-        neg_log2_step, plan.rms_norm_eps, {0, 1, 2, 3, 4, 5, 6, 7}};
+        neg_log2_step, plan.rms_norm_eps,
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}};
     stream.set_pipeline(get_q4_qsa_prep_pso("oxil_q4_qsa_pool_step", f16));
     stream.set_buffer(BufRef{lc.raw_tail_buf, lc.raw_tail_off, 0}, 0);
     stream.set_buffer(raw_k_idx, 1);
@@ -338,7 +339,7 @@ void encode_q4_qsa_branch(
   stream.dispatch(MTLSizeMake(1, qa.num_heads, L), MTLSizeMake(qa.head_dim, 1, 1));
   stream.barrier();
 
-  encode_q4_linear(stream, arena, qa.o_proj, sc.qsa_gated, sc.branch_out, L, sc.x_mma, sc.x_unscale, f16, f16);
+  encode_q4_linear(stream, arena, qa.o_proj, sc.qsa_gated, sc.branch_out, L, sc, f16, f16);
   stream.barrier();
 }
 

@@ -102,20 +102,24 @@ impl Qwen4MoeModel {
             let t_hyd = Instant::now();
             let hydrated = store.hydrate_for_plan(backend, &plan)?;
             let hydrate_ms = t_hyd.elapsed().as_secs_f64() * 1_000.0;
-            let (final_hidden, cache, report) =
-                self.prefill_with_hypic_hidden(backend, model_id, chunks, store, kv_mode)?;
+            let mut dflash_ring = dflash.map(DFlash2DraftModel::new_ring);
+            let (final_hidden, cache, report) = self.prefill_with_hypic_hidden(
+                backend,
+                model_id,
+                chunks,
+                store,
+                kv_mode,
+                dflash.zip(dflash_ring.as_mut()),
+            )?;
             cache.materialize(backend)?;
+            if let Some(ring) = dflash_ring.as_ref() {
+                ring.materialize(backend)?;
+            }
             if store.has_ssd_tier() {
                 let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
             }
             backend.clear_cache();
             let mtp_state = mtp.map(|_| HotMtpState::new(kv_mode));
-            let planned_tokens: usize = chunks.iter().map(|c| c.len()).sum();
-            let dflash_ring = dflash.map(|df| {
-                let mut ring = df.new_ring();
-                ring.advance_skipped_prefix(planned_tokens);
-                ring
-            });
             return self.finish_serving_prefill(
                 backend,
                 &final_hidden,

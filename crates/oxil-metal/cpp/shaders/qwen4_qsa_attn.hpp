@@ -99,7 +99,7 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
 
   for (int bi = b_start; bi < b_end; ++bi) {
     const int blk = (p.has_sparse != 0) ? top_blocks[blk_base + size_t(bi)] : bi;
-    if (blk < 0 || (has_fork && blk >= complete_blks)) continue;
+    if (blk < 0 || blk >= complete_blks) continue;
     for (uint u = tid; u < U32_PER_BLK; u += 256u) {
       const size_t idx_u32 = size_t(blk) * size_t(U32_PER_BLK) + size_t(u);
       reinterpret_cast<threadgroup uint32_t*>(kc)[u] = reinterpret_cast<const device uint32_t*>(kc_head)[idx_u32];
@@ -269,7 +269,7 @@ kernel void oxil_q4_qsa_attn_dense_p1(
 
   for (int bi = b_start; bi < b_end; ++bi) {
     const int blk = (p.has_sparse != 0) ? top_blocks[blk_base + size_t(bi)] : bi;
-    if (blk < 0 || (has_fork && blk >= complete_blks)) continue;
+    if (blk < 0 || blk >= complete_blks) continue;
     for (int t = 0; t < p.compress; ++t) OXIL_STEP_DENSE_TOK(blk * p.compress + t);
   }
   if (int(sp) == p.splits - 1) {

@@ -27,6 +27,21 @@ inline float oxil_qdot16_f32(
   const float a3 = fma(xt[12], float(whh & 0x000Fu), fma(xt[13], float(whh & 0x00F0u),
                    fma(xt[14], float(whh & 0x0F00u), xt[15] * float(whh & 0xF000u))));
   return fma(sc, (a0 + a1) + (a2 + a3), bi * sx);
+#elif OXIL_BITS == 3
+  const device uint16_t* u = (const device uint16_t*)wp;
+  const uint32_t u0 = u[0], u1 = u[1], u2 = u[2];
+  const uint32_t v0 = u0 | ((u1 & 0xFFu) << 16u);
+  const uint32_t v1 = (u1 >> 8u) | (u2 << 8u);
+  const uint32_t v0h = v0 >> 12u, v1h = v1 >> 12u;
+  const float a0 = fma(xt[0], float(v0  & 0x007u), fma(xt[1], float(v0  & 0x038u),
+                   fma(xt[2], float(v0  & 0x1C0u), xt[3]  * float(v0  & 0xE00u))));
+  const float a1 = fma(xt[4], float(v0h & 0x007u), fma(xt[5], float(v0h & 0x038u),
+                   fma(xt[6], float(v0h & 0x1C0u), xt[7]  * float(v0h & 0xE00u))));
+  const float a2 = fma(xt[8], float(v1  & 0x007u), fma(xt[9], float(v1  & 0x038u),
+                   fma(xt[10], float(v1 & 0x1C0u), xt[11] * float(v1  & 0xE00u))));
+  const float a3 = fma(xt[12], float(v1h & 0x007u), fma(xt[13], float(v1h & 0x038u),
+                   fma(xt[14], float(v1h & 0x1C0u), xt[15] * float(v1h & 0xE00u))));
+  return fma(sc, (a0 + a1) + (a2 + a3), bi * sx);
 #else
   float4 q0, q1, q2, q3;
 #if OXIL_BITS == 8
@@ -40,13 +55,6 @@ inline float oxil_qdot16_f32(
   q1 = float4(float((p1 >> 8) & 0x3fu), float((p1 >> 14) | ((p2 & 0xfu) << 2)), float((p2 >> 4) & 0x3fu), float((p2 >> 10) & 0x3fu));
   q2 = float4(float(p3 & 0x3fu), float((p3 >> 6) & 0x3fu), float((p3 >> 12) | ((p4 & 3u) << 4)), float((p4 >> 2) & 0x3fu));
   q3 = float4(float((p4 >> 8) & 0x3fu), float((p4 >> 14) | ((p5 & 0xfu) << 2)), float((p5 >> 4) & 0x3fu), float((p5 >> 10) & 0x3fu));
-#elif OXIL_BITS == 3
-  const uint32_t v0 = uint32_t(wp[0]) | (uint32_t(wp[1]) << 8u) | (uint32_t(wp[2]) << 16u);
-  const uint32_t v1 = uint32_t(wp[3]) | (uint32_t(wp[4]) << 8u) | (uint32_t(wp[5]) << 16u);
-  q0 = float4(float(v0 & 7u), float((v0 >> 3) & 7u), float((v0 >> 6) & 7u), float((v0 >> 9) & 7u));
-  q1 = float4(float((v0 >> 12) & 7u), float((v0 >> 15) & 7u), float((v0 >> 18) & 7u), float((v0 >> 21) & 7u));
-  q2 = float4(float(v1 & 7u), float((v1 >> 3) & 7u), float((v1 >> 6) & 7u), float((v1 >> 9) & 7u));
-  q3 = float4(float((v1 >> 12) & 7u), float((v1 >> 15) & 7u), float((v1 >> 18) & 7u), float((v1 >> 21) & 7u));
 #elif OXIL_BITS == 2
   const uint32_t v = ((const device uint32_t*)wp)[0];
   q0 = float4(float(v & 3u), float((v >> 2) & 3u), float((v >> 4) & 3u), float((v >> 6) & 3u));
@@ -83,6 +91,11 @@ inline float oxil_load_xt16(const device OxilStorageT* x, bool x_f16, thread flo
   xt[4] = v1.x; xt[5] = v1.y * (1.0f / 16.0f); xt[6] = v1.z * (1.0f / 256.0f); xt[7] = v1.w * (1.0f / 4096.0f);
   xt[8] = v2.x; xt[9] = v2.y * (1.0f / 16.0f); xt[10] = v2.z * (1.0f / 256.0f); xt[11] = v2.w * (1.0f / 4096.0f);
   xt[12] = v3.x; xt[13] = v3.y * (1.0f / 16.0f); xt[14] = v3.z * (1.0f / 256.0f); xt[15] = v3.w * (1.0f / 4096.0f);
+#elif OXIL_BITS == 3
+  xt[0] = v0.x; xt[1] = v0.y * (1.0f / 8.0f); xt[2] = v0.z * (1.0f / 64.0f); xt[3] = v0.w * (1.0f / 512.0f);
+  xt[4] = v1.x; xt[5] = v1.y * (1.0f / 8.0f); xt[6] = v1.z * (1.0f / 64.0f); xt[7] = v1.w * (1.0f / 512.0f);
+  xt[8] = v2.x; xt[9] = v2.y * (1.0f / 8.0f); xt[10] = v2.z * (1.0f / 64.0f); xt[11] = v2.w * (1.0f / 512.0f);
+  xt[12] = v3.x; xt[13] = v3.y * (1.0f / 8.0f); xt[14] = v3.z * (1.0f / 64.0f); xt[15] = v3.w * (1.0f / 512.0f);
 #else
   xt[0] = v0.x; xt[1] = v0.y; xt[2] = v0.z; xt[3] = v0.w;
   xt[4] = v1.x; xt[5] = v1.y; xt[6] = v1.z; xt[7] = v1.w;
@@ -143,10 +156,10 @@ kernel void oxil_qmv_vec_l12(
       const uint q_id = lane >> 3u;
       const uint q_lane = lane & 7u;
       const uint r0 = tgp.y * 16u + sg * 8u + q_id * 2u;
-      if (r0 >= p.N) return;
-      const bool has_r1 = (r0 + 1u < p.N);
-      const size_t s0 = size_t(oxil_map_row(r0, p));
-      const size_t s1 = has_r1 ? size_t(oxil_map_row(r0 + 1u, p)) : s0;
+      const bool ok0 = (r0 < p.N);
+      const bool ok1 = (r0 + 1u < p.N);
+      const size_t s0 = ok0 ? size_t(oxil_map_row(r0, p)) : 0u;
+      const size_t s1 = ok1 ? size_t(oxil_map_row(r0 + 1u, p)) : s0;
       const device uint4* wp0 = (const device uint4*)(w + s0 * w_row_bytes + size_t(q_lane) * 16u);
       const device uint4* wp1 = (const device uint4*)(w + s1 * w_row_bytes + size_t(q_lane) * 16u);
       const device OxilStorageT* sp0 = scales + s0 * n_groups;
@@ -167,8 +180,8 @@ kernel void oxil_qmv_vec_l12(
       acc0 += simd_shuffle_down(acc0, 4); acc0 += simd_shuffle_down(acc0, 2); acc0 += simd_shuffle_down(acc0, 1);
       acc1 += simd_shuffle_down(acc1, 4); acc1 += simd_shuffle_down(acc1, 2); acc1 += simd_shuffle_down(acc1, 1);
       if (q_lane == 0u) {
-        y[r0] = oxil_st16(acc0, y_f16);
-        if (has_r1) y[r0 + 1u] = oxil_st16(acc1, y_f16);
+        if (ok0) y[r0] = oxil_st16(acc0, y_f16);
+        if (ok1) y[r0 + 1u] = oxil_st16(acc1, y_f16);
       }
       return;
     }
@@ -177,7 +190,6 @@ kernel void oxil_qmv_vec_l12(
       const uint half_id = lane >> 4u;
       const uint hl = lane & 15u;
       const uint r_base = tgp.y * 8u + sg * 4u + half_id * 2u;
-      if (r_base >= p.N) return;
       const uint k0 = hl * 16u;
       const uint g = k0 / uint(OXIL_GS);
       float xt[16];
@@ -185,8 +197,8 @@ kernel void oxil_qmv_vec_l12(
       const size_t k_off = size_t(k0) * size_t(OXIL_BITS) / 8u;
       for (uint ri = 0u; ri < 2u; ++ri) {
         const uint out_r = r_base + ri;
-        if (out_r >= p.N) break;
-        const uint src_r = oxil_map_row(out_r, p);
+        const bool ok = (out_r < p.N);
+        const uint src_r = ok ? oxil_map_row(out_r, p) : 0u;
         float d = oxil_qdot16_f32(
             w + size_t(src_r) * w_row_bytes + k_off, xt,
             oxil_ld16(scales[size_t(src_r) * n_groups + g], w_f16),
@@ -195,7 +207,7 @@ kernel void oxil_qmv_vec_l12(
         d += simd_shuffle_down(d, 4);
         d += simd_shuffle_down(d, 2);
         d += simd_shuffle_down(d, 1);
-        if (hl == 0u) y[out_r] = oxil_st16(d, y_f16);
+        if (hl == 0u && ok) y[out_r] = oxil_st16(d, y_f16);
       }
       return;
     }
@@ -327,15 +339,16 @@ kernel void oxil_lm_head_argmax_f32_stage1(
     acc0 += simd_shuffle_down(acc0, 4); acc0 += simd_shuffle_down(acc0, 2); acc0 += simd_shuffle_down(acc0, 1);
     acc1 += simd_shuffle_down(acc1, 4); acc1 += simd_shuffle_down(acc1, 2); acc1 += simd_shuffle_down(acc1, 1);
     if (q_lane == 0u) {
-      out_s[sg * 8u + q_id * 2u] = ok0 ? acc0 : -1e30f;
-      out_s[sg * 8u + q_id * 2u + 1u] = ok1 ? acc1 : -1e30f;
+      out_s[sg * 8u + q_id * 2u] = ok0 ? acc0 : -FLT_MAX;
+      out_s[sg * 8u + q_id * 2u + 1u] = ok1 ? acc1 : -FLT_MAX;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
       const uint col_l = lane & 15u;
       const uint col = n_tg + col_l;
-      float v = (lane < 16u && col < p.N) ? out_s[col_l] : -1e30f;
-      uint id = col;
+      const bool valid = (lane < 16u) && (col < p.N);
+      float v = valid ? out_s[col_l] : -FLT_MAX;
+      uint id = valid ? col : 0xFFFFFFFFu;
       for (ushort d = 8; d >= 1; d >>= 1) {
         float ov = simd_shuffle_down(v, d);
         uint oi = simd_shuffle_down(id, d);
@@ -414,19 +427,18 @@ kernel void oxil_lm_head_argmax_f32_stage1(
     const uint n_tiles = (p.N + 15u) / 16u;
     const uint sub = lane >> 4u;
     const uint col_l = lane & 15u;
-    if (sub < m_cnt) {
-      const uint col = n_tg + col_l;
-      float v = (col < p.N) ? out_s[sub * 16u + col_l] : -1e30f;
-      uint id = col;
-      for (ushort d = 8; d >= 1; d >>= 1) {
-        float ov = simd_shuffle_down(v, d);
-        uint oi = simd_shuffle_down(id, d);
-        if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
-      }
-      if (col_l == 0u) {
-        tile_vals[size_t(sub) * size_t(n_tiles) + size_t(tile_idx)] = v;
-        tile_ids[size_t(sub) * size_t(n_tiles) + size_t(tile_idx)] = id;
-      }
+    const uint col = n_tg + col_l;
+    const bool valid = (sub < m_cnt) && (col < p.N);
+    float v = valid ? out_s[sub * 16u + col_l] : -FLT_MAX;
+    uint id = valid ? col : 0xFFFFFFFFu;
+    for (ushort d = 8; d >= 1; d >>= 1) {
+      float ov = simd_shuffle_down(v, d);
+      uint oi = simd_shuffle_down(id, d);
+      if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+    }
+    if (sub < m_cnt && col_l == 0u) {
+      tile_vals[size_t(sub) * size_t(n_tiles) + size_t(tile_idx)] = v;
+      tile_ids[size_t(sub) * size_t(n_tiles) + size_t(tile_idx)] = id;
     }
   }
 }
@@ -446,7 +458,8 @@ kernel void oxil_dense_bf16_mma_fast(
   constexpr uint W_STRIDE = 72u;
   const uint n_base = tgp.y * 8u;
   if (n_base >= p.N) return;
-  const uint m_cnt = min(8u, p.M);
+  const uint m_lo = min(8u, p.M);
+  const uint m_hi = (p.M > 8u) ? min(8u, p.M - 8u) : 0u;
   const bool w_f16 = ((p.flags & 2u) != 0u);
   const bool y_f16 = ((p.flags & 4u) != 0u);
 
@@ -461,7 +474,8 @@ kernel void oxil_dense_bf16_mma_fast(
   threadgroup vec<OxilMmaT, 4>* wd =
       reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(my_ws + r_loc * W_STRIDE + c16 * 16u);
 
-  simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   for (uint k_base = sg * BK_SG; k_base < p.K; k_base += BK_TG) {
     const uint k0 = k_base + c16 * 16u;
     if (row_ok && k0 < p.K) {
@@ -487,22 +501,37 @@ kernel void oxil_dense_bf16_mma_fast(
       OxilSgmMat xm, wm;
       simdgroup_load(xm, x_mma + size_t(k_base + uint(c) * 8u), size_t(p.K));
       simdgroup_load(wm, my_ws + uint(c) * 8u, W_STRIDE, ulong2(0, 0), true);
-      simdgroup_multiply_accumulate(acc, xm, wm, acc);
+      simdgroup_multiply_accumulate(acc0, xm, wm, acc0);
+      if (m_hi > 0u) {
+        simdgroup_load(xm, x_mma + 8u * size_t(p.K) + size_t(k_base + uint(c) * 8u), size_t(p.K));
+        simdgroup_multiply_accumulate(acc1, xm, wm, acc1);
+      }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }
   // Wait for ALL 4 simdgroups to finish reading `sg_w` before aliasing `sg_w` as `red`!
   threadgroup_barrier(mem_flags::mem_threadgroup);
   threadgroup float* red = reinterpret_cast<threadgroup float*>(sg_w);
-  simdgroup_store(acc, red + sg * 64u, 8u);
+  simdgroup_store(acc0, red + sg * 64u, 8u);
+  if (m_hi > 0u) simdgroup_store(acc1, red + 256u + sg * 64u, 8u);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg == 0u) {
     for (uint e = lane; e < 64u; e += 32u) {
       const uint r = e >> 3u;
       const uint c = e & 7u;
-      if (r < m_cnt && (n_base + c) < p.N) {
+      if (r < m_lo && (n_base + c) < p.N) {
         const float sum = (red[e] + red[64u + e] + red[128u + e] + red[192u + e]) * x_unscale[r];
         y[size_t(r) * size_t(p.N) + size_t(n_base + c)] = oxil_st16(sum, y_f16);
+      }
+    }
+  } else if (m_hi > 0u && sg == 1u) {
+    for (uint e = lane; e < 64u; e += 32u) {
+      const uint r = e >> 3u;
+      const uint c = e & 7u;
+      if (r < m_hi && (n_base + c) < p.N) {
+        const float sum =
+            (red[256u + e] + red[320u + e] + red[384u + e] + red[448u + e]) * x_unscale[8u + r];
+        y[size_t(8u + r) * size_t(p.N) + size_t(n_base + c)] = oxil_st16(sum, y_f16);
       }
     }
   }

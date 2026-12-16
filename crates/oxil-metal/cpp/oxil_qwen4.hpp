@@ -40,6 +40,8 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     std::uint64_t logits_out_off,
     std::uint64_t oracle_out_buf,
     std::uint64_t oracle_out_off,
+    std::uint64_t hidden_out_buf,
+    std::uint64_t hidden_out_off,
     bool in_place_commit,
     bool prefer_metal4);
 
@@ -51,6 +53,8 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
     std::uint32_t trunk_len,
     std::uint32_t fork_idx,
     std::uint64_t expected_snap_gen,
+    std::uint64_t taps_out_buf,
+    std::uint64_t taps_out_off,
     bool prefer_metal4);
 
 // Compiles every direct Qwen4 Metal pipeline (`BF16` and `F16`) to verify shader health.
@@ -64,8 +68,6 @@ struct Qwen4GdnSnapRef {
   BufRef g;
   BufRef beta;
   BufRef fused;
-  BufRef next_state;
-  BufRef next_conv;
 };
 
 struct Qwen4LastStepSnap {
@@ -92,6 +94,10 @@ struct Qwen4ScratchRefs {
   BufRef moe_rlogits, moe_sh_in, moe_sh_out;
   BufRef moe_slot_info, moe_slot_w, moe_meta_s, moe_meta_b, moe_indirect, moe_act, moe_slots;
   BufRef x_mma, x_unscale, concat_tmp, taps_out, oracle_ref;
+  BufRef fitq_x_rot, fitq_partial;
+  BufRef fitq_moe_idx, fitq_moe_scores, fitq_moe_uexp, fitq_moe_ucnt, fitq_moe_upairs;
+  BufRef fitq_moe_act_rot, fitq_moe_down, fitq_moe_sh_gu, fitq_moe_sh_act, fitq_moe_sh_out;
+  BufRef fitq_moe_sh_gate;
 };
 
 struct Qwen4Runtime {
@@ -104,6 +110,7 @@ struct Qwen4Runtime {
   std::uint64_t pinned_embed = 0;
   std::uint64_t pinned_lm = 0;
   std::uint64_t pinned_n_layers = 0;
+  std::uint64_t pinned_epoch = 0;
   std::uint64_t next_snap_gen = 1;
   Qwen4LastStepSnap snap;
 #if OXIL_HAS_METAL32_SDK
@@ -120,7 +127,8 @@ struct Qwen4Runtime {
       rust::Slice<const Qwen4LayerCacheDesc> caches,
       std::uint64_t extra0,
       std::uint64_t extra1,
-      std::uint64_t extra2);
+      std::uint64_t extra2,
+      std::uint64_t extra3 = 0ULL);
 };
 
 Qwen4Runtime& qwen4_runtime();
@@ -135,6 +143,41 @@ id<MTLComputePipelineState> get_q4_moe_pso(
     const char* fn, bool act_is_f16, std::uint32_t br, std::uint32_t gr,
     std::uint32_t bs, std::uint32_t gs);
 
+std::uint32_t fitq_trellis_split_k(std::uint32_t n_rows, std::uint32_t k_cols);
+bool oxil_metal_fitq_selftest();
+
+void encode_q4_fitq_linear(
+    OxilCommandStream& stream,
+    const DFlashLinearDesc& lin,
+    const BufRef& x,
+    const BufRef& y,
+    std::uint32_t m,
+    const BufRef& x_rot,
+    const BufRef& partial,
+    bool x_is_f16,
+    bool y_is_f16,
+    std::uint32_t out_n_override = 0u,
+    std::uint32_t prefix_rows = 0u,
+    std::uint32_t tail_start = 0u);
+
+void encode_q4_fitq_embed(
+    OxilCommandStream& stream,
+    const DFlashLinearDesc& emb,
+    const std::uint32_t* tok_ids,
+    std::uint32_t L,
+    std::uint32_t H,
+    std::uint32_t HC,
+    const BufRef& dst,
+    bool out_is_f16);
+
+void encode_q4_fitq_moe_block(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const Qwen4PlanDesc& plan,
+    const Qwen4LayerDesc& ly,
+    const Qwen4ScratchRefs& sc,
+    std::uint32_t L);
+
 void encode_q4_linear(
     OxilCommandStream& stream,
     OxilArena& arena,
@@ -142,8 +185,7 @@ void encode_q4_linear(
     const BufRef& x,
     const BufRef& y,
     std::uint32_t m,
-    const BufRef& x_mma,
-    const BufRef& x_unscale,
+    const Qwen4ScratchRefs& sc,
     bool x_is_f16,
     bool y_is_f16,
     bool reuse_prescaled = false);
@@ -154,10 +196,8 @@ void encode_q4_linear_parts(
     const rust::Vec<DFlashLinearDesc>& parts,
     const BufRef& x,
     const BufRef& y,
-    const BufRef& concat_tmp,
     std::uint32_t m,
-    const BufRef& x_mma,
-    const BufRef& x_unscale,
+    const Qwen4ScratchRefs& sc,
     bool x_is_f16,
     bool y_is_f16);
 

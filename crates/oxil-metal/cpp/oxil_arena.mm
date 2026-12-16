@@ -27,7 +27,6 @@ OxilArena::OxilArena(
       throw std::runtime_error("oxil-metal: failed to allocate private scratch arena");
     }
     private_buf_.label = @"oxil.metal.scratch_arena";
-    OxilContext::instance().pin_weight_buffer(private_buf_);
   }
   if (shared_bytes_ > 0) {
     shared_buf_ = [device newBufferWithLength:shared_bytes_
@@ -36,9 +35,7 @@ OxilArena::OxilArena(
       throw std::runtime_error("oxil-metal: failed to allocate shared I/O arena");
     }
     shared_buf_.label = @"oxil.metal.shared_io";
-    OxilContext::instance().pin_weight_buffer(shared_buf_);
   }
-  OxilContext::instance().commit_weight_residency();
 }
 
 BufRef OxilArena::alloc_scratch(std::uint64_t nbytes) {

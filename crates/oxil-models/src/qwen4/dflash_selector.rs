@@ -6,7 +6,8 @@ use crate::ModelError;
 use crate::qwen4::dflash_config::DFlashConfig;
 use crate::qwen4::dflash_conv::to_i32;
 use crate::qwen4::spec_tree::{
-    DEPTH_DISCOUNT, SpecTreePlan, build_best_greedy_tree, choose_dynamic_k,
+    DEPTH_DISCOUNT, SpecTreePlan, additive_spec_tree_enabled, build_additive_greedy_tree,
+    build_best_greedy_tree, choose_dynamic_k,
 };
 use crate::weights::{LinearWeights, WeightStore};
 
@@ -21,6 +22,8 @@ pub(super) struct SelectedDraftPath {
     pub(super) q_rows: Vec<Vec<f32>>,
     /// Optional 100% lossless adaptive 2-branch greedy verification tree (`L <= 8`).
     pub(super) greedy_tree: Option<SpecTreePlan>,
+    /// Optional non-truncating additive 2-branch greedy tree (`L = 9..=12`, full 7-token trunk).
+    pub(super) additive_tree: Option<SpecTreePlan>,
     /// MoE-aware lossless dynamic draft depth `k* in 2..=num_proposals`.
     pub(super) dynamic_k: usize,
 }
@@ -320,13 +323,26 @@ pub(super) fn walk_lattice(
 
     let greedy_tree =
         greedy.then(|| build_best_greedy_tree(anchor, cand_ids, unary_logits, pair_scores, slots));
-    let dynamic_k = choose_dynamic_k(&trunk_cum, slots);
+    let additive_tree = if greedy && additive_spec_tree_enabled() {
+        build_additive_greedy_tree(anchor, cand_ids, unary_logits, pair_scores, slots, 4)
+    } else {
+        None
+    };
+    // At `temperature > 0.0`, `probs[chosen]` is a single sampled token's probability under a
+    // flat distribution (e.g. 0.05..0.20 even when `p(x) == q(x)` and Leviathan acceptance is 100%).
+    // Never pass sampled probabilities into `choose_dynamic_k`, or high-temp decode throttles to k=2!
+    let dynamic_k = if greedy {
+        choose_dynamic_k(&trunk_cum, slots)
+    } else {
+        slots
+    };
 
     SelectedDraftPath {
         tokens,
         candidate_ids: cand_ids.to_vec(),
         q_rows,
         greedy_tree,
+        additive_tree,
         dynamic_k,
     }
 }
@@ -343,5 +359,22 @@ mod tests {
         let path = walk_lattice(TokenId(1), &cand_ids, &unary, &pair, 0.0, &[]);
         assert_eq!(path.tokens, vec![TokenId(20), TokenId(40)]);
         assert_eq!(path.q_rows, vec![vec![0.0, 1.0], vec![0.0, 1.0]]);
+    }
+
+    #[test]
+    fn walk_lattice_stochastic_temp1_never_throttles_dynamic_k() {
+        let k = 16;
+        let slots = 7;
+        #[allow(clippy::cast_possible_truncation)]
+        let cand_ids: Vec<Vec<u32>> = (0..slots)
+            .map(|s| (0..k).map(|c| (s * k + c + 10) as u32).collect())
+            .collect();
+        // Flat temp=1.0 logits -> every sampled token has p ≈ 1/16 = 0.0625.
+        let unary = vec![vec![0.0_f32; k]; slots];
+        let pair = vec![0.0_f32; slots * k * k];
+        let uniforms = vec![0.5_f32; slots];
+        let path = walk_lattice(TokenId(1), &cand_ids, &unary, &pair, 1.0, &uniforms);
+        assert_eq!(path.dynamic_k, slots);
+        assert!(path.greedy_tree.is_none());
     }
 }

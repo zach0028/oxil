@@ -516,6 +516,7 @@ static std::uint32_t encode_mlx_dtype(mx::Dtype dt) noexcept {
   if (dt == mx::uint32) return 3u;
   if (dt == mx::uint8) return 4u;
   if (dt == mx::int32) return 5u;
+  if (dt == mx::int64) return 6u;
   return 99u;
 }
 
@@ -551,10 +552,13 @@ std::unique_ptr<MlxArray> mlx_metal_detach_copy(const MlxArray& arr) {
     @autoreleasepool {
       id<MTLBuffer> sb = (__bridge id<MTLBuffer>)src.buffer().ptr();
       id<MTLBuffer> db = (__bridge id<MTLBuffer>)dst.buffer().ptr();
+      if (!sb || !db) {
+        throw std::runtime_error("mlx_metal_detach_copy: null Metal source or destination buffer");
+      }
       auto& ctx = OxilDirectContext::instance();
       id<MTLCommandBuffer> cb = [ctx.queue() commandBufferWithUnretainedReferences];
       id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
-      if (!cb || !blit || !sb || !db) {
+      if (!cb || !blit) {
         throw std::runtime_error("mlx_metal_detach_copy: Metal blit encoder creation failed");
       }
       [blit copyFromBuffer:sb
@@ -571,6 +575,115 @@ std::unique_ptr<MlxArray> mlx_metal_detach_copy(const MlxArray& arr) {
     }
   }
   return std::make_unique<MlxArray>(std::move(dst));
+}
+
+namespace {
+
+mx::Dtype decode_mlx_dtype(std::uint32_t code) {
+  switch (code) {
+    case 0u: return mx::bfloat16;
+    case 1u: return mx::float16;
+    case 2u: return mx::float32;
+    case 3u: return mx::uint32;
+    case 4u: return mx::uint8;
+    case 5u: return mx::int32;
+    case 6u: return mx::int64;
+    default: throw std::invalid_argument("mlx_metal_alloc_uninit: unsupported dtype code");
+  }
+}
+
+std::size_t checked_shape_nbytes(
+    rust::Slice<const std::int32_t> shape, mx::Dtype dt, mx::Shape& out_shape) {
+  out_shape.clear();
+  out_shape.reserve(shape.size());
+  std::size_t elems = 1u;
+  for (std::int32_t dim : shape) {
+    if (dim < 0) throw std::invalid_argument("mlx_metal_alloc_uninit: negative dimension");
+    out_shape.push_back(dim);
+    const std::size_t ud = static_cast<std::size_t>(dim);
+    if (ud > 0u && elems > (SIZE_MAX / ud)) {
+      throw std::overflow_error("mlx_metal_alloc_uninit: shape element count overflow");
+    }
+    elems *= ud;
+  }
+  const std::size_t esize = mx::size_of(dt);
+  if (elems > (SIZE_MAX / esize)) {
+    throw std::overflow_error("mlx_metal_alloc_uninit: byte size overflow");
+  }
+  return elems * esize;
+}
+
+}  // namespace
+
+std::unique_ptr<MlxArray> mlx_metal_alloc_uninit(
+    rust::Slice<const std::int32_t> shape, std::uint32_t dtype_code) {
+  mx::Dtype dt = decode_mlx_dtype(dtype_code);
+  mx::Shape mx_shape;
+  const std::size_t nbytes = checked_shape_nbytes(shape, dt, mx_shape);
+  mx::array dst(mx::allocator::malloc(nbytes), std::move(mx_shape), dt);
+  return std::make_unique<MlxArray>(std::move(dst));
+}
+
+std::unique_ptr<MlxArray> mlx_metal_write_u16_tensor(
+    rust::Slice<const std::uint16_t> data,
+    rust::Slice<const std::int32_t> shape,
+    bool is_f16) {
+  mx::Dtype dt = is_f16 ? mx::float16 : mx::bfloat16;
+  mx::Shape mx_shape;
+  const std::size_t nbytes = checked_shape_nbytes(shape, dt, mx_shape);
+  if (data.size() * 2u != nbytes) {
+    throw std::invalid_argument("mlx_metal_write_u16_tensor: data length does not match shape");
+  }
+  mx::array dst(mx::allocator::malloc(nbytes), std::move(mx_shape), dt);
+  if (nbytes > 0u) {
+    std::memcpy(dst.data<std::uint16_t>(), data.data(), nbytes);
+  }
+  return std::make_unique<MlxArray>(std::move(dst));
+}
+
+void mlx_metal_copy_into_batch(
+    rust::Slice<const std::uint64_t> src_bufs,
+    rust::Slice<const std::uint64_t> src_offs,
+    rust::Slice<const std::uint64_t> dst_bufs,
+    rust::Slice<const std::uint64_t> sizes) {
+  const std::size_t n = src_bufs.size();
+  if (n == 0u) return;
+  if (src_offs.size() != n || dst_bufs.size() != n || sizes.size() != n) {
+    throw std::invalid_argument("mlx_metal_copy_into_batch: mismatched slice lengths");
+  }
+  mx::synchronize(mx::default_stream(mx::Device::gpu));
+  @autoreleasepool {
+    auto& ctx = OxilDirectContext::instance();
+    id<MTLCommandBuffer> cb = [ctx.queue() commandBufferWithUnretainedReferences];
+    id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
+    if (!cb || !blit) {
+      throw std::runtime_error("mlx_metal_copy_into_batch: Metal blit encoder creation failed");
+    }
+    bool any = false;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (sizes[i] == 0ULL) continue;
+      id<MTLBuffer> sb = (__bridge id<MTLBuffer>)reinterpret_cast<void*>(src_bufs[i]);
+      id<MTLBuffer> db = (__bridge id<MTLBuffer>)reinterpret_cast<void*>(dst_bufs[i]);
+      if (!sb || !db) {
+        [blit endEncoding];
+        throw std::runtime_error("mlx_metal_copy_into_batch: null Metal source or dest buffer");
+      }
+      [blit copyFromBuffer:sb
+              sourceOffset:static_cast<NSUInteger>(src_offs[i])
+                  toBuffer:db
+         destinationOffset:0
+                      size:static_cast<NSUInteger>(sizes[i])];
+      any = true;
+    }
+    [blit endEncoding];
+    if (any) {
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.status != MTLCommandBufferStatusCompleted) {
+        throw std::runtime_error("mlx_metal_copy_into_batch: Metal blit copy failed");
+      }
+    }
+  }
 }
 
 void mlx_metal_sync_gpu() {

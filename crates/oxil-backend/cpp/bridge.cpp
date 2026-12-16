@@ -106,6 +106,7 @@ bool gpu_is_available() {
 }
 std::uint64_t active_memory_bytes() { return static_cast<std::uint64_t>(mx::get_active_memory()); }
 std::uint64_t peak_memory_bytes() { return static_cast<std::uint64_t>(mx::get_peak_memory()); }
+void reset_peak_memory() { mx::reset_peak_memory(); }
 
 void clear_gpu_cache() {
   mx::synchronize();

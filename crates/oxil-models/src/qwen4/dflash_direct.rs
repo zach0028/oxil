@@ -6,10 +6,8 @@
 
 use std::sync::OnceLock;
 
-use oxil_backend::oxil_metal::{
-    self, DFlashConvDesc, DFlashLayerDesc, DFlashLinearDesc, DFlashPlanDesc, RawBuf,
-};
-use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
+use oxil_backend::oxil_metal::{self, DFlashConvDesc, DFlashLayerDesc, DFlashPlanDesc, RawBuf};
+use oxil_backend::{MlxBackend, Tensor, TokenId};
 
 use crate::ModelError;
 use crate::qwen4::Qwen4MoeModel;
@@ -17,7 +15,9 @@ use crate::qwen4::dflash::DFlash2DraftModel;
 use crate::qwen4::dflash_config::DFlashKvRing;
 use crate::qwen4::dflash_conv::{DFlashGroupedConv, to_i32};
 use crate::qwen4::dflash_selector::{SelectedDraftPath, walk_lattice};
-use crate::weights::{EmbeddingWeights, LinearWeights};
+use crate::qwen4::direct_inspect::{
+    empty_linear_desc, inspect_embedding, inspect_linear, inspect_tensor_aligned,
+};
 
 #[must_use]
 pub(super) fn direct_dflash_enabled() -> bool {
@@ -52,193 +52,22 @@ pub(super) fn prefer_metal4_queue() -> bool {
     })
 }
 
-/// Cached pinned `MTLBuffer` descriptor plan for a specific `(DFlash2, target)` pair.
-pub(super) struct DFlashDirectCache {
-    embed_key: (u64, u64),
-    lm_head_key: (u64, u64),
-    plan: DFlashPlanDesc,
-}
-
-pub(super) fn inspect_tensor_aligned(
-    backend: &MlxBackend,
-    t: &Tensor,
-) -> Result<Option<(RawBuf, u32)>, ModelError> {
-    let info = backend.inspect_metal_buf(t)?;
-    if !info.is_contiguous || !info.raw.offset.is_multiple_of(16) {
-        return Ok(None);
-    }
-    Ok(Some((info.raw, info.dtype)))
-}
-
-pub(super) fn inspect_linear(
-    backend: &MlxBackend,
-    lin: &LinearWeights,
-) -> Result<Option<DFlashLinearDesc>, ModelError> {
-    if let Some(w) = lin.as_dense() {
-        let shape = w.shape();
-        if shape.len() != 2 || !shape[1].is_multiple_of(64) {
-            return Ok(None);
-        }
-        let Some((wb, dt)) = inspect_tensor_aligned(backend, w)? else {
-            return Ok(None);
-        };
-        if dt != 0 && dt != 1 {
-            return Ok(None);
-        }
-        return Ok(Some(DFlashLinearDesc {
-            w_buf: wb.mtl_buf,
-            w_off: wb.offset,
-            s_buf: wb.mtl_buf,
-            s_off: wb.offset,
-            b_buf: wb.mtl_buf,
-            b_off: wb.offset,
-            out_features: u32::try_from(shape[0]).unwrap_or(0),
-            in_features: u32::try_from(shape[1]).unwrap_or(0),
-            bits: 0,
-            group_size: 64,
-            is_f16: dt == 1,
-        }));
-    }
-    if let Some((w, s, b, bits, gs)) = lin.as_quantized_affine() {
-        if !matches!(bits, 2 | 3 | 4 | 5 | 6 | 8) || !matches!(gs, 32 | 64 | 128) {
-            return Ok(None);
-        }
-        let w_shape = w.shape();
-        let s_shape = s.shape();
-        if w_shape.len() != 2 || s_shape.len() != 2 {
-            return Ok(None);
-        }
-        let out_f = w_shape[0];
-        let in_f = s_shape[1].saturating_mul(usize::try_from(gs).unwrap_or(0));
-        if in_f == 0 || !in_f.is_multiple_of(64) {
-            return Ok(None);
-        }
-        let (Some((wb, _)), Some((sb, s_dt)), Some((bb, b_dt))) = (
-            inspect_tensor_aligned(backend, w)?,
-            inspect_tensor_aligned(backend, s)?,
-            inspect_tensor_aligned(backend, b)?,
-        ) else {
-            return Ok(None);
-        };
-        if s_dt != b_dt || (s_dt != 0 && s_dt != 1) {
-            return Ok(None);
-        }
-        return Ok(Some(DFlashLinearDesc {
-            w_buf: wb.mtl_buf,
-            w_off: wb.offset,
-            s_buf: sb.mtl_buf,
-            s_off: sb.offset,
-            b_buf: bb.mtl_buf,
-            b_off: bb.offset,
-            out_features: u32::try_from(out_f).unwrap_or(0),
-            in_features: u32::try_from(in_f).unwrap_or(0),
-            bits: u32::try_from(bits).unwrap_or(0),
-            group_size: u32::try_from(gs).unwrap_or(64),
-            is_f16: s_dt == 1,
-        }));
-    }
-    Ok(None)
-}
-
-pub(super) fn inspect_embedding(
-    backend: &MlxBackend,
-    emb: &EmbeddingWeights,
-    hidden_size: usize,
-) -> Result<Option<DFlashLinearDesc>, ModelError> {
-    match emb {
-        EmbeddingWeights::Dense(w) => {
-            let shape = w.shape();
-            if shape.len() != 2 || shape[1] != hidden_size {
-                return Ok(None);
-            }
-            let Some((wb, dt)) = inspect_tensor_aligned(backend, w)? else {
-                return Ok(None);
-            };
-            if dt != 0 && dt != 1 {
-                return Ok(None);
-            }
-            Ok(Some(DFlashLinearDesc {
-                w_buf: wb.mtl_buf,
-                w_off: wb.offset,
-                s_buf: wb.mtl_buf,
-                s_off: wb.offset,
-                b_buf: wb.mtl_buf,
-                b_off: wb.offset,
-                out_features: u32::try_from(shape[0]).unwrap_or(0),
-                in_features: u32::try_from(shape[1]).unwrap_or(0),
-                bits: 0,
-                group_size: 64,
-                is_f16: dt == 1,
-            }))
-        }
-        EmbeddingWeights::Quantized {
-            weight,
-            scales,
-            biases: Some(b),
-            bits,
-            group_size,
-            mode,
-        } if mode == "affine"
-            && matches!(bits, 2 | 3 | 4 | 5 | 6 | 8)
-            && matches!(group_size, 32 | 64 | 128) =>
-        {
-            let w_shape = weight.shape();
-            let s_shape = scales.shape();
-            let in_f = s_shape
-                .get(1)
-                .copied()
-                .unwrap_or(0)
-                .saturating_mul(usize::try_from(*group_size).unwrap_or(0));
-            if w_shape.len() != 2 || in_f != hidden_size {
-                return Ok(None);
-            }
-            let (Some((wb, _)), Some((sb, s_dt)), Some((bb, b_dt))) = (
-                inspect_tensor_aligned(backend, weight)?,
-                inspect_tensor_aligned(backend, scales)?,
-                inspect_tensor_aligned(backend, b)?,
-            ) else {
-                return Ok(None);
-            };
-            if s_dt != b_dt || (s_dt != 0 && s_dt != 1) {
-                return Ok(None);
-            }
-            Ok(Some(DFlashLinearDesc {
-                w_buf: wb.mtl_buf,
-                w_off: wb.offset,
-                s_buf: sb.mtl_buf,
-                s_off: sb.offset,
-                b_buf: bb.mtl_buf,
-                b_off: bb.offset,
-                out_features: u32::try_from(w_shape[0]).unwrap_or(0),
-                in_features: u32::try_from(in_f).unwrap_or(0),
-                bits: u32::try_from(*bits).unwrap_or(0),
-                group_size: u32::try_from(*group_size).unwrap_or(64),
-                is_f16: s_dt == 1,
-            }))
-        }
-        _ => Ok(None),
-    }
-}
-
-pub(super) fn empty_linear_desc() -> DFlashLinearDesc {
-    DFlashLinearDesc {
-        w_buf: 0,
-        w_off: 0,
-        s_buf: 0,
-        s_off: 0,
-        b_buf: 0,
-        b_off: 0,
-        out_features: 0,
-        in_features: 0,
-        bits: 0,
-        group_size: 64,
-        is_f16: false,
-    }
+/// Cached pinned `MTLBuffer` descriptor plan (or negative cache) for a `(DFlash2, target)` pair.
+pub(super) enum DFlashDirectCache {
+    Ready {
+        target_uid: u64,
+        plan: Box<DFlashPlanDesc>,
+    },
+    Unsupported {
+        target_uid: u64,
+        reason: &'static str,
+    },
 }
 
 fn inspect_conv(
     backend: &MlxBackend,
     conv_opt: Option<&DFlashGroupedConv>,
+    hidden_size: usize,
 ) -> Result<Option<DFlashConvDesc>, ModelError> {
     let Some(conv) = conv_opt else {
         return Ok(Some(DFlashConvDesc {
@@ -253,13 +82,19 @@ fn inspect_conv(
             kernel_proj: empty_linear_desc(),
         }));
     };
-    let (Some((b0, _)), Some((b1, _)), Some(kp)) = (
+    let (Some((b0, b0_dt)), Some((b1, b1_dt)), Some(kp)) = (
         inspect_tensor_aligned(backend, &conv.base_side0_f32)?,
         inspect_tensor_aligned(backend, &conv.base_side1_f32)?,
         inspect_linear(backend, &conv.kernel_projection)?,
     ) else {
         return Ok(None);
     };
+    if b0_dt != 2
+        || b1_dt != 2
+        || usize::try_from(kp.out_features).unwrap_or(usize::MAX) > hidden_size
+    {
+        return Ok(None);
+    }
     Ok(Some(DFlashConvDesc {
         present: true,
         taps: u32::try_from(conv.taps).unwrap_or(0),
@@ -273,47 +108,85 @@ fn inspect_conv(
     }))
 }
 
+enum DirectDFlashOutcome {
+    Fallback,
+    ScatteredOnly,
+    Proposed(SelectedDraftPath),
+}
+
 impl DFlash2DraftModel {
-    fn resolve_direct_plan(
+    fn cache_dflash_unsupported(
+        &self,
+        target_uid: u64,
+        reason: &'static str,
+    ) -> Option<DFlashPlanDesc> {
+        if let Ok(mut guard) = self.direct_plan.lock() {
+            *guard = Some(DFlashDirectCache::Unsupported { target_uid, reason });
+        }
+        None
+    }
+
+    /// Returns `Some(reason)` if direct Metal `DFlash2` draft was declined during plan resolution.
+    #[must_use]
+    pub fn direct_metal_decline_reason(&self) -> Option<&'static str> {
+        let guard = self.direct_plan.lock().ok()?;
+        match guard.as_ref() {
+            Some(DFlashDirectCache::Unsupported { reason, .. }) => Some(reason),
+            _ => None,
+        }
+    }
+
+    pub(super) fn resolve_direct_plan(
         &self,
         target: &Qwen4MoeModel,
         backend: &MlxBackend,
     ) -> Result<Option<DFlashPlanDesc>, ModelError> {
         let cfg = &self.config;
-        if !direct_dflash_enabled()
+        if !direct_dflash_enabled() {
+            return Ok(None);
+        }
+        let target_uid = target.model_uid;
+        if let Ok(guard) = self.direct_plan.lock() {
+            match guard.as_ref() {
+                Some(DFlashDirectCache::Ready {
+                    target_uid: k,
+                    plan,
+                }) if *k == target_uid => {
+                    return Ok(Some((**plan).clone()));
+                }
+                Some(DFlashDirectCache::Unsupported { target_uid: k, .. }) if *k == target_uid => {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+        if self.layers.is_empty()
+            || cfg.hidden_size == 0
+            || cfg.vocab_size == 0
+            || cfg.num_key_value_heads == 0
             || cfg.head_dim != 128
             || cfg.num_attention_heads != cfg.num_key_value_heads * 8
             || cfg.selector_top_k != 16
             || !(2..=8).contains(&cfg.block_size)
             || cfg.vocab_size > 262_144
         {
-            return Ok(None);
+            return Ok(self.cache_dflash_unsupported(target_uid, "unsupported_dflash_geometry"));
         }
         let Some(embed_tokens) = inspect_embedding(backend, &target.embed_tokens, cfg.hidden_size)?
         else {
-            return Ok(None);
+            return Ok(self.cache_dflash_unsupported(target_uid, "unsupported_target_embed"));
         };
         let Some(lm_head) = inspect_linear(backend, &target.lm_head)? else {
-            return Ok(None);
+            return Ok(self.cache_dflash_unsupported(target_uid, "unsupported_target_lm_head"));
         };
-        let embed_key = (embed_tokens.w_buf, embed_tokens.w_off);
-        let lm_head_key = (lm_head.w_buf, lm_head.w_off);
-
-        if let Ok(guard) = self.direct_plan.lock()
-            && let Some(cached) = guard.as_ref()
-            && cached.embed_key == embed_key
-            && cached.lm_head_key == lm_head_key
-        {
-            return Ok(Some(cached.plan.clone()));
-        }
 
         let (
             Some(fc),
-            Some((h_norm, 0)),
-            Some((norm, 0)),
+            Some((h_norm, hn_dt)),
+            Some((norm, n_dt)),
             Some(sel_hp),
-            Some((pred_cb, 0)),
-            Some((succ_cb, 0)),
+            Some((pred_cb, p_dt)),
+            Some((succ_cb, s_dt)),
         ) = (
             inspect_linear(backend, &self.fc)?,
             inspect_tensor_aligned(backend, &self.hidden_norm)?,
@@ -323,16 +196,20 @@ impl DFlash2DraftModel {
             inspect_tensor_aligned(backend, &self.selector.successor_codebook)?,
         )
         else {
-            return Ok(None);
+            return Ok(self.cache_dflash_unsupported(target_uid, "unsupported_dflash_head_weights"));
         };
+        if (hn_dt != 0 && hn_dt != 1) || n_dt != hn_dt || p_dt != hn_dt || s_dt != hn_dt {
+            return Ok(self.cache_dflash_unsupported(target_uid, "unsupported_dflash_norm_dtype"));
+        }
+        let norm_dt = hn_dt;
 
         let mut layers = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
             let (
-                Some((iln, 0)),
-                Some((pln, 0)),
-                Some((qn, 0)),
-                Some((kn, 0)),
+                Some((iln, iln_dt)),
+                Some((pln, pln_dt)),
+                Some((qn, qn_dt)),
+                Some((kn, kn_dt)),
                 Some(ac),
                 Some(mc),
                 Some(qkv),
@@ -345,8 +222,8 @@ impl DFlash2DraftModel {
                 inspect_tensor_aligned(backend, &layer.post_attention_layernorm)?,
                 inspect_tensor_aligned(backend, &layer.q_norm)?,
                 inspect_tensor_aligned(backend, &layer.k_norm)?,
-                inspect_conv(backend, layer.attention_conv.as_ref())?,
-                inspect_conv(backend, layer.mlp_conv.as_ref())?,
+                inspect_conv(backend, layer.attention_conv.as_ref(), cfg.hidden_size)?,
+                inspect_conv(backend, layer.mlp_conv.as_ref(), cfg.hidden_size)?,
                 inspect_linear(backend, &layer.qkv_proj)?,
                 inspect_linear(backend, &layer.kv_proj)?,
                 inspect_linear(backend, &layer.o_proj)?,
@@ -354,8 +231,15 @@ impl DFlash2DraftModel {
                 inspect_linear(backend, &layer.down_proj)?,
             )
             else {
-                return Ok(None);
+                return Ok(
+                    self.cache_dflash_unsupported(target_uid, "unsupported_dflash_layer_weights")
+                );
             };
+            if iln_dt != norm_dt || pln_dt != norm_dt || qn_dt != norm_dt || kn_dt != norm_dt {
+                return Ok(
+                    self.cache_dflash_unsupported(target_uid, "dflash_layer_norm_dtype_mismatch")
+                );
+            }
             layers.push(DFlashLayerDesc {
                 input_ln_buf: iln.mtl_buf,
                 input_ln_off: iln.offset,
@@ -391,6 +275,7 @@ impl DFlash2DraftModel {
             output_multiplier: cfg.output_multiplier,
             softcap: cfg.final_logit_softcapping.unwrap_or(0.0),
             is_causal: cfg.is_causal,
+            norms_is_f16: norm_dt == 1,
             embed_tokens,
             lm_head,
             fc,
@@ -406,10 +291,9 @@ impl DFlash2DraftModel {
             layers,
         };
         if let Ok(mut guard) = self.direct_plan.lock() {
-            *guard = Some(DFlashDirectCache {
-                embed_key,
-                lm_head_key,
-                plan: plan.clone(),
+            *guard = Some(DFlashDirectCache::Ready {
+                target_uid,
+                plan: Box::new(plan.clone()),
             });
         }
         Ok(Some(plan))
@@ -445,8 +329,59 @@ impl DFlash2DraftModel {
         self.propose_block(target, backend, anchor, ring, temperature, uniforms)
     }
 
+    fn validate_ring_readonly(
+        &self,
+        backend: &MlxBackend,
+        ring: &DFlashKvRing,
+        n_ctx: usize,
+    ) -> Result<bool, ModelError> {
+        if ring.layers.len() != self.layers.len() {
+            return Ok(false);
+        }
+        if n_ctx > 0 && (ring.max_ctx_tokens == 0 || ring.write_head >= ring.max_ctx_tokens) {
+            return Ok(false);
+        }
+        let mut ring_dt: Option<u32> = None;
+        let mut saw_none = false;
+        for slot in &ring.layers {
+            match (slot.keys.as_ref(), slot.values.as_ref()) {
+                (Some(k), Some(v)) => {
+                    let ki = backend.inspect_metal_buf(k)?;
+                    let vi = backend.inspect_metal_buf(v)?;
+                    if !ki.is_contiguous
+                        || !vi.is_contiguous
+                        || ki.dtype != vi.dtype
+                        || (ki.dtype != 0 && ki.dtype != 1)
+                        || ring_dt.is_some_and(|d| d != ki.dtype)
+                    {
+                        return Ok(false);
+                    }
+                    ring_dt = Some(ki.dtype);
+                }
+                (None, None) => saw_none = true,
+                _ => return Ok(false),
+            }
+        }
+        Ok(!(n_ctx > 0 && saw_none && ring_dt == Some(1)))
+    }
+
+    fn raw_ctx_valid(&self, plan: &DFlashPlanDesc, raw: RawBuf) -> Option<u64> {
+        let tap_w = self.config.target_layer_ids.len() * self.config.hidden_size;
+        let row_bytes = (tap_w as u64).checked_mul(2)?;
+        if raw.mtl_buf == 0
+            || !raw.offset.is_multiple_of(16)
+            || row_bytes == 0
+            || !row_bytes.is_multiple_of(16)
+            || usize::try_from(plan.fc.in_features).unwrap_or(0) != tap_w
+        {
+            return None;
+        }
+        Some(row_bytes)
+    }
+
     /// Runs optional raw-buffer context KV scatter + full 5-layer `DFlash2` draft inside ONE Metal
     /// 3/4 CB (`0` MLX ops when consuming taps straight from direct `Qwen4`).
+    /// Returns `(proposed_path, scattered_ctx_rows)` so fallback never double-appends.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_propose_block_direct_raw(
         &self,
@@ -457,16 +392,40 @@ impl DFlash2DraftModel {
         pending_raw: Option<(RawBuf, bool, usize)>,
         temperature: f32,
         uniforms: &[f32],
-    ) -> Result<Option<SelectedDraftPath>, ModelError> {
+    ) -> Result<(Option<SelectedDraftPath>, usize), ModelError> {
         let Some(plan) = self.resolve_direct_plan(target, backend)? else {
-            return Ok(None);
+            return Ok((None, 0));
         };
+        let mut scattered = 0usize;
         let (ctx_raw, ctx_is_f16, n_ctx) = match pending_raw {
-            Some((buf, f16, n)) if n > 0 && n <= 8 => (Some(buf), f16, n),
+            Some((buf, f16, n)) if n > 0 && n <= 16 => {
+                let Some(row_bytes) = self.raw_ctx_valid(&plan, buf) else {
+                    return Ok((None, 0));
+                };
+                if !self.validate_ring_readonly(backend, ring, n)? {
+                    return Ok((None, 0));
+                }
+                if n <= 8 {
+                    (Some(buf), f16, n)
+                } else {
+                    let pre = n - 8;
+                    let pre_done =
+                        self.append_context_raw_direct(target, backend, buf, f16, pre, ring)?;
+                    if pre_done < pre {
+                        return Ok((None, pre_done));
+                    }
+                    scattered = pre_done;
+                    let tail_raw = RawBuf {
+                        mtl_buf: buf.mtl_buf,
+                        offset: buf.offset + (pre as u64) * row_bytes,
+                    };
+                    (Some(tail_raw), f16, 8)
+                }
+            }
             Some((_, _, 0)) | None => (None, false, 0),
-            Some(_) => return Ok(None),
+            Some(_) => return Ok((None, 0)),
         };
-        self.exec_direct_dflash_core(
+        match self.exec_direct_dflash_core(
             &plan,
             backend,
             anchor,
@@ -476,11 +435,16 @@ impl DFlash2DraftModel {
             n_ctx,
             temperature,
             uniforms,
-        )
+        )? {
+            DirectDFlashOutcome::Proposed(p) => Ok((Some(p), scattered + n_ctx)),
+            DirectDFlashOutcome::Fallback | DirectDFlashOutcome::ScatteredOnly => {
+                Ok((None, scattered))
+            }
+        }
     }
 
-    /// Scatters `n_ctx <= 8` raw direct-Metal taps into `ring` (`anchor_id = u32::MAX` early exit)
-    /// at end-of-turn so `HotSession` Turn 2 keeps a 100% up-to-date `DFlashKvRing`.
+    /// Scatters `n_ctx <= 16` raw direct-Metal taps into `ring` (`anchor_id = u32::MAX` early exit)
+    /// in `<= 8`-token chunks and returns the exact number of rows scattered (`0..=n_ctx`).
     pub(super) fn append_context_raw_direct(
         &self,
         target: &Qwen4MoeModel,
@@ -489,25 +453,45 @@ impl DFlash2DraftModel {
         is_f16: bool,
         n_ctx: usize,
         ring: &mut DFlashKvRing,
-    ) -> Result<bool, ModelError> {
-        if n_ctx == 0 || n_ctx > 8 {
-            return Ok(n_ctx == 0);
+    ) -> Result<usize, ModelError> {
+        if n_ctx == 0 || n_ctx > 16 {
+            return Ok(0);
         }
         let Some(plan) = self.resolve_direct_plan(target, backend)? else {
-            return Ok(false);
+            return Ok(0);
         };
-        let _ = self.exec_direct_dflash_core(
-            &plan,
-            backend,
-            TokenId(u32::MAX),
-            ring,
-            Some(raw),
-            is_f16,
-            n_ctx,
-            0.0,
-            &[],
-        )?;
-        Ok(true)
+        let Some(row_bytes) = self.raw_ctx_valid(&plan, raw) else {
+            return Ok(0);
+        };
+        if !self.validate_ring_readonly(backend, ring, n_ctx)? {
+            return Ok(0);
+        }
+        let mut done = 0usize;
+        while done < n_ctx {
+            let chunk = (n_ctx - done).min(8);
+            let chunk_raw = RawBuf {
+                mtl_buf: raw.mtl_buf,
+                offset: raw.offset + (done as u64) * row_bytes,
+            };
+            if !matches!(
+                self.exec_direct_dflash_core(
+                    &plan,
+                    backend,
+                    TokenId(u32::MAX),
+                    ring,
+                    Some(chunk_raw),
+                    is_f16,
+                    chunk,
+                    0.0,
+                    &[],
+                )?,
+                DirectDFlashOutcome::ScatteredOnly
+            ) {
+                break;
+            }
+            done += chunk;
+        }
+        Ok(done)
     }
 
     #[allow(
@@ -560,7 +544,7 @@ impl DFlash2DraftModel {
         } else {
             (None, false, 0usize)
         };
-        let out = self.exec_direct_dflash_core(
+        let out = match self.exec_direct_dflash_core(
             &plan,
             backend,
             anchor,
@@ -570,7 +554,10 @@ impl DFlash2DraftModel {
             n_ctx,
             temperature,
             uniforms,
-        )?;
+        )? {
+            DirectDFlashOutcome::Proposed(p) => Some(p),
+            DirectDFlashOutcome::Fallback | DirectDFlashOutcome::ScatteredOnly => None,
+        };
         drop(owned_ctx);
         Ok(out)
     }
@@ -591,7 +578,10 @@ impl DFlash2DraftModel {
         n_ctx: usize,
         temperature: f32,
         uniforms: &[f32],
-    ) -> Result<Option<SelectedDraftPath>, ModelError> {
+    ) -> Result<DirectDFlashOutcome, ModelError> {
+        if !self.validate_ring_readonly(backend, ring, n_ctx)? {
+            return Ok(DirectDFlashOutcome::Fallback);
+        }
         let max_ctx = ring.max_ctx_tokens;
         let n_kv = to_i32(self.config.num_key_value_heads)?;
         let max_ctx_i32 = to_i32(max_ctx)?;
@@ -602,61 +592,81 @@ impl DFlash2DraftModel {
         let mut ring_v_offs = Vec::with_capacity(n_layers);
         let mut ring_dtype: Option<u32> = None;
 
-        for slot in &mut ring.layers {
-            if n_ctx > 0 {
+        if n_ctx > 0 {
+            let mut ev = backend.eval_batch();
+            let mut need_eval = false;
+            for slot in &mut ring.layers {
                 if slot.keys.is_none() {
                     let z = backend.zeros_bf16(&[1, n_kv, max_ctx_i32, 128])?;
-                    backend.eval(&z)?;
+                    ev.push(&z);
+                    need_eval = true;
                     slot.keys = Some(z);
                 }
                 if slot.values.is_none() {
                     let z = backend.zeros_bf16(&[1, n_kv, max_ctx_i32, 128])?;
-                    backend.eval(&z)?;
+                    ev.push(&z);
+                    need_eval = true;
                     slot.values = Some(z);
                 }
-                // Mandatory CoW detach gate: protects `DFlashKvSnap` against in-place scatter!
-                let k_info =
-                    backend.ensure_mutable_metal_buf(slot.keys.as_mut().ok_or_else(|| {
-                        ModelError::InvalidShape("missing ring key slot".into())
-                    })?)?;
-                let v_info =
-                    backend.ensure_mutable_metal_buf(slot.values.as_mut().ok_or_else(|| {
-                        ModelError::InvalidShape("missing ring val slot".into())
-                    })?)?;
+            }
+            if need_eval {
+                ev.eval()?;
+            }
+            // Mandatory batch CoW detach gate: protects `DFlashKvSnap` in ONE Metal blit CB!
+            let mut mut_refs: Vec<&mut Tensor> = Vec::with_capacity(n_layers * 2);
+            for slot in &mut ring.layers {
+                mut_refs.push(
+                    slot.keys
+                        .as_mut()
+                        .ok_or_else(|| ModelError::InvalidShape("missing ring key slot".into()))?,
+                );
+                mut_refs.push(
+                    slot.values
+                        .as_mut()
+                        .ok_or_else(|| ModelError::InvalidShape("missing ring val slot".into()))?,
+                );
+            }
+            let infos = backend.ensure_mutable_metal_buf_batch(&mut mut_refs)?;
+            for pair in infos.as_chunks::<2>().0 {
+                let (k_info, v_info) = (pair[0], pair[1]);
                 if k_info.dtype != v_info.dtype || (k_info.dtype != 0 && k_info.dtype != 1) {
-                    return Ok(None);
+                    return Ok(DirectDFlashOutcome::Fallback);
                 }
                 if ring_dtype.is_some_and(|d| d != k_info.dtype) {
-                    return Ok(None);
+                    return Ok(DirectDFlashOutcome::Fallback);
                 }
                 ring_dtype = Some(k_info.dtype);
                 ring_k_bufs.push(k_info.raw.mtl_buf);
                 ring_k_offs.push(k_info.raw.offset);
                 ring_v_bufs.push(v_info.raw.mtl_buf);
                 ring_v_offs.push(v_info.raw.offset);
-            } else if let (Some(k), Some(v)) = (slot.keys.as_ref(), slot.values.as_ref()) {
-                let ki = backend.inspect_metal_buf(k)?;
-                let vi = backend.inspect_metal_buf(v)?;
-                if !ki.is_contiguous
-                    || !vi.is_contiguous
-                    || ki.dtype != vi.dtype
-                    || (ki.dtype != 0 && ki.dtype != 1)
-                {
-                    return Ok(None);
+            }
+        } else {
+            for slot in &ring.layers {
+                if let (Some(k), Some(v)) = (slot.keys.as_ref(), slot.values.as_ref()) {
+                    let ki = backend.inspect_metal_buf(k)?;
+                    let vi = backend.inspect_metal_buf(v)?;
+                    if !ki.is_contiguous
+                        || !vi.is_contiguous
+                        || ki.dtype != vi.dtype
+                        || (ki.dtype != 0 && ki.dtype != 1)
+                    {
+                        return Ok(DirectDFlashOutcome::Fallback);
+                    }
+                    if ring_dtype.is_some_and(|d| d != ki.dtype) {
+                        return Ok(DirectDFlashOutcome::Fallback);
+                    }
+                    ring_dtype = Some(ki.dtype);
+                    ring_k_bufs.push(ki.raw.mtl_buf);
+                    ring_k_offs.push(ki.raw.offset);
+                    ring_v_bufs.push(vi.raw.mtl_buf);
+                    ring_v_offs.push(vi.raw.offset);
+                } else {
+                    ring_k_bufs.push(0);
+                    ring_k_offs.push(0);
+                    ring_v_bufs.push(0);
+                    ring_v_offs.push(0);
                 }
-                if ring_dtype.is_some_and(|d| d != ki.dtype) {
-                    return Ok(None);
-                }
-                ring_dtype = Some(ki.dtype);
-                ring_k_bufs.push(ki.raw.mtl_buf);
-                ring_k_offs.push(ki.raw.offset);
-                ring_v_bufs.push(vi.raw.mtl_buf);
-                ring_v_offs.push(vi.raw.offset);
-            } else {
-                ring_k_bufs.push(0);
-                ring_k_offs.push(0);
-                ring_v_bufs.push(0);
-                ring_v_offs.push(0);
             }
         }
         let ring_is_f16 = ring_dtype == Some(1);
@@ -666,12 +676,23 @@ impl DFlash2DraftModel {
         let new_ctx_len = (ring.ctx_len + n_ctx).min(max_ctx);
         let pos_offset = to_i32(ring.seq_pos + n_ctx)?;
 
-        let (vocab_prefix, vocab_tail_start, vocab_sub_n) = if plan.lm_head.bits > 0
+        let lm_supports_narrow =
+            plan.lm_head.kind == 1 || plan.lm_head.kind == 2 || plan.lm_head.kind == 3;
+        let (vocab_prefix, vocab_tail_start, vocab_sub_n) = if lm_supports_narrow
             && let Some((pre, tail_start, tail_rows)) =
                 ring.draft_vocab_subset(self.config.vocab_size, anchor)
             && usize::try_from(tail_start + tail_rows)
                 .is_ok_and(|end| usize::try_from(plan.lm_head.out_features).unwrap_or(0) >= end)
-        {
+            && {
+                let align = if plan.lm_head.kind == 2 {
+                    i32::try_from(plan.lm_head.rot_out.max(16)).unwrap_or(16)
+                } else if plan.lm_head.kind == 3 {
+                    i32::try_from(plan.lm_head.rot_out.max(1)).unwrap_or(1)
+                } else {
+                    1
+                };
+                pre % align == 0 && tail_start % align == 0 && tail_rows % align == 0
+            } {
             (
                 u32::try_from(pre).unwrap_or(0),
                 u32::try_from(tail_start).unwrap_or(0),
@@ -713,7 +734,7 @@ impl DFlash2DraftModel {
             ring.write_head = (ring.write_head + n_ctx) % max_ctx;
         }
         if anchor.0 == u32::MAX {
-            return Ok(None);
+            return Ok(DirectDFlashOutcome::ScatteredOnly);
         }
 
         let slots = self.config.num_proposals();
@@ -724,7 +745,7 @@ impl DFlash2DraftModel {
             cand_ids.push(step_out.cand_ids[base..base + 16].to_vec());
             unary_logits.push(step_out.unary_logits[base..base + 16].to_vec());
         }
-        Ok(Some(walk_lattice(
+        Ok(DirectDFlashOutcome::Proposed(walk_lattice(
             anchor,
             &cand_ids,
             &unary_logits,

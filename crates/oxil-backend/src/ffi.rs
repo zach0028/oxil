@@ -22,6 +22,7 @@ pub(crate) mod raw {
         fn gpu_is_available() -> bool;
         fn active_memory_bytes() -> u64;
         fn peak_memory_bytes() -> u64;
+        fn reset_peak_memory();
         fn recommended_working_set_bytes() -> u64;
         fn clear_gpu_cache();
         fn eval_array(arr: &MlxArray) -> Result<()>;

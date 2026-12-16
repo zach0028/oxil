@@ -13,7 +13,40 @@ use oxil_backend::{MlxBackend, Tensor, TokenId};
 use crate::ModelError;
 use crate::qwen4::dflash_conv::to_i32;
 
-/// Returns `true` unless the user disables adaptive 2-branch tree verification via `OXIL_NO_SPEC_TREE=1`.
+/// Returns `true` when trunk-truncating `L <= 8` 2-branch tree verification is explicitly opted in
+/// via `OXIL_TRUNCATE_SPEC_TREE=1`.
+///
+/// Disabled by default: stealing `2..=3` tail slots from a `7`-proposal `DFlash2` trunk inside
+/// `L <= 8` empirically drops greedy AL by `33%..45%` on real coding prompts. Non-truncating
+/// additive trees (`L = 9..=16`) keep all `7` trunk proposals intact.
+#[must_use]
+pub(super) fn truncating_spec_tree_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        spec_tree_enabled()
+            && matches!(
+                std::env::var("OXIL_TRUNCATE_SPEC_TREE").as_deref(),
+                Ok("1" | "true" | "TRUE")
+            )
+    })
+}
+
+/// Returns `true` when non-truncating additive `L = 9..=12` 2-branch tree verification is enabled
+/// via `OXIL_ADDITIVE_SPEC_TREE=1`. Keeps all `7` trunk proposals intact (`trunk_len = 8`) and
+/// appends `1..=4` runner-up branch tokens when Direct Metal `L <= 16` is active.
+#[must_use]
+pub(super) fn additive_spec_tree_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        spec_tree_enabled()
+            && matches!(
+                std::env::var("OXIL_ADDITIVE_SPEC_TREE").as_deref(),
+                Ok("1" | "true" | "TRUE")
+            )
+    })
+}
+
+/// Returns `true` unless the user disables adaptive speculative tree verification via `OXIL_NO_SPEC_TREE=1`.
 #[must_use]
 pub(super) fn spec_tree_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -50,13 +83,18 @@ pub(super) fn gather_tree_seq_3d(
     Ok(backend.concat2(&a, &b, 1)?)
 }
 
-/// Returns `true` unless the user disables dynamic MoE-aware draft depth via `OXIL_NO_DYNAMIC_K=1`.
+/// Returns `true` only when the user explicitly opts into MoE-aware draft-depth throttling via
+/// `OXIL_DYNAMIC_K=1`.
+///
+/// Disabled by default: `DFlash2`'s uncalibrated `CandidateSelector` top-16 softmax underestimates
+/// true acceptance (throttling `k = 7 -> 2..3` and cutting greedy/stochastic throughput by 35%..50%),
+/// while Direct Metal's `BM = 8` MMA runs `L = 3..=8` in a single M-tile.
 #[must_use]
 pub(super) fn dynamic_k_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("OXIL_NO_DYNAMIC_K").as_deref(),
+        matches!(
+            std::env::var("OXIL_DYNAMIC_K").as_deref(),
             Ok("1" | "true" | "TRUE")
         )
     })
@@ -67,7 +105,15 @@ pub(super) fn dynamic_k_enabled() -> bool {
 /// expected unique routed experts `U(L) = 256 * (1 - (248/256)^L)` plus fixed draft/dense work.
 #[must_use]
 pub(super) fn choose_dynamic_k(trunk_cum: &[f32], max_props: usize) -> usize {
-    if max_props <= 2 || !dynamic_k_enabled() || trunk_cum.is_empty() {
+    if !dynamic_k_enabled() {
+        return max_props;
+    }
+    choose_dynamic_k_core(trunk_cum, max_props)
+}
+
+#[must_use]
+fn choose_dynamic_k_core(trunk_cum: &[f32], max_props: usize) -> usize {
+    if max_props <= 2 || trunk_cum.is_empty() {
         return max_props;
     }
     let u_experts = |l: usize| -> f32 {
@@ -85,8 +131,9 @@ pub(super) fn choose_dynamic_k(trunk_cum: &[f32], max_props: usize) -> usize {
         if k < 2 {
             continue;
         }
-        // ~42% fixed per-step work (DFlash2 + dense/QSA/GDN/lm_head) + ~58% MoE expert reads.
-        let cost = 0.42_f32 + 0.58_f32 * (u_experts(1 + k) / u_max);
+        // Direct Metal `BM=8` MMA tiles `L = 3..=8` identically, so ~68% of step latency is fixed
+        // (DFlash2 + dense/HC/GDN/QSA/lm_head) and only ~32% scales with unique routed experts.
+        let cost = 0.68_f32 + 0.32_f32 * (u_experts(1 + k) / u_max);
         let rate = exp_toks / cost;
         if rate > best_rate {
             best_rate = rate;
@@ -100,10 +147,14 @@ pub(super) fn choose_dynamic_k(trunk_cum: &[f32], max_props: usize) -> usize {
 pub(super) const DEPTH_DISCOUNT: f32 = 0.90;
 /// Minimum conditional probability of the #2 candidate at fork depth `f` to consider branching.
 const MIN_ALT_ROOT_PROB: f32 = 0.14;
+/// Minimum conditional probability of the #2 candidate for an additive `L = 9..=12` branch.
+const MIN_ADDITIVE_ALT_PROB: f32 = 0.18;
+/// Minimum expected extra accepted tokens required before paying the `M = 9..=12` second MMA pass.
+const MIN_ADDITIVE_ALT_GAIN: f32 = 0.28;
 /// Minimum expected-token gain (`E[tree] - E[linear]`) required before replacing linear tail slots.
 const MIN_EXPECTED_GAIN: f32 = 0.06;
 
-/// Flat 2-branch speculative verification plan (`1 <= trunk_len <= tokens.len() <= 8`).
+/// Flat 2-branch speculative verification plan (`1 <= trunk_len <= tokens.len() <= 16`).
 ///
 /// - Trunk occupies indices `0 .. trunk_len` (`tokens[0]` is the verified anchor `cur_tok`).
 /// - When `trunk_len < tokens.len()`, alt branch occupies `trunk_len .. tokens.len()` and forks
@@ -270,6 +321,112 @@ pub(super) fn build_best_greedy_tree(
     }
 }
 
+/// Builds a non-truncating additive 2-branch greedy verification tree (`L = 9..=12`) keeping ALL
+/// `slots` (`7`) primary trunk proposals intact (`trunk_len = 1 + slots`) and appending
+/// `1..=max_extra` alternate branch tokens from the highest-expected-value fork point
+/// `f in 0..min(5, slots)`.
+///
+/// Returns `None` when the trunk is confident and no alternate branch exceeds
+/// [`MIN_ADDITIVE_ALT_GAIN`]. Max path depth along either branch is always `<= slots`.
+#[must_use]
+pub(super) fn build_additive_greedy_tree(
+    anchor: TokenId,
+    cand_ids: &[Vec<u32>],
+    unary_logits: &[Vec<f32>],
+    pair_scores: &[f32],
+    max_props: usize,
+    max_extra: usize,
+) -> Option<SpecTreePlan> {
+    let slots = cand_ids.len().min(max_props);
+    let k = cand_ids.first().map_or(0, Vec::len);
+    let extra_cap = max_extra.min(16usize.saturating_sub(1 + slots));
+    if slots == 0 || k < 2 || extra_cap == 0 {
+        return None;
+    }
+
+    let mut trunk_toks = Vec::with_capacity(slots);
+    let mut alt_seeds: Vec<Option<(usize, f32)>> = Vec::with_capacity(slots);
+    let mut prev_idx = 0usize;
+    let mut cum = 1.0_f32;
+    let mut row_scores = vec![0.0_f32; k];
+    let mut row_probs = vec![0.0_f32; k];
+
+    for s in 0..slots {
+        let row_base = (s * k + prev_idx) * k;
+        let mut best = 0usize;
+        for c in 0..k {
+            let sc = unary_logits[s][c] + pair_scores[row_base + c];
+            row_scores[c] = sc;
+            if sc > row_scores[best] {
+                best = c;
+            }
+        }
+        softmax_into(&row_scores, &mut row_probs);
+        let second = (0..k)
+            .filter(|&c| c != best)
+            .max_by(|&a, &b| row_scores[a].total_cmp(&row_scores[b]));
+        let seed = second
+            .filter(|&c| row_probs[c] >= MIN_ADDITIVE_ALT_PROB)
+            .map(|c| (c, cum * DEPTH_DISCOUNT * row_probs[c]));
+        alt_seeds.push(seed);
+        cum *= DEPTH_DISCOUNT * row_probs[best];
+        trunk_toks.push(TokenId(cand_ids[s][best]));
+        prev_idx = best;
+    }
+
+    let mut best_gain = MIN_ADDITIVE_ALT_GAIN;
+    let mut best_branch: Option<(usize, Vec<TokenId>)> = None;
+    for (f, seed_opt) in alt_seeds.iter().enumerate().take(slots.min(5)) {
+        let Some(&(alt_c0, alt_cum0)) = seed_opt.as_ref() else {
+            continue;
+        };
+        let max_alt = extra_cap.min(slots - f);
+        if max_alt == 0 {
+            continue;
+        }
+        let mut alt_toks = Vec::with_capacity(max_alt);
+        alt_toks.push(TokenId(cand_ids[f][alt_c0]));
+        let mut alt_prev = alt_c0;
+        let mut a_cum = alt_cum0;
+        let mut total_gain = alt_cum0;
+        for step in 1..max_alt {
+            let s = f + step;
+            let row_base = (s * k + alt_prev) * k;
+            let mut best = 0usize;
+            for c in 0..k {
+                let sc = unary_logits[s][c] + pair_scores[row_base + c];
+                row_scores[c] = sc;
+                if sc > row_scores[best] {
+                    best = c;
+                }
+            }
+            softmax_into(&row_scores, &mut row_probs);
+            a_cum *= DEPTH_DISCOUNT * row_probs[best];
+            if a_cum < 0.04 {
+                break;
+            }
+            total_gain += a_cum;
+            alt_toks.push(TokenId(cand_ids[s][best]));
+            alt_prev = best;
+        }
+        if total_gain > best_gain {
+            best_gain = total_gain;
+            best_branch = Some((f, alt_toks));
+        }
+    }
+
+    let (fork_idx, alt_toks) = best_branch?;
+    let mut tokens = Vec::with_capacity(1 + slots + alt_toks.len());
+    tokens.push(anchor);
+    tokens.extend_from_slice(&trunk_toks);
+    tokens.extend_from_slice(&alt_toks);
+    Some(SpecTreePlan {
+        tokens,
+        trunk_len: 1 + slots,
+        fork_idx,
+    })
+}
+
 /// Losslessly verifies `plan` against target greedy `argmax` predictions at each tree node.
 pub(super) fn verify_greedy_tree(
     plan: &SpecTreePlan,
@@ -411,11 +568,57 @@ mod tests {
     #[test]
     fn choose_dynamic_k_adapts_depth_to_confidence() {
         let high = [0.90_f32, 0.81, 0.73, 0.65, 0.59, 0.53, 0.47];
-        assert_eq!(choose_dynamic_k(&high, 7), 7);
+        assert_eq!(choose_dynamic_k_core(&high, 7), 7);
         let low = [0.18_f32, 0.04, 0.01, 0.002, 0.0005, 0.0001, 0.00002];
-        assert_eq!(choose_dynamic_k(&low, 7), 2);
+        assert_eq!(choose_dynamic_k_core(&low, 7), 2);
         let mid = [0.85_f32, 0.72, 0.60, 0.12, 0.03, 0.01, 0.002];
-        let k_mid = choose_dynamic_k(&mid, 7);
+        let k_mid = choose_dynamic_k_core(&mid, 7);
         assert!((3..=4).contains(&k_mid), "unexpected k_mid={k_mid}");
+        // Default policy keeps full `max_props` unless `OXIL_DYNAMIC_K=1` is explicitly set.
+        assert_eq!(choose_dynamic_k(&low, 7), 7);
+    }
+
+    #[test]
+    fn additive_tree_preserves_full_trunk_and_rescues_alt_branch() {
+        let k = 2;
+        let slots = 7;
+        let cand_ids: Vec<Vec<u32>> = (0_u32..7_u32)
+            .map(|s| vec![10 + s * 2, 11 + s * 2])
+            .collect();
+        let pair = vec![0.0_f32; slots * k * k];
+
+        let confident = vec![vec![5.0_f32, 0.0]; slots];
+        assert!(
+            build_additive_greedy_tree(TokenId(1), &cand_ids, &confident, &pair, 7, 4).is_none()
+        );
+
+        let mut split = vec![vec![4.0_f32, 0.0]; slots];
+        split[2] = vec![2.0, 1.9];
+        let tree = build_additive_greedy_tree(TokenId(1), &cand_ids, &split, &pair, 7, 4);
+        assert!(tree.is_some());
+        if let Some(tree) = tree {
+            assert_eq!(tree.trunk_len, 8);
+            assert_eq!(tree.fork_idx, 2);
+            assert_eq!(tree.tokens.len(), 12);
+            assert_eq!(tree.tokens[8], TokenId(15));
+            let full_trunk_argmax = [10, 12, 14, 16, 18, 20, 22, 99, 0, 0, 0, 0];
+            let out_t = verify_greedy_tree(&tree, &full_trunk_argmax);
+            assert!(out_t.is_ok());
+            if let Ok(out_t) = out_t {
+                assert!(!out_t.used_alt);
+                assert_eq!(out_t.accepted_tokens.len(), 7);
+                assert_eq!(out_t.bonus_or_fix, TokenId(99));
+            }
+            let mut alt_argmax = [10, 12, 15, 0, 0, 0, 0, 0, 16, 18, 88, 0];
+            alt_argmax[8] = i32::try_from(tree.tokens[9].0).unwrap_or(0);
+            alt_argmax[9] = i32::try_from(tree.tokens[10].0).unwrap_or(0);
+            let out_a = verify_greedy_tree(&tree, &alt_argmax);
+            assert!(out_a.is_ok());
+            if let Ok(out_a) = out_a {
+                assert!(out_a.used_alt);
+                assert_eq!(out_a.node_indices, vec![0, 1, 2, 8, 9, 10]);
+                assert_eq!(out_a.bonus_or_fix, TokenId(88));
+            }
+        }
     }
 }

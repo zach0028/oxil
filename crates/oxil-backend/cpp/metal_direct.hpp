@@ -23,6 +23,17 @@ bool direct_metal_selftest();
 
 MlxMetalBufInfoRaw mlx_metal_inspect_buf(const MlxArray& arr);
 std::unique_ptr<MlxArray> mlx_metal_detach_copy(const MlxArray& arr);
+std::unique_ptr<MlxArray> mlx_metal_alloc_uninit(
+    rust::Slice<const std::int32_t> shape, std::uint32_t dtype_code);
+std::unique_ptr<MlxArray> mlx_metal_write_u16_tensor(
+    rust::Slice<const std::uint16_t> data,
+    rust::Slice<const std::int32_t> shape,
+    bool is_f16);
+void mlx_metal_copy_into_batch(
+    rust::Slice<const std::uint64_t> src_bufs,
+    rust::Slice<const std::uint64_t> src_offs,
+    rust::Slice<const std::uint64_t> dst_bufs,
+    rust::Slice<const std::uint64_t> sizes);
 void mlx_metal_sync_gpu();
 
 std::unique_ptr<MlxArray> op_direct_affine_linear(

@@ -36,6 +36,7 @@ inline float w16_ld(ushort bits, bool is_f16) {
 using OxilActT = ushort;
 inline float act_ld(ushort v) { return as_type<float>(uint32_t(v) << 16u); }
 inline ushort act_st(float v) {
+  if (isnan(v)) return 0x7FC0u;
   uint32_t u = as_type<uint32_t>(v);
   u += 0x7FFFu + ((u >> 16u) & 1u);
   return ushort(u >> 16u);
@@ -45,6 +46,12 @@ inline float w16_ld(ushort bits, bool is_f16) {
 }
 )";
   }
+  hdr += R"(
+inline float oxil_sigmoid(float x) {
+  const float e = metal::precise::exp(-metal::abs(x));
+  return (x >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+}
+)";
   return hdr;
 }
 
@@ -53,7 +60,7 @@ inline std::string build_qwen4_hc_ple_source(bool use_bf16_hw, bool act_is_f16) 
   std::string src = build_qwen4_act_preamble(use_bf16_hw, act_is_f16);
   src += R"(
 struct Q4EmbedParams {
-  uint tok_ids[8];
+  uint tok_ids[16];
   uint L;
   uint H;
   uint HC;
@@ -242,7 +249,7 @@ kernel void oxil_q4_hc_down_silu_inject(
   if (tok >= p.L || idx >= stride) return;
   const float inv_hc = act_ld(act_st(1.0f / float(p.HC)));
   const float v = act_ld(act_st(act_ld(raw[size_t(tok) * size_t(stride) + size_t(idx)]) * inv_hc));
-  const float sig = act_ld(act_st(1.0f / (1.0f + metal::exp(-v))));
+  const float sig = act_ld(act_st(oxil_sigmoid(v)));
   if (idx < p.down_dim) {
     mix_out[size_t(tok) * size_t(p.down_dim) + size_t(idx)] = act_st(v * sig);
   } else {
@@ -280,7 +287,7 @@ kernel void oxil_q4_hc_mix_streams(
   for (uint s = 0u; s < p.HC; ++s) {
     const size_t idx = base + size_t(s) * size_t(p.H);
     const float u = act_ld(up[idx]);
-    const float sig = act_ld(act_st(1.0f / (1.0f + metal::exp(-u))));
+    const float sig = act_ld(act_st(oxil_sigmoid(u)));
     acc += act_ld(act_st(sig * act_ld(normed[idx])));
   }
   const OxilActT m_val = act_st(acc / float(p.HC));
@@ -350,7 +357,7 @@ kernel void oxil_q4_ple_gate_norm(
   }
   sk = simd_sum(sk);
   sq = simd_sum(sq);
-  threadgroup float sm_k[8], sm_q[8];
+  threadgroup float sm_k[8], sm_q[8], sm_d[8], sm_g[8];
   if (lane == 0u) { sm_k[sg] = sk; sm_q[sg] = sq; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float tk = 0.0f, tq = 0.0f;
@@ -369,14 +376,14 @@ kernel void oxil_q4_ple_gate_norm(
     dot = fma(kn, qn, dot);
   }
   dot = simd_sum(dot);
-  if (lane == 0u) sm_k[sg] = dot;
+  if (lane == 0u) sm_d[sg] = dot;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float gdot = 0.0f;
-  for (int i = 0; i < 8; ++i) gdot += sm_k[i];
+  for (int i = 0; i < 8; ++i) gdot += sm_d[i];
   const float scaled = gdot * p.inv_sqrt_h;
   const float mag = metal::sqrt(metal::max(metal::abs(scaled), 1e-6f));
   const float gate = (scaled > 0.0f) ? mag : ((scaled < 0.0f) ? -mag : 0.0f);
-  const float sig = act_ld(act_st(1.0f / (1.0f + metal::exp(-gate))));
+  const float sig = act_ld(act_st(oxil_sigmoid(gate)));
 
   device OxilActT* gout = gated_out + size_t(row) * size_t(p.H);
   device OxilActT* nout = normed_out + size_t(row) * size_t(p.H);
@@ -388,10 +395,10 @@ kernel void oxil_q4_ple_gate_norm(
     sgv = fma(vf, vf, sgv);
   }
   sgv = simd_sum(sgv);
-  if (lane == 0u) sm_k[sg] = sgv;
+  if (lane == 0u) sm_g[sg] = sgv;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float tgv = 0.0f;
-  for (int i = 0; i < 8; ++i) tgv += sm_k[i];
+  for (int i = 0; i < 8; ++i) tgv += sm_g[i];
   const float inv_gv = metal::rsqrt(tgv / float(p.H) + p.eps);
   for (uint c = tid; c < p.H; c += 256u) {
     nout[c] = act_st(act_ld(gout[c]) * inv_gv * (1.0f + act_ld(ncp[c])));
@@ -436,7 +443,7 @@ kernel void oxil_q4_ple_conv_add(
     acc = fma(x_val, act_ld(conv_w[size_t(c) * size_t(p.kernel_size) + size_t(j)]), acc);
   }
   const float cv = act_ld(act_st(acc));
-  const float sig = 1.0f / (1.0f + metal::exp(-cv));
+  const float sig = oxil_sigmoid(cv);
   const float silu_v = act_ld(act_st(cv * sig));
   const size_t dst = size_t(tok) * size_t(width) + size_t(c);
   const float delta = act_ld(act_st(act_ld(gated_vals[dst]) + silu_v));
@@ -448,7 +455,7 @@ struct Q4PleCommitParams {
   uint state_len;
   uint keep;
   uint pad;
-  uint commit_idx[8];
+  uint commit_idx[16];
 };
 
 // Commits exact trailing `state_len` PLE conv frames in-place from `[prev_state | normed[commit_idx]]`.
