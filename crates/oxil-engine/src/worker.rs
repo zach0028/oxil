@@ -429,6 +429,7 @@ fn execute_chat_job(
     let mut emitter = StreamEmitter::new(
         req.id,
         &rt.tokenizer,
+        &req.tools,
         req.reasoning_effort,
         &req.sampling.stop_sequences,
         &req.cancel,

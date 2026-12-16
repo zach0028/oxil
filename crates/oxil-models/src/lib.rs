@@ -59,6 +59,7 @@ pub use token_cache::TurnTokenCache;
 pub use tokenizer::Qwen4Tokenizer;
 pub use tool_call::{
     ChatToolCall, ParsedToolCall, normalize_tool_schema, parse_qwen4_tool_call_body,
+    parse_qwen4_tool_call_body_with_tools,
 };
 pub use vision_config::{VisionConfig, VisionSpecialTokens};
 pub use weights::{EmbeddingWeights, LinearWeights, SwitchLinearWeights, WeightStore};
