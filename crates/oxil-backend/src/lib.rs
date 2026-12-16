@@ -5,10 +5,12 @@
 
 mod error;
 mod ffi;
+mod ffi_direct;
 mod ffi_extra;
 mod ffi_fitq;
 mod mlx_abi;
 mod ops_decode_fused;
+mod ops_direct;
 mod ops_fitq;
 mod ops_gdn_int8;
 mod ops_hypic;
@@ -27,6 +29,7 @@ pub use mlx_abi::{MlxAbiStatus, MlxVersion, check_mlx_abi};
 pub use ops_decode_fused::{
     HcDecodeOutput, HcDecodeWeights, HcPendingWrite, MoeDecodeWeights, QuantizedAffine,
 };
+pub use ops_direct::{GpuCapabilities, GpuExecTier};
 pub use ops_fitq::{
     FitqMoeDecodeParams, FitqPlain8LinearParams, FitqSwitchProj, FitqTrellisLinearParams,
 };

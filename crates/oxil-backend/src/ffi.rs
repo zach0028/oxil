@@ -274,6 +274,14 @@ pub(crate) mod raw {
             eps: f32,
             use_sigmoid: bool,
         ) -> Result<UniquePtr<MlxArray>>;
+        fn op_rms_norm_gated_fused_metal(
+            input: &MlxArray,
+            weight: &MlxArray,
+            fused: &MlxArray,
+            z_offset: i32,
+            eps: f32,
+            use_sigmoid: bool,
+        ) -> Result<UniquePtr<MlxArray>>;
         fn op_hc_mix_streams(
             up: &MlxArray,
             normed: &MlxArray,
@@ -306,6 +314,19 @@ pub(crate) mod raw {
             value_heads: i32,
             head_dim: i32,
             z_dim: i32,
+        ) -> Result<UniquePtr<GdnDecodePrepOut>>;
+        fn op_gdn_decode_prep_tree(
+            conv_state: &MlxArray,
+            fused_qkvzba: &MlxArray,
+            conv_weight: &MlxArray,
+            a_log: &MlxArray,
+            dt_bias: &MlxArray,
+            key_heads: i32,
+            value_heads: i32,
+            head_dim: i32,
+            z_dim: i32,
+            trunk_len: i32,
+            fork_idx: i32,
         ) -> Result<UniquePtr<GdnDecodePrepOut>>;
         fn gdn_prep_take_conv(out: Pin<&mut GdnDecodePrepOut>) -> Result<UniquePtr<MlxArray>>;
         fn gdn_prep_take_q(out: Pin<&mut GdnDecodePrepOut>) -> Result<UniquePtr<MlxArray>>;
