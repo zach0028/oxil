@@ -165,6 +165,11 @@ impl Qwen4MoeModel {
         dflash: Option<&DFlash2DraftModel>,
     ) -> Result<(), ModelError> {
         if self.resolve_direct_plan(backend)?.is_none() {
+            // Still resolve DFlash2's plan so `/health` and boot logs accurately report whether
+            // DFlash2 itself is direct-metal-ready or declined (e.g. `OXIL_NO_DIRECT_DFLASH=1`).
+            if let Some(df) = dflash {
+                let _ = df.resolve_direct_plan(self, backend)?;
+            }
             return Ok(());
         }
         let mut dc = self.new_cache_with_kv_mode(kv_mode);

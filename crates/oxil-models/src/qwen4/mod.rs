@@ -70,6 +70,7 @@ pub use cache_tq4::KvQuantMode;
 pub use dflash::DFlash2DraftModel;
 pub use dflash_adaptive_l1::decode_adaptive_dflash_l1_streaming;
 pub use dflash_config::{DFlashConfig, DFlashKvRing, DFlashKvSnap, DFlashTapMode};
+pub use dflash_direct::active_direct_metal_tag;
 pub use hot_mtp::{HotMtpSnap, HotMtpState};
 pub use hot_snap::HotSessionSnapshot;
 pub use hypic::{HypicPrefillReport, HypicRecordStats};
@@ -84,8 +85,8 @@ pub use oracle::{
     LayerTrace, LogitOracleMetrics, compare_layer_traces, compute_logit_oracle_metrics,
 };
 pub use ple_config::{
-    DEFAULT_PLE_ROW_CACHE_BYTES, PLE_AUTO_MMAP_THRESHOLD_BYTES, PleOffloadMode, Qwen4LoadOptions,
-    ResolvedPleBacking,
+    DEFAULT_PLE_ROW_CACHE_BYTES, PLE_AUTO_MMAP_HIGH_PRECISION_RAM_BYTES,
+    PLE_AUTO_MMAP_THRESHOLD_BYTES, PleOffloadMode, Qwen4LoadOptions, ResolvedPleBacking,
 };
 pub use serving::ServingPrefillOutput;
 pub use vision::Qwen4VisionTower;

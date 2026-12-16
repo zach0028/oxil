@@ -52,6 +52,23 @@ pub(super) fn prefer_metal4_queue() -> bool {
     })
 }
 
+/// Returns the active Direct Metal queue/tier tag matching [`prefer_metal4_queue`].
+#[must_use]
+pub fn active_direct_metal_tag() -> &'static str {
+    let caps = oxil_metal::probe_caps();
+    if prefer_metal4_queue() {
+        if caps.has_metal4_nax {
+            "direct-metal4-nax"
+        } else if caps.has_metal4_queue {
+            "direct-metal4"
+        } else {
+            "direct-metal3"
+        }
+    } else {
+        "direct-metal3"
+    }
+}
+
 /// Cached pinned `MTLBuffer` descriptor plan (or negative cache) for a `(DFlash2, target)` pair.
 pub(super) enum DFlashDirectCache {
     Ready {
@@ -126,6 +143,14 @@ impl DFlash2DraftModel {
         None
     }
 
+    /// Returns `true` iff direct Metal `DFlash2` draft resolved to an active `Ready` execution plan.
+    #[must_use]
+    pub fn direct_metal_ready(&self) -> bool {
+        self.direct_plan
+            .lock()
+            .is_ok_and(|guard| matches!(guard.as_ref(), Some(DFlashDirectCache::Ready { .. })))
+    }
+
     /// Returns `Some(reason)` if direct Metal `DFlash2` draft was declined during plan resolution.
     #[must_use]
     pub fn direct_metal_decline_reason(&self) -> Option<&'static str> {
@@ -142,10 +167,10 @@ impl DFlash2DraftModel {
         backend: &MlxBackend,
     ) -> Result<Option<DFlashPlanDesc>, ModelError> {
         let cfg = &self.config;
-        if !direct_dflash_enabled() {
-            return Ok(None);
-        }
         let target_uid = target.model_uid;
+        if !direct_dflash_enabled() {
+            return Ok(self.cache_dflash_unsupported(target_uid, "disabled_by_env"));
+        }
         if let Ok(guard) = self.direct_plan.lock() {
             match guard.as_ref() {
                 Some(DFlashDirectCache::Ready {

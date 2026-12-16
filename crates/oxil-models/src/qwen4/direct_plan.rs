@@ -163,6 +163,14 @@ impl Qwen4MoeModel {
         None
     }
 
+    /// Returns `true` iff direct Metal `Qwen4` decode resolved to an active `Ready` execution plan.
+    #[must_use]
+    pub fn direct_metal_ready(&self) -> bool {
+        self.direct_plan
+            .lock()
+            .is_ok_and(|guard| matches!(guard.as_ref(), Some(DirectQwen4Cache::Ready(_))))
+    }
+
     /// Returns `Some(reason)` if direct Metal `Qwen4` decode was declined during plan resolution.
     #[must_use]
     pub fn direct_metal_decline_reason(&self) -> Option<&'static str> {
@@ -181,7 +189,7 @@ impl Qwen4MoeModel {
         backend: &MlxBackend,
     ) -> Result<Option<Qwen4PlanDesc>, ModelError> {
         if !direct_qwen4_enabled() {
-            return Ok(None);
+            return Ok(self.cache_direct_unsupported("disabled_by_env"));
         }
         if let Ok(guard) = self.direct_plan.lock() {
             match guard.as_ref() {
