@@ -25,6 +25,10 @@ use crate::qwen4::dflash_decode::{
 };
 use crate::qwen4::mtp_decode::{MtpDecodeStats, build_mtp_stats};
 use crate::qwen4::mtp_sampled::{MtpSampleConfig, SparseDist, SplitMixRng};
+use crate::qwen4::prompt_lookup::SuffixLookup;
+use crate::qwen4::spec_tree::{
+    SpecTreePlan, gather_tree_seq_3d, spec_tree_enabled, verify_greedy_tree,
+};
 
 /// Streams 100% lossless adaptive `DFlash2` (`L = 8`) <-> `L = 1` autoregressive decoding for
 /// greedy (`sample_cfg = None`) and exact Leviathan stochastic (`Some`) generation.
@@ -55,6 +59,13 @@ where
 
     let mut policy = AdaptivePolicy::new_l1_fallback(first_token);
     let mut deferred = DeferredSync::new();
+    let mut lookup = sample_cfg.is_none().then(|| {
+        let mut sam =
+            SuffixLookup::with_capacity(committed_tokens.len() + max_new_tokens.min(4_096));
+        sam.extend_tokens(committed_tokens);
+        sam.extend(first_token.0);
+        sam
+    });
     let mut cur_tok = first_token;
     let (mut verify_steps, mut proposed_drafts, mut accepted_drafts, mut produced) = (0, 0, 0, 0);
     let (mut draft_secs, mut verify_secs, mut commit_secs) = (0.0_f64, 0.0_f64, 0.0_f64);
@@ -83,6 +94,7 @@ where
             verify_secs += tv.elapsed().as_secs_f64();
             let tc = Instant::now();
             committed_tokens.push(cur_tok);
+            ring.observe_token_ids(&[cur_tok]);
             if let Some(taps) = maybe_taps {
                 deferred.dflash_taps.push(taps);
                 deferred.dflash_tap_tokens += 1;
@@ -99,56 +111,115 @@ where
         step_emitted.clear();
 
         if policy.active == ActiveDrafter::DFlash {
+            let max_props = num_props.min(remaining - 1);
             let td = Instant::now();
-            if let Some(r) = prng.as_mut() {
-                for u in &mut uniforms {
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        *u = r.next_unit() as f32;
+            let lookup_props = lookup
+                .as_mut()
+                .and_then(|sam| sam.try_propose_greedy(max_props));
+            let (draft_path, used_lookup, draft_tokens): (_, bool, Vec<TokenId>) =
+                if let Some(props) = lookup_props {
+                    (None, true, props)
+                } else {
+                    if let Some(r) = prng.as_mut() {
+                        for u in &mut uniforms {
+                            #[allow(clippy::cast_possible_truncation)]
+                            {
+                                *u = r.next_unit() as f32;
+                            }
+                        }
                     }
-                }
-            }
-            let path = dflash.propose_block(model, backend, cur_tok, ring, temp, &uniforms)?;
+                    let path =
+                        dflash.propose_block(model, backend, cur_tok, ring, temp, &uniforms)?;
+                    let toks = path.tokens[..max_props].to_vec();
+                    (Some(path), false, toks)
+                };
             draft_secs += td.elapsed().as_secs_f64();
 
-            let active_props = num_props.min(remaining - 1);
-            let mut verify_toks = Vec::with_capacity(1 + active_props);
-            verify_toks.push(cur_tok);
-            verify_toks.extend_from_slice(&path.tokens[..active_props]);
+            let active_props = draft_tokens.len();
+            let tree_plan = if sample_cfg.is_none()
+                && !used_lookup
+                && active_props == num_props
+                && spec_tree_enabled()
+                && model.can_verify_tree(target_cache)
+                && let Some(tree) = draft_path
+                    .as_ref()
+                    .and_then(|p| p.greedy_tree.as_ref())
+                    .filter(|t| t.has_fork() && t.tokens.len() == 1 + active_props)
+            {
+                tree.clone()
+            } else {
+                let mut verify_toks = Vec::with_capacity(1 + active_props);
+                verify_toks.push(cur_tok);
+                verify_toks.extend_from_slice(&draft_tokens);
+                SpecTreePlan::linear(verify_toks)
+            };
 
             let tv = Instant::now();
-            let (logits, _, verify_state, maybe_taps) = model.forward_verify_batch_tapped(
-                backend,
-                &verify_toks,
-                target_cache,
-                tap_layers,
-                dflash.tap_mode(),
-            )?;
-            let (accepted, bonus_or_fix) = if let (Some(cfg), Some(r)) = (sample_cfg, prng.as_mut())
+            let (logits, _, verify_state, maybe_taps) = if tree_plan.has_fork() {
+                model.forward_verify_tree_tapped(
+                    backend,
+                    &tree_plan,
+                    target_cache,
+                    tap_layers,
+                    dflash.tap_mode(),
+                )?
+            } else {
+                model.forward_verify_batch_tapped(
+                    backend,
+                    &tree_plan.tokens,
+                    target_cache,
+                    tap_layers,
+                    dflash.tap_mode(),
+                )?
+            };
+            let (accepted_toks, node_indices, bonus_or_fix) = if let (
+                Some(cfg),
+                Some(r),
+                Some(path),
+            ) =
+                (sample_cfg, prng.as_mut(), &draft_path)
             {
                 let dists = SparseDist::from_tensor_rows_penalized(
                     backend,
                     &logits,
-                    verify_toks.len(),
+                    tree_plan.tokens.len(),
                     cfg,
                     seen_tokens.as_ref(),
-                    &path.tokens[..active_props],
+                    &draft_tokens,
                 )?;
-                verify_stochastic_chain(
-                    &path.tokens[..active_props],
+                let (acc, fix) = verify_stochastic_chain(
+                    &draft_tokens,
                     &path.candidate_ids[..active_props],
                     &path.q_rows[..active_props],
                     &dists,
                     r,
+                );
+                (
+                    draft_tokens[..acc].to_vec(),
+                    (0..=acc).collect::<Vec<usize>>(),
+                    fix,
                 )
+            } else if tree_plan.has_fork() {
+                let raw_ids = backend.argmax_tokens(&logits)?;
+                let out = verify_greedy_tree(&tree_plan, &raw_ids)?;
+                (out.accepted_tokens, out.node_indices, out.bonus_or_fix)
             } else {
                 let raw_ids = backend.argmax_tokens(&logits)?;
-                verify_greedy_chain(&path.tokens[..active_props], &raw_ids)?
+                let (acc, fix) = verify_greedy_chain(&draft_tokens, &raw_ids)?;
+                (
+                    draft_tokens[..acc].to_vec(),
+                    (0..=acc).collect::<Vec<usize>>(),
+                    fix,
+                )
             };
+            let accepted = accepted_toks.len();
             verify_secs += tv.elapsed().as_secs_f64();
+            if used_lookup && let Some(sam) = lookup.as_mut() {
+                sam.observe_outcome(accepted);
+            }
 
             let (mut stop, mut emitted_drafts) = (false, 0usize);
-            for &d in &path.tokens[..accepted] {
+            for &d in &accepted_toks {
                 produced += 1;
                 step_emitted.push(d);
                 if !on_token(d) {
@@ -164,18 +235,36 @@ where
                     stop = true;
                 }
             }
+            if let Some(sam) = lookup.as_mut() {
+                sam.extend_tokens(&step_emitted);
+            }
 
             let tc = Instant::now();
             let keep = emitted_drafts + 1;
-            model.commit_verify_state(backend, target_cache, verify_state, keep)?;
-            committed_tokens.extend_from_slice(&verify_toks[..keep]);
+            let commit_indices = &node_indices[..keep];
+            if tree_plan.has_fork() {
+                model.commit_verify_tree_state(
+                    backend,
+                    target_cache,
+                    verify_state,
+                    commit_indices,
+                )?;
+            } else {
+                model.commit_verify_state(backend, target_cache, verify_state, keep)?;
+            }
+            let committed_step: Vec<TokenId> = commit_indices
+                .iter()
+                .map(|&idx| tree_plan.tokens[idx])
+                .collect();
+            committed_tokens.extend_from_slice(&committed_step);
+            ring.observe_token_ids(&committed_step);
             if let Some(seen) = seen_tokens.as_mut() {
                 for &tok in &step_emitted {
                     seen.insert(tok.0);
                 }
             }
             if let Some(taps) = maybe_taps {
-                let kt = backend.slice(&taps, &[0, 0, 0], &[1, to_i32(keep)?, tap_width])?;
+                let kt = gather_tree_seq_3d(backend, &taps, &tree_plan, commit_indices, tap_width)?;
                 if stop {
                     dflash.append_context_hidden(backend, &kt, ring)?;
                 } else {
@@ -218,6 +307,9 @@ where
 
             produced += 1;
             step_emitted.push(next_tok);
+            if let Some(sam) = lookup.as_mut() {
+                sam.extend(next_tok.0);
+            }
             if let Some(seen) = seen_tokens.as_mut() {
                 seen.insert(next_tok.0);
             }
@@ -225,13 +317,15 @@ where
 
             let tc = Instant::now();
             committed_tokens.push(cur_tok);
+            ring.observe_token_ids(&[cur_tok]);
             if let Some(taps) = maybe_taps {
                 deferred.dflash_taps.push(taps);
                 deferred.dflash_tap_tokens += 1;
             }
+            let done = stop || produced >= max_new_tokens;
             let switched =
-                !stop && policy.observe_mtp(&step_emitted, step_t0.elapsed().as_secs_f64());
-            if stop || switched || deferred.dflash_tap_tokens >= MAX_DEFERRED_DFLASH_TOKENS {
+                !done && policy.observe_mtp(&step_emitted, step_t0.elapsed().as_secs_f64());
+            if done || switched || deferred.dflash_tap_tokens >= MAX_DEFERRED_DFLASH_TOKENS {
                 deferred.flush_dflash(dflash, backend, ring)?;
             }
             commit_secs += tc.elapsed().as_secs_f64();
@@ -246,6 +340,8 @@ where
         }
     }
 
+    deferred.flush_dflash(dflash, backend, ring)?;
+    ring.materialize(backend)?;
     backend.synchronize()?;
     Ok(build_mtp_stats(
         num_props,

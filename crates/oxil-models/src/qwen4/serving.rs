@@ -14,8 +14,9 @@ use crate::qwen4::Qwen4MoeModel;
 use crate::qwen4::cache::Qwen4Cache;
 use crate::qwen4::cache_tq4::KvQuantMode;
 use crate::qwen4::dflash::DFlash2DraftModel;
-use crate::qwen4::dflash_config::DFlashKvRing;
-use crate::qwen4::hot_mtp::HotMtpState;
+use crate::qwen4::dflash_config::{DFlashKvRing, DFlashKvSnap};
+use crate::qwen4::hot_mtp::{HotMtpSnap, HotMtpState};
+use crate::qwen4::hot_snap::HotSessionSnapshot;
 use crate::qwen4::hypic_gdn_stream::RecordProfiler;
 use crate::qwen4::hypic_ops::{HypicPrefillReport, empty_report};
 use crate::qwen4::hypic_probe::extract_ple_state;
@@ -25,6 +26,19 @@ use crate::qwen4::mtp::{MtpDraftModel, to_i32};
 /// Minimum chunk length worth computing GDN affine transition matrices for mid-context stitching.
 /// Smaller chat turns still save exact `s_end` + `PreRopeChunk` for zero-compute prefix reuse.
 const MIN_AFFINE_CHUNK_TOKENS: usize = 512;
+
+/// Intermediate chunk-boundary snapshot captured during cold serving prefill so exact prompt
+/// repeats or trailing-question edits hit `HotRewind` instead of falling back to full chunk recompute.
+pub struct ServingMidCheckpoint {
+    /// Total prefix token length covered by this checkpoint.
+    pub token_len: usize,
+    /// Shallow `O(1)` live cache snapshot at `token_len`.
+    pub snap: HotSessionSnapshot,
+    /// Optional `MTP` cache snapshot at `token_len`.
+    pub mtp_snap: Option<HotMtpSnap>,
+    /// Optional `DFlash2` ring snapshot at `token_len`.
+    pub dflash_snap: Option<DFlashKvSnap>,
+}
 
 /// Output of [`Qwen4MoeModel::prefill_for_serving`] ready for standard or `Lightning MTP` decode.
 pub struct ServingPrefillOutput {
@@ -38,6 +52,8 @@ pub struct ServingPrefillOutput {
     pub mtp_state: Option<HotMtpState>,
     /// Constant-size (`<= 10.5 MB`) sliding-window `DFlash2` KV ring warmed on trailing tokens.
     pub dflash_ring: Option<DFlashKvRing>,
+    /// Intermediate chunk-boundary checkpoints captured before the trailing prompt chunks.
+    pub mid_checkpoints: Vec<ServingMidCheckpoint>,
     /// `HYPIC` reuse/stitch/recompute telemetry for usage reporting.
     pub report: HypicPrefillReport,
     /// Number of chunks hydrated from the tiered `NVMe` SSD store (when enabled).
@@ -106,6 +122,7 @@ impl Qwen4MoeModel {
                 cache,
                 mtp_state,
                 dflash_ring,
+                Vec::new(),
                 report,
                 hydrated,
                 0,
@@ -149,6 +166,7 @@ impl Qwen4MoeModel {
         let mut running_tokens = reused_tokens;
         let mut recorded_chunks = 0usize;
         let mut last_hidden: Option<Tensor> = None;
+        let mut mid_checkpoints: Vec<ServingMidCheckpoint> = Vec::new();
 
         for idx in prefix_end..chunks.len() {
             let chunk_tokens = chunks[idx];
@@ -211,6 +229,22 @@ impl Qwen4MoeModel {
             }
             if is_last {
                 last_hidden = Some(hidden);
+            } else if running_tokens > 0
+                && (idx + 2 == chunks.len() || (idx + 3 == chunks.len() && running_tokens >= 4_096))
+            {
+                cache.materialize(backend)?;
+                if let Some(ms) = mtp_state.as_ref() {
+                    ms.materialize(backend)?;
+                }
+                if let Some(ring) = dflash_ring.as_ref() {
+                    ring.materialize(backend)?;
+                }
+                mid_checkpoints.push(ServingMidCheckpoint {
+                    token_len: running_tokens,
+                    snap: cache.snapshot_hot(),
+                    mtp_snap: mtp_state.as_ref().map(HotMtpState::snapshot),
+                    dflash_snap: dflash_ring.as_ref().map(DFlashKvRing::snapshot),
+                });
             }
         }
         cache.materialize(backend)?;
@@ -234,6 +268,7 @@ impl Qwen4MoeModel {
             cache,
             mtp_state,
             dflash_ring,
+            mid_checkpoints,
             report,
             hydrated,
             recorded_chunks,
@@ -249,6 +284,7 @@ impl Qwen4MoeModel {
         cache: Qwen4Cache,
         mut mtp_state: Option<HotMtpState>,
         dflash_ring: Option<DFlashKvRing>,
+        mid_checkpoints: Vec<ServingMidCheckpoint>,
         report: HypicPrefillReport,
         ssd_hydrated_chunks: usize,
         ssd_recorded_chunks: usize,
@@ -275,6 +311,7 @@ impl Qwen4MoeModel {
             cache,
             mtp_state,
             dflash_ring,
+            mid_checkpoints,
             report,
             ssd_hydrated_chunks,
             ssd_recorded_chunks,

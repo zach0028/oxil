@@ -619,29 +619,13 @@ impl LinearWeights {
                     && mode == "affine"
                     && let [1, seq_len, k] = x.shape().as_slice()
                     && *k > 0
+                    && *seq_len == 2
+                    && k % 512 == 0
+                    && *group_size == 64
+                    && *bits == 6
+                    && self.out_rows().is_multiple_of(8)
                 {
-                    if *seq_len == 2
-                        && k % 512 == 0
-                        && *group_size == 64
-                        && *bits == 6
-                        && self.out_rows().is_multiple_of(8)
-                    {
-                        return Ok(backend.qmv_q6_l2(x, weight, scales, b)?);
-                    }
-                    if (3..=8).contains(seq_len)
-                        && k % 256 == 0
-                        && matches!(*bits, 2 | 3 | 4 | 5 | 6 | 8)
-                        && matches!(*group_size, 32 | 64 | 128)
-                    {
-                        return Ok(backend.qmv_small_batch(
-                            x,
-                            weight,
-                            scales,
-                            b,
-                            *group_size,
-                            *bits,
-                        )?);
-                    }
+                    return Ok(backend.qmv_q6_l2(x, weight, scales, b)?);
                 }
                 let q = QuantArgs {
                     group_size: *group_size,
@@ -691,6 +675,38 @@ impl LinearWeights {
                     outs.push(part.forward_qmm(backend, x)?);
                 }
                 Ok(backend.concat_many(&outs, -1)?)
+            }
+        }
+    }
+
+    /// Registers backing GPU weight tensors into OXIL's detached `MTLResidencySet` heartbeat.
+    pub(crate) fn register_resident(&self, backend: &MlxBackend) {
+        match self {
+            Self::Dense(w) => backend.register_resident_weight(w),
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                ..
+            } => {
+                backend.register_resident_weight(weight);
+                backend.register_resident_weight(scales);
+                if let Some(b) = biases.as_ref() {
+                    backend.register_resident_weight(b);
+                }
+            }
+            Self::Trellis(t) => {
+                backend.register_resident_weight(&t.words);
+                backend.register_resident_weight(&t.rscale);
+            }
+            Self::Plain8(p) => {
+                backend.register_resident_weight(&p.q);
+                backend.register_resident_weight(&p.rscale);
+            }
+            Self::ConcatRows(parts) => {
+                for part in parts {
+                    part.register_resident(backend);
+                }
             }
         }
     }

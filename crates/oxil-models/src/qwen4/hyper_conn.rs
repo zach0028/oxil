@@ -272,6 +272,11 @@ impl GatedResidual {
         }))
     }
 
+    pub(super) fn register_resident(&self, backend: &MlxBackend) {
+        self.down_proj.register_resident(backend);
+        self.input_mix_weight_up.register_resident(backend);
+    }
+
     pub(super) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {
         self.down_proj.collect_trellis_signatures(out);
         self.input_mix_weight_up.collect_trellis_signatures(out);

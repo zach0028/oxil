@@ -31,11 +31,11 @@ const MTP_REPROBE_MAX_INTERVAL: usize = 192;
 pub(super) const MAX_DEFERRED_MTP_TOKENS: usize = 1_024;
 /// Max deferred tap tokens queued before a single batched `DFlashKvRing` catch-up flush.
 pub(super) const MAX_DEFERRED_DFLASH_TOKENS: usize = 512;
-/// Default `DFlash2 / MTP` step-latency ratio before `MTP` has been observed (`~52ms / ~26ms`).
-const DEFAULT_STEP_TIME_RATIO: f64 = 2.0;
+/// Default `DFlash2 / MTP` step-latency ratio before `MTP` has been observed (`~38ms / ~24ms`).
+const DEFAULT_STEP_TIME_RATIO: f64 = 1.55;
 /// Relative margin below `MTP` expected tok/s before switching `DFlash2 -> MTP` (prose / code).
-const SWITCH_TO_MTP_RATIO: f64 = 0.90;
-const SWITCH_TO_MTP_CODE_RATIO: f64 = 0.80;
+const SWITCH_TO_MTP_RATIO: f64 = 0.88;
+const SWITCH_TO_MTP_CODE_RATIO: f64 = 0.78;
 
 #[inline]
 const fn is_code_fence(id: u32) -> bool {
@@ -68,11 +68,11 @@ pub(super) struct AdaptivePolicy {
 impl AdaptivePolicy {
     pub(super) fn new(first_tok: TokenId, _prompt_len: usize, stochastic: bool) -> Self {
         let mtp_ema_al = if stochastic { 1.70 } else { 1.85 };
-        Self::with_fallback(first_tok, mtp_ema_al, DEFAULT_STEP_TIME_RATIO, (1.4, 2.6))
+        Self::with_fallback(first_tok, mtp_ema_al, DEFAULT_STEP_TIME_RATIO, (1.10, 2.30))
     }
 
     pub(super) fn new_l1_fallback(first_tok: TokenId) -> Self {
-        Self::with_fallback(first_tok, 1.0, 2.75, (1.8, 4.0))
+        Self::with_fallback(first_tok, 1.0, 2.30, (1.5, 3.5))
     }
 
     fn with_fallback(

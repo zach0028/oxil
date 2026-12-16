@@ -1,0 +1,364 @@
+//! 100% lossless adaptive 2-branch speculative verification tree (`L <= 8`) for `DFlash2`.
+//!
+//! Uses `DFlash2`'s `16 x 16` bilinear `CandidateSelector` lattice (already computed on GPU at
+//! zero extra draft cost!) to decide whether to verify a pure linear `7`-proposal chain or
+//! allocate `1..=3` of the `7` proposal slots to the highest-expected-value alternate branch
+//! forked at depth `f in 0..3`. Stays strictly inside `L <= 8` so MoE, HC, GDN, QSA, and `lm_head`
+//! pay zero extra weight reads or kernel launches.
+
+use std::sync::OnceLock;
+
+use oxil_backend::{MlxBackend, Tensor, TokenId};
+
+use crate::ModelError;
+use crate::qwen4::dflash_conv::to_i32;
+
+/// Returns `true` unless the user disables adaptive 2-branch tree verification via `OXIL_NO_SPEC_TREE=1`.
+#[must_use]
+pub(super) fn spec_tree_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("OXIL_NO_SPEC_TREE").as_deref(),
+            Ok("1" | "true" | "TRUE")
+        )
+    })
+}
+
+/// Extracts `[1, commit_indices.len(), width]` rows in chronological winning-path order from `t`.
+pub(super) fn gather_tree_seq_3d(
+    backend: &MlxBackend,
+    t: &Tensor,
+    plan: &SpecTreePlan,
+    commit_indices: &[usize],
+    width: i32,
+) -> Result<Tensor, ModelError> {
+    let keep = commit_indices.len();
+    let used_alt = plan.has_fork()
+        && keep > plan.fork_idx + 1
+        && commit_indices[plan.fork_idx + 1] == plan.trunk_len;
+    if !used_alt {
+        return Ok(backend.slice(t, &[0, 0, 0], &[1, to_i32(keep)?, width])?);
+    }
+    let alt_keep = keep - (plan.fork_idx + 1);
+    let a = backend.slice(t, &[0, 0, 0], &[1, to_i32(plan.fork_idx + 1)?, width])?;
+    let b = backend.slice(
+        t,
+        &[0, to_i32(plan.trunk_len)?, 0],
+        &[1, to_i32(plan.trunk_len + alt_keep)?, width],
+    )?;
+    Ok(backend.concat2(&a, &b, 1)?)
+}
+
+/// Depth-decay factor calibrating DFlash2's raw softmax confidence against empirical acceptance.
+const DEPTH_DISCOUNT: f32 = 0.90;
+/// Minimum conditional probability of the #2 candidate at fork depth `f` to consider branching.
+const MIN_ALT_ROOT_PROB: f32 = 0.14;
+/// Minimum expected-token gain (`E[tree] - E[linear]`) required before replacing linear tail slots.
+const MIN_EXPECTED_GAIN: f32 = 0.06;
+
+/// Flat 2-branch speculative verification plan (`1 <= trunk_len <= tokens.len() <= 8`).
+///
+/// - Trunk occupies indices `0 .. trunk_len` (`tokens[0]` is the verified anchor `cur_tok`).
+/// - When `trunk_len < tokens.len()`, alt branch occupies `trunk_len .. tokens.len()` and forks
+///   directly after `tokens[fork_idx]` (`0 <= fork_idx < trunk_len`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SpecTreePlan {
+    pub(super) tokens: Vec<TokenId>,
+    pub(super) trunk_len: usize,
+    pub(super) fork_idx: usize,
+}
+
+impl SpecTreePlan {
+    /// Creates a standard pure-linear verification batch (`has_fork() == false`).
+    #[must_use]
+    pub(super) fn linear(tokens: Vec<TokenId>) -> Self {
+        let trunk_len = tokens.len();
+        Self {
+            tokens,
+            trunk_len,
+            fork_idx: 0,
+        }
+    }
+
+    /// Returns `true` when an alternate branch is present (`trunk_len < tokens.len()`).
+    #[must_use]
+    pub(super) fn has_fork(&self) -> bool {
+        self.trunk_len < self.tokens.len()
+    }
+}
+
+/// Outcome of 100% lossless greedy verification over a [`SpecTreePlan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TreeVerifyOutcome {
+    /// Winning node indices in chronological order (`node_indices[0] == 0`, len `keep >= 1`).
+    pub(super) node_indices: Vec<usize>,
+    /// Accepted draft tokens (`node_indices.len() - 1`), excluding anchor `tokens[0]`.
+    pub(super) accepted_tokens: Vec<TokenId>,
+    /// Final bonus or correction token predicted from the last accepted node.
+    pub(super) bonus_or_fix: TokenId,
+    /// `true` iff at least one node from `trunk_len..` was accepted.
+    pub(super) used_alt: bool,
+}
+
+/// Evaluates `DFlash2`'s `CandidateSelector` unary + pairwise transition matrix and selects the
+/// `L <= 1 + max_props` (`<= 8`) 2-branch greedy tree maximizing expected accepted tokens.
+#[must_use]
+pub(super) fn build_best_greedy_tree(
+    anchor: TokenId,
+    cand_ids: &[Vec<u32>],
+    unary_logits: &[Vec<f32>],
+    pair_scores: &[f32],
+    max_props: usize,
+) -> SpecTreePlan {
+    let slots = cand_ids.len().min(max_props);
+    let k = cand_ids.first().map_or(0, Vec::len);
+    if slots == 0 || k == 0 {
+        return SpecTreePlan::linear(vec![anchor]);
+    }
+
+    // 1. Walk primary greedy trunk and record per-slot row probabilities & #2 fork candidates.
+    let mut trunk_toks = Vec::with_capacity(slots);
+    let mut trunk_cum = Vec::with_capacity(slots);
+    let mut alt_seeds: Vec<Option<(usize, f32)>> = Vec::with_capacity(slots);
+    let mut prev_idx = 0usize;
+    let mut cum = 1.0_f32;
+    let mut row_scores = vec![0.0_f32; k];
+    let mut row_probs = vec![0.0_f32; k];
+
+    for s in 0..slots {
+        let row_base = (s * k + prev_idx) * k;
+        let mut best = 0usize;
+        for c in 0..k {
+            let sc = unary_logits[s][c] + pair_scores[row_base + c];
+            row_scores[c] = sc;
+            if sc > row_scores[best] {
+                best = c;
+            }
+        }
+        softmax_into(&row_scores, &mut row_probs);
+        let second = (0..k)
+            .filter(|&c| c != best)
+            .max_by(|&a, &b| row_scores[a].total_cmp(&row_scores[b]));
+        let seed = second
+            .filter(|&c| row_probs[c] >= MIN_ALT_ROOT_PROB)
+            .map(|c| (c, cum * DEPTH_DISCOUNT * row_probs[c]));
+        alt_seeds.push(seed);
+
+        cum *= DEPTH_DISCOUNT * row_probs[best];
+        trunk_toks.push(TokenId(cand_ids[s][best]));
+        trunk_cum.push(cum);
+        prev_idx = best;
+    }
+
+    let e_linear: f32 = trunk_cum.iter().sum();
+    let mut best_gain = MIN_EXPECTED_GAIN;
+    let mut best_fork: Option<(usize, usize, Vec<TokenId>)> = None;
+
+    // 2. Evaluate candidate forks at depths `f in 0..min(3, slots - 1)`.
+    let max_fork_depth = slots.saturating_sub(1).min(3);
+    for (f, seed_opt) in alt_seeds.iter().enumerate().take(max_fork_depth) {
+        let Some(&(alt_c0, alt_cum0)) = seed_opt.as_ref() else {
+            continue;
+        };
+        let max_alt = slots - (f + 1);
+        if max_alt == 0 {
+            continue;
+        }
+        let mut alt_toks = Vec::with_capacity(max_alt);
+        let mut alt_cum = Vec::with_capacity(max_alt);
+        alt_toks.push(TokenId(cand_ids[f][alt_c0]));
+        alt_cum.push(alt_cum0);
+
+        let mut alt_prev = alt_c0;
+        let mut a_cum = alt_cum0;
+        for step in 1..max_alt {
+            let s = f + step;
+            let row_base = (s * k + alt_prev) * k;
+            let mut best = 0usize;
+            for c in 0..k {
+                let sc = unary_logits[s][c] + pair_scores[row_base + c];
+                row_scores[c] = sc;
+                if sc > row_scores[best] {
+                    best = c;
+                }
+            }
+            softmax_into(&row_scores, &mut row_probs);
+            a_cum *= DEPTH_DISCOUNT * row_probs[best];
+            alt_toks.push(TokenId(cand_ids[s][best]));
+            alt_cum.push(a_cum);
+            alt_prev = best;
+        }
+
+        // Sweep how many tail trunk slots to reallocate to this alt branch (`total = slots`).
+        for alt_n in 1..=max_alt {
+            let trunk_n = slots - alt_n;
+            if trunk_n <= f {
+                break;
+            }
+            let e_trunk: f32 = trunk_cum[..trunk_n].iter().sum();
+            let e_alt: f32 = alt_cum[..alt_n].iter().sum();
+            let gain = (e_trunk + e_alt) - e_linear;
+            if gain > best_gain {
+                best_gain = gain;
+                best_fork = Some((f, trunk_n, alt_toks[..alt_n].to_vec()));
+            }
+        }
+    }
+
+    if let Some((fork_idx, trunk_props, alt_toks)) = best_fork {
+        let mut tokens = Vec::with_capacity(1 + trunk_props + alt_toks.len());
+        tokens.push(anchor);
+        tokens.extend_from_slice(&trunk_toks[..trunk_props]);
+        tokens.extend_from_slice(&alt_toks);
+        SpecTreePlan {
+            tokens,
+            trunk_len: 1 + trunk_props,
+            fork_idx,
+        }
+    } else {
+        let mut tokens = Vec::with_capacity(1 + slots);
+        tokens.push(anchor);
+        tokens.extend_from_slice(&trunk_toks);
+        SpecTreePlan::linear(tokens)
+    }
+}
+
+/// Losslessly verifies `plan` against target greedy `argmax` predictions at each tree node.
+pub(super) fn verify_greedy_tree(
+    plan: &SpecTreePlan,
+    target_argmax: &[i32],
+) -> Result<TreeVerifyOutcome, ModelError> {
+    if plan.tokens.is_empty() || target_argmax.len() < plan.tokens.len() {
+        return Err(ModelError::InvalidShape(format!(
+            "tree verify length mismatch: tokens={}, argmax={}",
+            plan.tokens.len(),
+            target_argmax.len()
+        )));
+    }
+    let to_tok = |raw: i32| -> Result<TokenId, ModelError> {
+        u32::try_from(raw)
+            .map(TokenId)
+            .map_err(|_| ModelError::InvalidShape("negative target argmax id".into()))
+    };
+
+    let mut node_indices = Vec::with_capacity(plan.tokens.len());
+    let mut accepted_tokens = Vec::with_capacity(plan.tokens.len().saturating_sub(1));
+    node_indices.push(0);
+
+    let mut i = 0usize;
+    loop {
+        let pred = to_tok(target_argmax[i])?;
+        if i + 1 < plan.trunk_len && plan.tokens[i + 1] == pred {
+            i += 1;
+            node_indices.push(i);
+            accepted_tokens.push(pred);
+            continue;
+        }
+        if plan.has_fork() && i == plan.fork_idx && plan.tokens[plan.trunk_len] == pred {
+            // Alt branch rescue! Walk the alt chain starting at `plan.trunk_len`.
+            let mut j = plan.trunk_len;
+            node_indices.push(j);
+            accepted_tokens.push(pred);
+            loop {
+                let alt_pred = to_tok(target_argmax[j])?;
+                if j + 1 < plan.tokens.len() && plan.tokens[j + 1] == alt_pred {
+                    j += 1;
+                    node_indices.push(j);
+                    accepted_tokens.push(alt_pred);
+                } else {
+                    return Ok(TreeVerifyOutcome {
+                        node_indices,
+                        accepted_tokens,
+                        bonus_or_fix: alt_pred,
+                        used_alt: true,
+                    });
+                }
+            }
+        }
+        return Ok(TreeVerifyOutcome {
+            node_indices,
+            accepted_tokens,
+            bonus_or_fix: pred,
+            used_alt: false,
+        });
+    }
+}
+
+fn softmax_into(scores: &[f32], probs: &mut [f32]) {
+    let max_v = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0_f32;
+    for (p, &s) in probs.iter_mut().zip(scores) {
+        let e = (s - max_v).exp();
+        *p = e;
+        sum += e;
+    }
+    let inv = if sum > 0.0 { 1.0 / sum } else { 1.0 };
+    for p in probs.iter_mut() {
+        *p *= inv;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confident_lattice_stays_pure_linear_and_split_root_forks_cleanly() {
+        let k = 2;
+        let slots = 7;
+        let cand_ids: Vec<Vec<u32>> = (0_u32..7_u32)
+            .map(|s| vec![10 + s * 2, 11 + s * 2])
+            .collect();
+        let pair = vec![0.0_f32; slots * k * k];
+
+        // Confident chain: #1 beats #2 by +5 logits at every slot -> pure linear (8 tokens).
+        let confident_unary = vec![vec![5.0_f32, 0.0]; slots];
+        let plan_lin = build_best_greedy_tree(TokenId(1), &cand_ids, &confident_unary, &pair, 7);
+        assert!(!plan_lin.has_fork());
+        assert_eq!(plan_lin.tokens.len(), 8);
+        assert_eq!(plan_lin.trunk_len, 8);
+
+        // Split root: slot 0 is 50/50 while downstream slots are confident -> forks at root 0!
+        let mut split_unary = vec![vec![4.0_f32, 0.0]; slots];
+        split_unary[0] = vec![2.0, 1.9];
+        let plan_tree = build_best_greedy_tree(TokenId(1), &cand_ids, &split_unary, &pair, 7);
+        assert!(plan_tree.has_fork());
+        assert_eq!(plan_tree.tokens.len(), 8);
+        assert_eq!(plan_tree.fork_idx, 0);
+        assert!(plan_tree.trunk_len >= 4 && plan_tree.trunk_len <= 6);
+        assert_eq!(plan_tree.tokens[plan_tree.trunk_len], TokenId(11));
+    }
+
+    #[test]
+    fn verify_greedy_tree_rescues_alt_branch_and_handles_trunk_match() {
+        // Trunk: [1, 10, 12, 14, 16] (len 5), Alt forked at 0: [11, 20, 22] (indices 5, 6, 7).
+        let plan = SpecTreePlan {
+            tokens: [1, 10, 12, 14, 16, 11, 20, 22]
+                .into_iter()
+                .map(TokenId)
+                .collect(),
+            trunk_len: 5,
+            fork_idx: 0,
+        };
+        // Case 1: Target rejects trunk[1]=10 and picks alt[0]=11, then 20, then bonus 99!
+        let out_alt = verify_greedy_tree(&plan, &[11, 0, 0, 0, 0, 20, 99, 0]);
+        assert!(out_alt.is_ok());
+        if let Ok(out_alt) = out_alt {
+            assert!(out_alt.used_alt);
+            assert_eq!(out_alt.node_indices, vec![0, 5, 6]);
+            assert_eq!(out_alt.accepted_tokens, vec![TokenId(11), TokenId(20)]);
+            assert_eq!(out_alt.bonus_or_fix, TokenId(99));
+        }
+
+        // Case 2: Target accepts trunk[1]=10, trunk[2]=12, then diverges to 77.
+        let out_trunk = verify_greedy_tree(&plan, &[10, 12, 77, 0, 0, 0, 0, 0]);
+        assert!(out_trunk.is_ok());
+        if let Ok(out_trunk) = out_trunk {
+            assert!(!out_trunk.used_alt);
+            assert_eq!(out_trunk.node_indices, vec![0, 1, 2]);
+            assert_eq!(out_trunk.accepted_tokens, vec![TokenId(10), TokenId(12)]);
+            assert_eq!(out_trunk.bonus_or_fix, TokenId(77));
+        }
+    }
+}

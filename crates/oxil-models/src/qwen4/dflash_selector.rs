@@ -5,6 +5,7 @@ use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TensorShape, TokenId};
 use crate::ModelError;
 use crate::qwen4::dflash_config::DFlashConfig;
 use crate::qwen4::dflash_conv::to_i32;
+use crate::qwen4::spec_tree::{SpecTreePlan, build_best_greedy_tree};
 use crate::weights::{LinearWeights, WeightStore};
 
 /// Selected draft path and per-slot proposal distribution (for lossless stochastic verification).
@@ -16,6 +17,8 @@ pub(super) struct SelectedDraftPath {
     pub(super) candidate_ids: Vec<Vec<u32>>,
     /// Proposal probability distribution over `candidate_ids[slot]` (`one-hot` in greedy mode).
     pub(super) q_rows: Vec<Vec<f32>>,
+    /// Optional 100% lossless adaptive 2-branch greedy verification tree (`L <= 8`).
+    pub(super) greedy_tree: Option<SpecTreePlan>,
 }
 
 /// Low-rank bilinear `CandidateSelector` walking a coherent continuation path across block slots.
@@ -65,6 +68,8 @@ impl CandidateSelector {
         anchor: TokenId,
         temperature: f32,
         uniforms: &[f32],
+        vocab_prefix: i32,
+        vocab_tail_start: i32,
     ) -> Result<SelectedDraftPath, ModelError> {
         let slots = hs.shape().get(1).copied().unwrap_or(0);
         let vocab = logits.shape().get(2).copied().unwrap_or(0);
@@ -89,6 +94,8 @@ impl CandidateSelector {
                 anchor_i32,
                 self.output_multiplier,
                 self.softcap.unwrap_or(0.0),
+                vocab_prefix,
+                vocab_tail_start,
             )?;
             let mut ev = backend.eval_batch();
             ev.push(&ids_t);
@@ -116,6 +123,7 @@ impl CandidateSelector {
                 unary_logits.push(row_u);
             }
             return Ok(walk_lattice(
+                anchor,
                 &cand_ids,
                 &unary_logits,
                 &pair_scores,
@@ -134,9 +142,11 @@ impl CandidateSelector {
         ev.eval()?;
         let flat_ids = raw_idx.to_vec_i64()?;
         let flat_vals = raw_vals.to_vec_f32()?;
-        let (cand_ids, unary_logits) = self.sort_unary_topk(slots, &flat_ids, &flat_vals)?;
+        let (cand_ids, unary_logits) =
+            self.sort_unary_topk(slots, &flat_ids, &flat_vals, vocab_prefix, vocab_tail_start)?;
         let pair_scores = self.compute_pair_scores_fallback(backend, hs, anchor, &cand_ids)?;
         Ok(walk_lattice(
+            anchor,
             &cand_ids,
             &unary_logits,
             &pair_scores,
@@ -151,16 +161,25 @@ impl CandidateSelector {
         slots: usize,
         flat_ids: &[i64],
         flat_vals: &[f32],
+        vocab_prefix: i32,
+        vocab_tail_start: i32,
     ) -> Result<(Vec<Vec<u32>>, Vec<Vec<f32>>), ModelError> {
         let k = self.top_k;
+        let pre_u32 = u32::try_from(vocab_prefix.max(0)).unwrap_or(0);
+        let tail_u32 = u32::try_from(vocab_tail_start.max(0)).unwrap_or(0);
         let mut cand_ids = Vec::with_capacity(slots);
         let mut unary_logits = Vec::with_capacity(slots);
         for s in 0..slots {
             let mut pairs: Vec<(u32, f32)> = Vec::with_capacity(k);
             for c in 0..k {
                 let idx = s * k + c;
-                let id = u32::try_from(flat_ids[idx])
+                let raw_id = u32::try_from(flat_ids[idx])
                     .map_err(|_| ModelError::InvalidShape("negative candidate token id".into()))?;
+                let id = if pre_u32 > 0 && raw_id >= pre_u32 {
+                    tail_u32.saturating_add(raw_id - pre_u32)
+                } else {
+                    raw_id
+                };
                 let mut v = flat_vals[idx] * self.output_multiplier;
                 if let Some(cap) = self.softcap {
                     v = (v / cap).tanh() * cap;
@@ -220,6 +239,7 @@ impl CandidateSelector {
 }
 
 fn walk_lattice(
+    anchor: TokenId,
     cand_ids: &[Vec<u32>],
     unary_logits: &[Vec<f32>],
     pair_scores: &[f32],
@@ -289,10 +309,14 @@ fn walk_lattice(
         prev_idx = chosen;
     }
 
+    let greedy_tree =
+        greedy.then(|| build_best_greedy_tree(anchor, cand_ids, unary_logits, pair_scores, slots));
+
     SelectedDraftPath {
         tokens,
         candidate_ids: cand_ids.to_vec(),
         q_rows,
+        greedy_tree,
     }
 }
 
@@ -305,7 +329,7 @@ mod tests {
         let cand_ids = vec![vec![10, 20], vec![30, 40]];
         let unary = vec![vec![5.0, 4.0], vec![5.0, 4.5]];
         let pair = vec![0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0];
-        let path = walk_lattice(&cand_ids, &unary, &pair, 0.0, &[]);
+        let path = walk_lattice(TokenId(1), &cand_ids, &unary, &pair, 0.0, &[]);
         assert_eq!(path.tokens, vec![TokenId(20), TokenId(40)]);
         assert_eq!(path.q_rows, vec![vec![0.0, 1.0], vec![0.0, 1.0]]);
     }

@@ -33,8 +33,10 @@ mod multimodal;
 mod ple;
 mod ple_backing;
 mod ple_config;
+mod prompt_lookup;
 mod qsa_indexer;
 mod serving;
+mod spec_tree;
 mod spec_verify;
 mod vision;
 mod vision_mode;
@@ -307,8 +309,24 @@ impl Qwen4MoeModel {
             vision_mode,
             vision_tokens: model_cfg.vision_tokens,
         };
+        model.register_resident_weights(&backend);
         model.warmup_quest_shaders(&backend)?;
         Ok((model, mtp))
+    }
+
+    fn register_resident_weights(&self, backend: &MlxBackend) {
+        for layer in &self.layers {
+            layer.attn_hc.register_resident(backend);
+            match &layer.attn_branch {
+                AttentionBranch::Gdn(gdn) => gdn.register_resident(backend),
+                AttentionBranch::Full(fa) => fa.register_resident(backend),
+            }
+            layer.mlp_hc.register_resident(backend);
+            layer.mlp.register_resident(backend);
+        }
+        self.hyper_connection_mixer.register_resident(backend);
+        self.lm_head.register_resident(backend);
+        backend.touch_residency();
     }
 
     /// Returns `true` when at least one PLE layer streams rows via zero-copy `mmap`.
@@ -493,6 +511,14 @@ fn join_prefix(root: &str, suffix: &str) -> String {
         suffix.to_owned()
     } else {
         format!("{root}.{suffix}")
+    }
+}
+
+impl Drop for Qwen4MoeModel {
+    fn drop(&mut self) {
+        if let Ok(backend) = MlxBackend::new() {
+            backend.clear_residency();
+        }
     }
 }
 

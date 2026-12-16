@@ -388,6 +388,33 @@ impl GatedDeltaNetLayer {
         self.out_proj.forward(backend, &flat)
     }
 
+    pub(super) fn finalize_output_fused(
+        &self,
+        backend: &MlxBackend,
+        recurrence_out: &Tensor,
+        fused: &Tensor,
+        z_offset: i32,
+        batch: i32,
+        seq_len: i32,
+    ) -> Result<Tensor, ModelError> {
+        let value_dim = to_i32(self.num_v_heads * self.head_v_dim)?;
+        let normed = backend.rms_norm_gated_fused_metal(
+            recurrence_out,
+            &self.norm_weight,
+            fused,
+            z_offset,
+            self.eps,
+            self.use_sigmoid_gate,
+        )?;
+        let flat = backend.reshape(&normed, &[batch, seq_len, value_dim])?;
+        self.out_proj.forward(backend, &flat)
+    }
+
+    pub(super) fn register_resident(&self, backend: &MlxBackend) {
+        self.in_proj_all.register_resident(backend);
+        self.out_proj.register_resident(backend);
+    }
+
     pub(super) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {
         self.in_proj_all.collect_trellis_signatures(out);
         self.out_proj.collect_trellis_signatures(out);
