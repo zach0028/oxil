@@ -4,6 +4,8 @@ mod ffi;
 
 pub use ffi::raw::{
     DFlashConvDesc, DFlashLayerDesc, DFlashLinearDesc, DFlashPlanDesc, DFlashStepOut,
+    Qwen4CommitOut, Qwen4GdnDesc, Qwen4HcDesc, Qwen4LayerCacheDesc, Qwen4LayerDesc, Qwen4MoeDesc,
+    Qwen4PlanDesc, Qwen4PleDesc, Qwen4QsaDesc, Qwen4StepOut,
 };
 
 use thiserror::Error;
@@ -127,6 +129,12 @@ pub fn probe_caps() -> MetalCaps {
 #[must_use]
 pub fn selftest() -> bool {
     ffi::raw::oxil_metal_selftest()
+}
+
+/// Compiles every direct `Qwen4` Metal pipeline (`BF16` and `F16`) and flushes the binary archive.
+#[must_use]
+pub fn qwen4_selftest() -> bool {
+    ffi::raw::oxil_metal_qwen4_selftest()
 }
 
 /// Registers an externally pinned `MTLBuffer` (or its parent `MTLHeap`) in the weight residency set.
@@ -271,6 +279,70 @@ pub fn dflash_step(
     )?)
 }
 
+/// Executes a full direct Metal 3/4 `Qwen4-35B-A3B` decode/verify step (`1 <= L <= 8`, linear or
+/// 2-branch speculative tree) using 2-CB Early-Kick (`CB_0` = Embed + Layers `0..3`, `CB_1` =
+/// Layers `4..39` + Final HC + fused `lm_head + tile-argmax`).
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+pub fn qwen4_forward_step(
+    plan: &Qwen4PlanDesc,
+    caches: &[Qwen4LayerCacheDesc],
+    tok_ids: &[u32],
+    trunk_len: u32,
+    fork_idx: u32,
+    ple_emb: Option<(RawBuf, bool)>,
+    tap_layers: &[u32],
+    tap_mode: u32,
+    logits_out: Option<RawBuf>,
+    oracle_out: Option<RawBuf>,
+    in_place_commit: bool,
+    prefer_metal4: bool,
+) -> Result<Qwen4StepOut, MetalError> {
+    let (pe_b, pe_o, pe_f16) = ple_emb.map_or((0, 0, false), |(r, f)| (r.mtl_buf, r.offset, f));
+    let (lg_b, lg_o) = logits_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
+    let (or_b, or_o) = oracle_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
+    Ok(ffi::raw::oxil_metal_qwen4_forward_step(
+        plan,
+        caches,
+        tok_ids,
+        trunk_len,
+        fork_idx,
+        pe_b,
+        pe_o,
+        pe_f16,
+        tap_layers,
+        tap_mode,
+        lg_b,
+        lg_o,
+        or_b,
+        or_o,
+        in_place_commit,
+        prefer_metal4,
+    )?)
+}
+
+/// Commits the winning speculative path `commit_indices` across all 30 GDN + 1 PLE + 10 QSA
+/// layers (plus optional alt-branch tap gather) in ONE Metal 3/4 Command Buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4_commit_step(
+    plan: &Qwen4PlanDesc,
+    caches: &[Qwen4LayerCacheDesc],
+    commit_indices: &[u32],
+    trunk_len: u32,
+    fork_idx: u32,
+    expected_snap_gen: u64,
+    prefer_metal4: bool,
+) -> Result<Qwen4CommitOut, MetalError> {
+    Ok(ffi::raw::oxil_metal_qwen4_commit_step(
+        plan,
+        caches,
+        commit_indices,
+        trunk_len,
+        fork_idx,
+        expected_snap_gen,
+        prefer_metal4,
+    )?)
+}
+
 /// Benchmarks a pure-Metal affine QGEMM shape `(M, N, K, bits, gs)` in isolation (`zero MLX`).
 /// `variant`: `0` = `sram_f32`/`qmv_l12`, `1` = `mma_wk4`, `2` = fused `lm_head + tile_argmax`.
 #[allow(clippy::too_many_arguments)]
@@ -337,6 +409,10 @@ mod tests {
             caps.binary_archive_active,
         );
         assert!(selftest(), "oxil-metal core pipeline selftest failed");
+        assert!(
+            qwen4_selftest(),
+            "oxil-metal qwen4 pipeline selftest failed"
+        );
 
         // 1. Strict numerical parity vs CPU FP32 reference (with 500x outliers!) across M3 & M4.
         for &use_m4 in if caps.has_metal4_queue {
@@ -391,6 +467,14 @@ mod tests {
                 64u32,
             ),
             (
+                "lm_head         Q4 L=8",
+                8u32,
+                151_936_u32,
+                2048u32,
+                4u32,
+                64u32,
+            ),
+            (
                 "lm_head         Q8 L=8",
                 8u32,
                 248_320_u32,
@@ -402,6 +486,22 @@ mod tests {
                 "GDN in_proj_all Q4 L=1",
                 1u32,
                 12352u32,
+                2048u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "GDN out_proj    Q4 L=1",
+                1u32,
+                2048u32,
+                4096u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "lm_head         Q4 L=1",
+                1u32,
+                151_936_u32,
                 2048u32,
                 4u32,
                 64u32,

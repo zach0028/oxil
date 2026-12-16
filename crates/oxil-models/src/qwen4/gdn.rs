@@ -31,14 +31,14 @@ pub struct GatedDeltaNetLayer {
     pub(super) head_v_dim: usize,
     pub(super) conv_kernel_size: usize,
     eps: f32,
-    use_sigmoid_gate: bool,
+    pub(super) use_sigmoid_gate: bool,
     /// Fused `[in_proj_qkv ; in_proj_z ; in_proj_b ; in_proj_a]` (`[12352, 2048]` Q8).
     pub(super) in_proj_all: LinearWeights,
     pub(super) conv1d_weight: Tensor,
     pub(super) a_log: Tensor,
     pub(super) dt_bias: Tensor,
-    norm_weight: Tensor,
-    out_proj: LinearWeights,
+    pub(super) norm_weight: Tensor,
+    pub(super) out_proj: LinearWeights,
 }
 
 impl GatedDeltaNetLayer {

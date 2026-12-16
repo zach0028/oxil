@@ -26,13 +26,13 @@ pub(super) struct PleVerifySnap {
 
 /// Sharded n-gram Per-Layer Embedding block attached to `ple_layer_ids`.
 pub struct PleLayer {
-    hidden_size: usize,
-    hc_count: usize,
-    ple_embed_dim: usize,
-    ngram_size: usize,
+    pub(super) hidden_size: usize,
+    pub(super) hc_count: usize,
+    pub(super) ple_embed_dim: usize,
+    pub(super) ngram_size: usize,
     heads_per_ngram: usize,
-    conv_dilation: usize,
-    short_conv_state_len: usize,
+    pub(super) conv_dilation: usize,
+    pub(super) short_conv_state_len: usize,
     eos_token_id: i64,
     eps: f32,
     layer_multipliers: Vec<i64>,
@@ -40,11 +40,11 @@ pub struct PleLayer {
     head_offsets: Vec<i64>,
     backing: PleBacking,
     /// Fused `[key_proj (hc*H) ; value_proj (H)]` Q8 projection.
-    kv_proj: LinearWeights,
-    norm_key: Tensor,
-    norm_query: Tensor,
-    norm_conv: Tensor,
-    conv1d_weight: Tensor,
+    pub(super) kv_proj: LinearWeights,
+    pub(super) norm_key: Tensor,
+    pub(super) norm_query: Tensor,
+    pub(super) norm_conv: Tensor,
+    pub(super) conv1d_weight: Tensor,
 }
 
 impl PleLayer {
@@ -417,6 +417,50 @@ impl PleLayer {
             }
         }
         out
+    }
+
+    /// Looks up PLE n-gram embeddings for direct Metal execution WITHOUT mutating
+    /// `cache.ple_token_history` (compatible with both `--ple-offload mmap` and `ram`).
+    pub(super) fn lookup_embeddings_for_direct(
+        &self,
+        backend: &MlxBackend,
+        tokens: &[TokenId],
+        trunk_len: usize,
+        fork_idx: usize,
+        cache: &GdnLayerCache,
+    ) -> Result<Tensor, ModelError> {
+        let mut tmp_cache = GdnLayerCache {
+            conv_state: None,
+            recurrent_state: None,
+            ple_conv_state: None,
+            ple_token_history: cache.ple_token_history.clone(),
+        };
+        let ngram_ids = if trunk_len < tokens.len() {
+            self.compute_ngram_ids_tree(tokens, trunk_len, fork_idx, &mut tmp_cache)
+        } else {
+            self.compute_ngram_ids(tokens, &mut tmp_cache)
+        };
+        self.backing
+            .lookup(backend, &ngram_ids, tokens.len(), self.ple_embed_dim)
+    }
+
+    /// Commits `commit_indices` into `cache.ple_token_history` after direct Metal execution.
+    pub(super) fn advance_history_on_commit(
+        &self,
+        cache: &mut GdnLayerCache,
+        tokens: &[TokenId],
+        commit_indices: &[usize],
+    ) {
+        let ctx = self.ngram_size - 1;
+        let mut history = if cache.ple_token_history.len() == ctx {
+            cache.ple_token_history.clone()
+        } else {
+            vec![self.eos_token_id; ctx]
+        };
+        for &idx in commit_indices {
+            history.push(i64::from(tokens[idx].0));
+        }
+        cache.ple_token_history = history[history.len().saturating_sub(ctx)..].to_vec();
     }
 
     pub(super) fn collect_trellis_signatures(&self, out: &mut Vec<TrellisWarmupSig>) {

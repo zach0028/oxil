@@ -65,13 +65,16 @@ class HostHealthMonitor:
     def sample(self, tag: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
         swap_mb = self._read_swap_mb()
         health = self._read_health()
+        phys_gb = health.get("phys_gb")
+        if phys_gb is None and health.get("phys_footprint_bytes"):
+            phys_gb = round(health["phys_footprint_bytes"] / (1024**3), 2)
         entry = {
             "ts": round(time.time(), 2),
             "tag": tag,
             "swap_used_mb": round(swap_mb, 1),
             "swap_delta_mb": round(swap_mb - self.baseline_swap_mb, 1),
             "thermal": self._read_thermal(),
-            "phys_gb": health.get("phys_gb"),
+            "phys_gb": phys_gb,
             "kv_mode": health.get("kv_mode"),
             "ple_offload": health.get("ple_offload"),
             "gpu_tier": health.get("gpu_tier"),
@@ -113,8 +116,8 @@ def post_chat(
 
 def build_context_text(target_tokens: int, needle_a: str, needle_b: str) -> str:
     """Builds realistic unique-section technical text scaled to approximately `target_tokens`."""
-    # ~3.6 chars per token for mixed Rust/prose logs.
-    approx_chars = int(target_tokens * 3.55)
+    # Dense hex/timestamp telemetry archives tokenize at ~1.82 chars/token on Qwen4 BPE.
+    approx_chars = int(target_tokens * 1.82)
     chunks: list[str] = [
         "Below is an engineering telemetry archive. Read every section carefully.\n\n"
     ]
@@ -124,10 +127,10 @@ def build_context_text(target_tokens: int, needle_a: str, needle_b: str) -> str:
     inserted_b = False
     while total < approx_chars:
         if not inserted_a and total >= approx_chars * 0.23:
-            sec = f"### Record {idx} [CRITICAL]\nALPHA_LAUNCH_CODE = {needle_a}\n\n"
+            sec = f"### Record {idx} [METADATA]\nARCHIVE_BUILD_ID = {needle_a}\n\n"
             inserted_a = True
         elif not inserted_b and total >= approx_chars * 0.78:
-            sec = f"### Record {idx} [CRITICAL]\nOMEGA_VERIFY_TOKEN = {needle_b}\n\n"
+            sec = f"### Record {idx} [METADATA]\nARCHIVE_CHECKSUM_TAG = {needle_b}\n\n"
             inserted_b = True
         else:
             h = (idx * 2654435761) & 0xFFFFFFFF
@@ -140,9 +143,9 @@ def build_context_text(target_tokens: int, needle_a: str, needle_b: str) -> str:
         total += len(sec)
         idx += 1
     if not inserted_a:
-        chunks.append(f"ALPHA_LAUNCH_CODE = {needle_a}\n")
+        chunks.append(f"ARCHIVE_BUILD_ID = {needle_a}\n")
     if not inserted_b:
-        chunks.append(f"OMEGA_VERIFY_TOKEN = {needle_b}\n")
+        chunks.append(f"ARCHIVE_CHECKSUM_TAG = {needle_b}\n")
     return "".join(chunks)
 
 
@@ -154,15 +157,16 @@ def run_multicontext(
 ) -> dict[str, Any]:
     results = []
     for ctx in ctx_sizes:
-        needle_a = f"OXIL-ALPHA-{ctx}-7391"
-        needle_b = f"OXIL-OMEGA-{ctx}-4826"
+        needle_a = f"OXIL-BUILD-{ctx}-7391"
+        needle_b = f"OXIL-TAG-{ctx}-4826"
         doc = build_context_text(ctx, needle_a, needle_b)
         q1 = (
-            f"{doc}\nReply ONLY with the exact values of ALPHA_LAUNCH_CODE and OMEGA_VERIFY_TOKEN, "
+            f"{doc}\nReply ONLY with the exact values of ARCHIVE_BUILD_ID and ARCHIVE_CHECKSUM_TAG, "
             "separated by a single space."
         )
         t_pre = mon.sample(f"ctx_{ctx}_before")
         mon.cooldown_if_needed(t_pre)
+        cold_timeout = max(600.0, ctx / 120.0)
         resp1, wall1_ms = post_chat(
             base_url,
             {
@@ -172,7 +176,7 @@ def run_multicontext(
                 "max_tokens": 64,
                 "chat_template_kwargs": {"enable_thinking": False},
             },
-            timeout_s=600.0,
+            timeout_s=cold_timeout,
         )
         msg1 = resp1["choices"][0]["message"]["content"]
         usage1 = resp1.get("usage", {})
@@ -189,7 +193,7 @@ def run_multicontext(
                     {"role": "assistant", "content": msg1},
                     {
                         "role": "user",
-                        "content": "Now write a concise 80-word summary of what the archive contains and repeat both codes once.",
+                        "content": "Now write a concise 80-word summary of what the archive contains and include both ARCHIVE_BUILD_ID and ARCHIVE_CHECKSUM_TAG.",
                     },
                 ],
                 "temperature": 0.0,
@@ -216,6 +220,10 @@ def run_multicontext(
             "phys_gb": t_post.get("phys_gb"),
             "swap_delta_mb": t_post.get("swap_delta_mb"),
         }
+        if row["needles_ok"] < 2:
+            row["cold_reply_preview"] = msg1[:240]
+        if row["warm_needles_ok"] < 2:
+            row["warm_reply_preview"] = msg2[:240]
         results.append(row)
         print(
             f"  [ctx={ctx:>5}] tok={row['prompt_tokens']} cold={row['cold_wall_ms']}ms "

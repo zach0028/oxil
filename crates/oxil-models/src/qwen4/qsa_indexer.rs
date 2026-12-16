@@ -23,16 +23,16 @@ pub struct QsaStepCapture {
 }
 
 /// Pooled blocks grouped into one `Quest` super-page (`16 * 4 = 64` tokens/page).
-const QUEST_PAGE_BLOCKS: usize = 16;
+pub(super) const QUEST_PAGE_BLOCKS: usize = 16;
 /// Mid-context (`40K..131K` tokens) `Quest` Stage-1 top pages (`512 * 16 = 8,192` blocks,
 /// `80%..25%` admissible page retention).
-const QUEST_MID_PAGE_TOPK: usize = 512;
+pub(super) const QUEST_MID_PAGE_TOPK: usize = 512;
 /// Ultra-long-context (`131K..1M` tokens) `Quest` Stage-1 top pages (`1,024 * 16 = 16,384` blocks).
-const QUEST_LARGE_PAGE_TOPK: usize = 1_024;
+pub(super) const QUEST_LARGE_PAGE_TOPK: usize = 1_024;
 /// Exact 1-stage streaming radix ceiling (`10,240` blocks = `40,960` tokens -> `KL = 0.0`).
-const QUEST_EXACT_DIRECT_LIMIT: usize = 10_240;
+pub(super) const QUEST_EXACT_DIRECT_LIMIT: usize = 10_240;
 /// Boundary where `Quest` widens from `K512` to `K1024` (`32,768` blocks = `131,072` tokens).
-const QUEST_MID_BLOCKS_LIMIT: usize = 32_768;
+pub(super) const QUEST_MID_BLOCKS_LIMIT: usize = 32_768;
 /// Maximum blocks supported by 2-level `Quest` (`262,144` blocks = `1,048,576` tokens).
 const MAX_QUEST_BLOCKS: usize = 262_144;
 
@@ -46,15 +46,15 @@ pub(crate) enum QsaSelection {
 
 /// Block-compressed QSA sparse attention indexer (`compress_ratio = 4`, `budget = 2048`).
 pub struct QsaIndexer {
-    n_heads: usize,
-    head_dim: usize,
-    compress_ratio: usize,
-    block_topk: usize,
-    rotary_dim: usize,
-    rope_theta: f32,
+    pub(super) n_heads: usize,
+    pub(super) head_dim: usize,
+    pub(super) compress_ratio: usize,
+    pub(super) block_topk: usize,
+    pub(super) rotary_dim: usize,
+    pub(super) rope_theta: f32,
     eps: f32,
-    q_layernorm: Tensor,
-    k_layernorm: Tensor,
+    pub(super) q_layernorm: Tensor,
+    pub(super) k_layernorm: Tensor,
 }
 
 impl QsaIndexer {

@@ -1,0 +1,720 @@
+#import "oxil_qwen4.hpp"
+#import "oxil_qgemm.hpp"
+#import "shaders/qwen4_gdn.hpp"
+#import "shaders/qwen4_hc_fused.hpp"
+#import "shaders/qwen4_hc_ple.hpp"
+#import "shaders/qwen4_moe.hpp"
+#import "shaders/qwen4_qsa_attn.hpp"
+#import "shaders/qwen4_qsa_prep.hpp"
+#include "oxil-metal/src/ffi.rs.h"
+
+#include <cmath>
+#include <string>
+#include <unordered_map>
+#include <utility>
+
+namespace oxil::metal {
+
+namespace {
+
+struct Q4HcNormParams {
+  std::uint32_t L;
+  std::uint32_t H;
+  std::uint32_t HC;
+  std::uint32_t norm_groups;
+  std::uint32_t has_pending;
+  std::uint32_t emit_updated;
+  float eps;
+  std::uint32_t capture_slot;
+};
+
+struct Q4HcDownParams {
+  std::uint32_t L;
+  std::uint32_t down_dim;
+  std::uint32_t HC;
+  std::uint32_t has_inject;
+};
+
+struct Q4HcMixParams {
+  std::uint32_t L;
+  std::uint32_t H;
+  std::uint32_t HC;
+  std::int32_t tap_slot;
+  std::uint32_t total_taps;
+  std::uint32_t tap_mode;
+  std::uint32_t pad0;
+  std::uint32_t pad1;
+};
+
+struct Q4HcFusedParams {
+  std::uint32_t L;
+  std::uint32_t H;
+  std::uint32_t norm_groups;
+  std::uint32_t has_pending;
+  std::uint32_t emit_updated;
+  std::uint32_t has_inj;
+  std::uint32_t d_f16;
+  std::uint32_t u_f16;
+  std::int32_t tap_slot;
+  std::uint32_t total_taps;
+  std::uint32_t tap_mode;
+  float eps;
+};
+
+struct Q4PleParams {
+  std::uint32_t L;
+  std::uint32_t H;
+  std::uint32_t HC;
+  std::uint32_t state_len;
+  std::uint32_t kernel_size;
+  std::uint32_t dilation;
+  std::uint32_t trunk_len;
+  std::uint32_t fork_idx;
+  float eps;
+  float inv_sqrt_h;
+  std::uint32_t nk_groups;
+  std::uint32_t nq_groups;
+  std::uint32_t nc_groups;
+  std::uint32_t pad;
+};
+
+struct Q4CopySliceParams {
+  std::uint32_t L;
+  std::uint32_t part_n;
+  std::uint32_t total_n;
+  std::uint32_t col_off;
+};
+
+struct Q4PleCommitParams {
+  std::uint32_t width;
+  std::uint32_t state_len;
+  std::uint32_t keep;
+  std::uint32_t pad;
+  std::uint32_t commit_idx[8];
+};
+
+struct Q4MoeParams {
+  std::uint32_t L;
+  std::uint32_t H;
+  std::uint32_t NI;
+  std::uint32_t NE;
+  std::uint32_t TOPK;
+  std::uint32_t has_packed_sg;
+  std::uint32_t rt_f16;
+  std::uint32_t sh_f16;
+  std::uint32_t norm_topk_prob;
+  std::uint32_t gu_q4_fast;
+  std::uint32_t dn_q4_fast;
+  std::uint32_t pad2;
+};
+
+inline std::uint64_t hash_pso_tag(const char* fn, std::uint64_t salt) noexcept {
+  std::uint64_t h = 14695981039346656037ULL ^ salt;
+  for (const char* p = fn; *p; ++p) {
+    h ^= static_cast<std::uint8_t>(*p);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+}  // namespace
+
+id<MTLComputePipelineState> get_q4_hc_pso(const char* fn, bool act_is_f16) {
+  const std::uint64_t h = hash_pso_tag(fn, act_is_f16 ? 0x11ULL : 0x10ULL);
+  thread_local std::unordered_map<std::uint64_t, id<MTLComputePipelineState>> tl_cache;
+  auto it = tl_cache.find(h);
+  if (it != tl_cache.end()) return it->second;
+  auto& ctx = OxilContext::instance();
+  const bool bf16 = ctx.caps().has_metal32_bfloat;
+  const std::uint32_t lv = bf16 ? 32u : 31u;
+  const std::string key = std::string("q4hc_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
+  id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
+  if (!pso) {
+    std::string src = build_qwen4_hc_ple_source(bf16, act_is_f16);
+    pso = ctx.get_pipeline(key, src.c_str(), fn, lv);
+  }
+  tl_cache.emplace(h, pso);
+  return pso;
+}
+
+id<MTLComputePipelineState> get_q4_hc_fused_pso(
+    const char* fn, bool act_is_f16, std::uint32_t bd, std::uint32_t gd,
+    std::uint32_t bu, std::uint32_t gu) {
+  const std::uint64_t salt = (act_is_f16 ? 1ULL : 0ULL)
+      | (static_cast<std::uint64_t>(bd) << 4u)
+      | (static_cast<std::uint64_t>(gd) << 12u)
+      | (static_cast<std::uint64_t>(bu) << 24u)
+      | (static_cast<std::uint64_t>(gu) << 32u)
+      | 0x6000000000000000ULL;
+  const std::uint64_t h = hash_pso_tag(fn, salt);
+  thread_local std::unordered_map<std::uint64_t, id<MTLComputePipelineState>> tl_cache;
+  auto it = tl_cache.find(h);
+  if (it != tl_cache.end()) return it->second;
+  auto& ctx = OxilContext::instance();
+  const bool bf16 = ctx.caps().has_metal32_bfloat;
+  const std::uint32_t lv = bf16 ? 32u : 31u;
+  const std::string key = std::string("q4hcf_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"))
+      + "_d" + std::to_string(bd) + "_" + std::to_string(gd)
+      + "_u" + std::to_string(bu) + "_" + std::to_string(gu);
+  id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
+  if (!pso) {
+    std::string src = build_qwen4_hc_fused_source(
+        bf16, act_is_f16, static_cast<int>(bd), static_cast<int>(gd),
+        static_cast<int>(bu), static_cast<int>(gu));
+    pso = ctx.get_pipeline(key, src.c_str(), fn, lv);
+  }
+  tl_cache.emplace(h, pso);
+  return pso;
+}
+
+id<MTLComputePipelineState> get_q4_gdn_pso(const char* fn, bool act_is_f16) {
+  const std::uint64_t h = hash_pso_tag(fn, act_is_f16 ? 0x21ULL : 0x20ULL);
+  thread_local std::unordered_map<std::uint64_t, id<MTLComputePipelineState>> tl_cache;
+  auto it = tl_cache.find(h);
+  if (it != tl_cache.end()) return it->second;
+  auto& ctx = OxilContext::instance();
+  const bool bf16 = ctx.caps().has_metal32_bfloat;
+  const std::uint32_t lv = bf16 ? 32u : 31u;
+  const std::string key = std::string("q4gdn_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
+  id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
+  if (!pso) {
+    std::string src = build_qwen4_gdn_source(bf16, act_is_f16);
+    pso = ctx.get_pipeline(key, src.c_str(), fn, lv);
+  }
+  tl_cache.emplace(h, pso);
+  return pso;
+}
+
+id<MTLComputePipelineState> get_q4_qsa_prep_pso(const char* fn, bool act_is_f16) {
+  const std::uint64_t h = hash_pso_tag(fn, act_is_f16 ? 0x31ULL : 0x30ULL);
+  thread_local std::unordered_map<std::uint64_t, id<MTLComputePipelineState>> tl_cache;
+  auto it = tl_cache.find(h);
+  if (it != tl_cache.end()) return it->second;
+  auto& ctx = OxilContext::instance();
+  const bool bf16 = ctx.caps().has_metal32_bfloat;
+  const std::uint32_t lv = bf16 ? 32u : 31u;
+  const std::string key = std::string("q4qp_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
+  id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
+  if (!pso) {
+    std::string src = build_qwen4_qsa_prep_source(bf16, act_is_f16);
+    pso = ctx.get_pipeline(key, src.c_str(), fn, lv);
+  }
+  tl_cache.emplace(h, pso);
+  return pso;
+}
+
+id<MTLComputePipelineState> get_q4_qsa_attn_pso(const char* fn, bool act_is_f16) {
+  const std::uint64_t h = hash_pso_tag(fn, act_is_f16 ? 0x41ULL : 0x40ULL);
+  thread_local std::unordered_map<std::uint64_t, id<MTLComputePipelineState>> tl_cache;
+  auto it = tl_cache.find(h);
+  if (it != tl_cache.end()) return it->second;
+  auto& ctx = OxilContext::instance();
+  const bool bf16 = ctx.caps().has_metal32_bfloat;
+  const std::uint32_t lv = bf16 ? 32u : 31u;
+  const std::string key = std::string("q4qa_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
+  id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
+  if (!pso) {
+    std::string src = build_qwen4_qsa_attn_source(bf16, act_is_f16);
+    pso = ctx.get_pipeline(key, src.c_str(), fn, lv);
+  }
+  tl_cache.emplace(h, pso);
+  return pso;
+}
+
+id<MTLComputePipelineState> get_q4_moe_pso(
+    const char* fn, bool act_is_f16, std::uint32_t br, std::uint32_t gr,
+    std::uint32_t bs, std::uint32_t gs) {
+  const std::uint64_t salt = (act_is_f16 ? 1ULL : 0ULL)
+      | (static_cast<std::uint64_t>(br) << 4u)
+      | (static_cast<std::uint64_t>(gr) << 12u)
+      | (static_cast<std::uint64_t>(bs) << 24u)
+      | (static_cast<std::uint64_t>(gs) << 32u)
+      | 0x5000000000000000ULL;
+  const std::uint64_t h = hash_pso_tag(fn, salt);
+  thread_local std::unordered_map<std::uint64_t, id<MTLComputePipelineState>> tl_cache;
+  auto it = tl_cache.find(h);
+  if (it != tl_cache.end()) return it->second;
+  auto& ctx = OxilContext::instance();
+  const bool bf16 = ctx.caps().has_metal32_bfloat;
+  const std::uint32_t lv = bf16 ? 32u : 31u;
+  const std::string key = std::string("q4moe_") + fn + (act_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"))
+      + "_r" + std::to_string(br) + "_" + std::to_string(gr)
+      + "_s" + std::to_string(bs) + "_" + std::to_string(gs);
+  id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
+  if (!pso) {
+    std::string src = build_qwen4_moe_source(
+        bf16, act_is_f16, static_cast<int>(br), static_cast<int>(gr),
+        static_cast<int>(bs), static_cast<int>(gs));
+    pso = ctx.get_pipeline(key, src.c_str(), fn, lv);
+  }
+  tl_cache.emplace(h, pso);
+  return pso;
+}
+
+void encode_q4_linear(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const DFlashLinearDesc& lin,
+    const BufRef& x,
+    const BufRef& y,
+    std::uint32_t m,
+    const BufRef& x_mma,
+    const BufRef& x_unscale,
+    bool x_is_f16,
+    bool y_is_f16,
+    bool reuse_prescaled) {
+  const std::uint32_t n = lin.out_features;
+  const std::uint32_t k = lin.in_features;
+  const std::uint32_t flags = (x_is_f16 ? 1u : 0u) | (lin.is_f16 ? 2u : 0u) | (y_is_f16 ? 4u : 0u);
+  const BufRef w{lin.w_buf, lin.w_off, 0};
+  const bool need_mma = (lin.bits == 0u) || (m >= 3u);
+  if (need_mma && !reuse_prescaled) {
+    encode_prescale_x(stream, x, x_mma, x_unscale, m, k, x_is_f16);
+    stream.barrier();
+  }
+  const BufRef* px = need_mma ? &x_mma : nullptr;
+  const BufRef* pu = need_mma ? &x_unscale : nullptr;
+  if (lin.bits == 0u) {
+    encode_dense_bf16_auto(stream, arena, x, w, y, m, n, k, px, pu, flags);
+  } else {
+    const BufRef s{lin.s_buf, lin.s_off, 0};
+    const BufRef b{lin.b_buf, lin.b_off, 0};
+    encode_qgemm_auto(stream, arena, x, w, s, b, y, m, n, k, lin.bits, lin.group_size, 0u, 0u, px, pu, flags);
+  }
+}
+
+void encode_q4_linear_parts(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const rust::Vec<DFlashLinearDesc>& parts,
+    const BufRef& x,
+    const BufRef& y,
+    const BufRef& concat_tmp,
+    std::uint32_t m,
+    const BufRef& x_mma,
+    const BufRef& x_unscale,
+    bool x_is_f16,
+    bool y_is_f16) {
+  if (parts.empty()) return;
+  if (parts.size() == 1) {
+    encode_q4_linear(stream, arena, parts[0], x, y, m, x_mma, x_unscale, x_is_f16, y_is_f16);
+    return;
+  }
+  bool any_mma = false;
+  std::uint32_t total_n = 0u;
+  for (const auto& p : parts) {
+    if (p.bits == 0u || m >= 3u) any_mma = true;
+    total_n += p.out_features;
+  }
+  if (any_mma) {
+    encode_prescale_x(stream, x, x_mma, x_unscale, m, parts[0].in_features, x_is_f16);
+    stream.barrier();
+  }
+  if (m == 1u) {
+    std::uint64_t col_bytes = 0ULL;
+    for (const auto& p : parts) {
+      const std::uint64_t pb = static_cast<std::uint64_t>(p.out_features) * 2ULL;
+      const BufRef dst{y.mtl_buf, y.offset + col_bytes, pb};
+      encode_q4_linear(stream, arena, p, x, dst, 1u, x_mma, x_unscale, x_is_f16, y_is_f16, any_mma);
+      col_bytes += pb;
+    }
+    return;
+  }
+  std::uint64_t tmp_off = 0ULL;
+  for (const auto& p : parts) {
+    const std::uint64_t pb = static_cast<std::uint64_t>(m) * p.out_features * 2ULL;
+    const std::uint64_t aligned = (pb + 255ULL) & ~255ULL;
+    const BufRef dst{concat_tmp.mtl_buf, concat_tmp.offset + tmp_off, pb};
+    encode_q4_linear(stream, arena, p, x, dst, m, x_mma, x_unscale, x_is_f16, y_is_f16, any_mma);
+    tmp_off += aligned;
+  }
+  stream.barrier();
+  id<MTLComputePipelineState> cpso = get_q4_hc_pso("oxil_q4_copy_col_slice", y_is_f16);
+  stream.set_pipeline(cpso);
+  tmp_off = 0ULL;
+  std::uint32_t col_off = 0u;
+  for (const auto& p : parts) {
+    const std::uint64_t pb = static_cast<std::uint64_t>(m) * p.out_features * 2ULL;
+    const std::uint64_t aligned = (pb + 255ULL) & ~255ULL;
+    const BufRef src{concat_tmp.mtl_buf, concat_tmp.offset + tmp_off, pb};
+    Q4CopySliceParams cp{m, p.out_features, total_n, col_off};
+    stream.set_buffer(src, 0);
+    stream.set_buffer(y, 1);
+    stream.set_bytes(&cp, sizeof(cp), 2);
+    stream.dispatch(MTLSizeMake((p.out_features + 255u) / 256u, m, 1), MTLSizeMake(256, 1, 1));
+    tmp_off += aligned;
+    col_off += p.out_features;
+  }
+}
+
+void encode_q4_hc_block(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const Qwen4HcDesc& hc,
+    const Qwen4ScratchRefs& sc,
+    const BufRef& hyper_in,
+    const BufRef* pending_branch,
+    const BufRef* pending_inj,
+    const BufRef& hyper_out,
+    const BufRef& inj_out,
+    std::uint32_t L,
+    std::uint32_t H,
+    std::uint32_t HC,
+    float eps,
+    bool act_f16,
+    bool emit_updated,
+    std::int32_t tap_slot,
+    std::uint32_t total_taps,
+    std::uint32_t tap_mode,
+    std::uint32_t capture_slot) {
+  const bool can_fuse = (HC == 4u && H == 2048u && hc.hc_lowrank == 256u
+      && hc.down_proj.size() == 1 && hc.down_proj[0].bits > 0u && hc.up_proj.bits > 0u
+      && capture_slot == 0xFFFFFFFFu);
+
+  if (can_fuse) {
+    const auto& dp0 = hc.down_proj[0];
+    const auto& up0 = hc.up_proj;
+    const std::uint32_t bd = dp0.bits, gd = dp0.group_size, bu = up0.bits, gu = up0.group_size;
+    Q4HcFusedParams fp{
+        L, H, hc.norm_groups, pending_branch ? 1u : 0u, emit_updated ? 1u : 0u,
+        hc.has_fused_inject ? 1u : 0u, dp0.is_f16 ? 1u : 0u, up0.is_f16 ? 1u : 0u,
+        tap_slot, total_taps, tap_mode, eps};
+
+    if (L <= 2u) {
+      const std::uint32_t ndg = (L == 2u) ? 16u : ((bd == 4u) ? 4u : 8u);
+      const std::uint32_t ny = 4u * (ndg + (hc.has_fused_inject ? 1u : 0u));
+      stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_norm_down_l12", act_f16, bd, gd, bu, gu));
+      stream.set_buffer(hyper_in, 0);
+      stream.set_buffer(pending_branch ? *pending_branch : hyper_in, 1);
+      stream.set_buffer(pending_inj ? *pending_inj : hyper_in, 2);
+      stream.set_buffer(BufRef{hc.hc_norm_buf, hc.hc_norm_off, 0}, 3);
+      stream.set_buffer(BufRef{dp0.w_buf, dp0.w_off, 0}, 4);
+      stream.set_buffer(BufRef{dp0.s_buf, dp0.s_off, 0}, 5);
+      stream.set_buffer(BufRef{dp0.b_buf, dp0.b_off, 0}, 6);
+      stream.set_buffer(hyper_out, 7);
+      stream.set_buffer(sc.hc_normed, 8);
+      stream.set_buffer(sc.hc_parts, 9);
+      stream.set_bytes(&fp, sizeof(fp), 10);
+      stream.dispatch(MTLSizeMake(1, ny, 1), MTLSizeMake(256, 1, 1));
+      stream.barrier();
+
+      stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_up_mix_l12", act_f16, bd, gd, bu, gu));
+      stream.set_buffer(sc.hc_parts, 0);
+      stream.set_buffer(BufRef{up0.w_buf, up0.w_off, 0}, 1);
+      stream.set_buffer(BufRef{up0.s_buf, up0.s_off, 0}, 2);
+      stream.set_buffer(BufRef{up0.b_buf, up0.b_off, 0}, 3);
+      stream.set_buffer(sc.hc_normed, 4);
+      stream.set_buffer(emit_updated ? hyper_out : hyper_in, 5);
+      stream.set_buffer(inj_out, 6);
+      stream.set_buffer(sc.mixed_in, 7);
+      stream.set_buffer(sc.taps_out, 8);
+      stream.set_bytes(&fp, sizeof(fp), 9);
+      stream.dispatch(MTLSizeMake(1, H / 8u, 1), MTLSizeMake(64, 1, 1));
+      stream.barrier();
+      return;
+    }
+
+    // L = 3..8: 3-launch fused Split-K=8 MMA path (zero `hc_up` DRAM, zero `prescale_x`!).
+    Q4HcNormParams np{
+        L, H, HC, hc.norm_groups, pending_branch ? 1u : 0u, emit_updated ? 1u : 0u, eps, capture_slot};
+    stream.set_pipeline(get_q4_hc_pso("oxil_q4_hc_inject_norm", act_f16));
+    stream.set_buffer(hyper_in, 0);
+    stream.set_buffer(pending_branch ? *pending_branch : hyper_in, 1);
+    stream.set_buffer(pending_inj ? *pending_inj : hyper_in, 2);
+    stream.set_buffer(BufRef{hc.hc_norm_buf, hc.hc_norm_off, 0}, 3);
+    stream.set_buffer(hyper_out, 4);
+    stream.set_buffer(sc.hc_normed, 5);
+    stream.set_buffer(sc.oracle_ref, 6);
+    stream.set_bytes(&np, sizeof(np), 7);
+    stream.dispatch(MTLSizeMake(1, L * HC, 1), MTLSizeMake(256, 1, 1));
+    stream.barrier();
+
+    const std::uint32_t pr = hc.has_fused_inject ? 260u : 256u;
+    stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_down_splitk_mma", act_f16, bd, gd, bu, gu));
+    stream.set_buffer(sc.hc_normed, 0);
+    stream.set_buffer(BufRef{dp0.w_buf, dp0.w_off, 0}, 1);
+    stream.set_buffer(BufRef{dp0.s_buf, dp0.s_off, 0}, 2);
+    stream.set_buffer(BufRef{dp0.b_buf, dp0.b_off, 0}, 3);
+    stream.set_buffer(sc.hc_parts, 4);
+    stream.set_bytes(&fp, sizeof(fp), 5);
+    stream.dispatch(MTLSizeMake(1, (pr + 31u) / 32u, 8), MTLSizeMake(128, 1, 1));
+    stream.barrier();
+
+    stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_up_mix_mma", act_f16, bd, gd, bu, gu));
+    stream.set_buffer(sc.hc_parts, 0);
+    stream.set_buffer(BufRef{up0.w_buf, up0.w_off, 0}, 1);
+    stream.set_buffer(BufRef{up0.s_buf, up0.s_off, 0}, 2);
+    stream.set_buffer(BufRef{up0.b_buf, up0.b_off, 0}, 3);
+    stream.set_buffer(sc.hc_normed, 4);
+    stream.set_buffer(emit_updated ? hyper_out : hyper_in, 5);
+    stream.set_buffer(inj_out, 6);
+    stream.set_buffer(sc.mixed_in, 7);
+    stream.set_buffer(sc.taps_out, 8);
+    stream.set_bytes(&fp, sizeof(fp), 9);
+    stream.dispatch(MTLSizeMake(1, H / 32u, 1), MTLSizeMake(128, 1, 1));
+    stream.barrier();
+    return;
+  }
+
+  Q4HcNormParams np{
+      L, H, HC, hc.norm_groups, pending_branch ? 1u : 0u, emit_updated ? 1u : 0u, eps, capture_slot};
+  stream.set_pipeline(get_q4_hc_pso("oxil_q4_hc_inject_norm", act_f16));
+  stream.set_buffer(hyper_in, 0);
+  stream.set_buffer(pending_branch ? *pending_branch : hyper_in, 1);
+  stream.set_buffer(pending_inj ? *pending_inj : hyper_in, 2);
+  stream.set_buffer(BufRef{hc.hc_norm_buf, hc.hc_norm_off, 0}, 3);
+  stream.set_buffer(hyper_out, 4);
+  stream.set_buffer(sc.hc_normed, 5);
+  stream.set_buffer(sc.oracle_ref, 6);
+  stream.set_bytes(&np, sizeof(np), 7);
+  stream.dispatch(MTLSizeMake(1, L * HC, 1), MTLSizeMake(256, 1, 1));
+  stream.barrier();
+
+  encode_q4_linear_parts(stream, arena, hc.down_proj, sc.hc_normed, sc.hc_raw_down, sc.concat_tmp, L, sc.x_mma, sc.x_unscale, act_f16, act_f16);
+  stream.barrier();
+
+  Q4HcDownParams dp{L, hc.hc_lowrank, HC, hc.has_fused_inject ? 1u : 0u};
+  const std::uint32_t stride = hc.hc_lowrank + (hc.has_fused_inject ? HC : 0u);
+  stream.set_pipeline(get_q4_hc_pso("oxil_q4_hc_down_silu_inject", act_f16));
+  stream.set_buffer(sc.hc_raw_down, 0);
+  stream.set_buffer(sc.hc_mix, 1);
+  stream.set_buffer(inj_out, 2);
+  stream.set_bytes(&dp, sizeof(dp), 3);
+  stream.dispatch(MTLSizeMake((stride + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
+  stream.barrier();
+
+  encode_q4_linear(stream, arena, hc.up_proj, sc.hc_mix, sc.hc_up, L, sc.x_mma, sc.x_unscale, act_f16, act_f16);
+  stream.barrier();
+
+  Q4HcMixParams mp{L, H, HC, tap_slot, total_taps, tap_mode, 0u, 0u};
+  stream.set_pipeline(get_q4_hc_pso("oxil_q4_hc_mix_streams", act_f16));
+  stream.set_buffer(sc.hc_up, 0);
+  stream.set_buffer(sc.hc_normed, 1);
+  stream.set_buffer(emit_updated ? hyper_out : hyper_in, 2);
+  stream.set_buffer(sc.mixed_in, 3);
+  stream.set_buffer(sc.taps_out, 4);
+  stream.set_bytes(&mp, sizeof(mp), 5);
+  stream.dispatch(MTLSizeMake((H + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
+  stream.barrier();
+}
+
+void encode_q4_ple_block(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const Qwen4PlanDesc& plan,
+    const Qwen4LayerDesc& ly,
+    const Qwen4LayerCacheDesc& lc,
+    const Qwen4ScratchRefs& sc,
+    BufRef& cur_hyper,
+    BufRef& alt_hyper,
+    bool& has_pending,
+    std::uint32_t L,
+    std::uint32_t trunk_len,
+    std::uint32_t fork_idx,
+    std::uint64_t ple_emb_buf,
+    std::uint64_t ple_emb_off,
+    bool ple_emb_is_f16,
+    std::uint32_t capture_slot,
+    bool in_place_commit) {
+  const std::uint32_t H = plan.hidden_size;
+  const std::uint32_t HC = plan.hc_count;
+  const bool f16 = plan.act_is_f16;
+  if (has_pending) {
+    Q4HcNormParams ip{L, H, HC, 1u, 1u, 1u, plan.rms_norm_eps, capture_slot};
+    stream.set_pipeline(get_q4_hc_pso("oxil_q4_hc_inject_only", f16));
+    stream.set_buffer(cur_hyper, 0);
+    stream.set_buffer(sc.mlp_out, 1);
+    stream.set_buffer(sc.inj_b, 2);
+    stream.set_buffer(alt_hyper, 3);
+    stream.set_buffer(sc.oracle_ref, 4);
+    stream.set_bytes(&ip, sizeof(ip), 5);
+    stream.dispatch(MTLSizeMake((HC * H + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
+    stream.barrier();
+    std::swap(cur_hyper, alt_hyper);
+    has_pending = false;
+  }
+  encode_q4_linear_parts(
+      stream, arena, ly.ple.kv_proj, BufRef{ple_emb_buf, ple_emb_off, 0}, sc.ple_kv, sc.concat_tmp,
+      L, sc.x_mma, sc.x_unscale, ple_emb_is_f16, f16);
+  stream.barrier();
+  Q4PleParams pp{
+      L, H, HC, ly.ple.state_len, ly.ple.kernel_size, ly.ple.dilation,
+      trunk_len, fork_idx, plan.rms_norm_eps, 1.0f / std::sqrt(static_cast<float>(H)),
+      ly.ple.norm_key_groups, ly.ple.norm_query_groups, ly.ple.norm_conv_groups, 0u};
+  stream.set_pipeline(get_q4_hc_pso("oxil_q4_ple_gate_norm", f16));
+  stream.set_buffer(sc.ple_kv, 0);
+  stream.set_buffer(cur_hyper, 1);
+  stream.set_buffer(BufRef{ly.ple.norm_key_buf, ly.ple.norm_key_off, 0}, 2);
+  stream.set_buffer(BufRef{ly.ple.norm_query_buf, ly.ple.norm_query_off, 0}, 3);
+  stream.set_buffer(BufRef{ly.ple.norm_conv_buf, ly.ple.norm_conv_off, 0}, 4);
+  stream.set_buffer(sc.ple_gated, 5);
+  stream.set_buffer(sc.ple_normed, 6);
+  stream.set_bytes(&pp, sizeof(pp), 7);
+  stream.dispatch(MTLSizeMake(1, L * HC, 1), MTLSizeMake(256, 1, 1));
+  stream.barrier();
+
+  const BufRef ple_st{lc.ple_conv_buf, lc.ple_conv_off, 0};
+  stream.set_pipeline(get_q4_hc_pso("oxil_q4_ple_conv_add", f16));
+  stream.set_buffer(ple_st, 0);
+  stream.set_buffer(sc.ple_normed, 1);
+  stream.set_buffer(sc.ple_gated, 2);
+  stream.set_buffer(BufRef{ly.ple.conv1d_w_buf, ly.ple.conv1d_w_off, 0}, 3);
+  stream.set_buffer(cur_hyper, 4);
+  stream.set_buffer(alt_hyper, 5);
+  stream.set_bytes(&pp, sizeof(pp), 6);
+  stream.dispatch(MTLSizeMake((HC * H + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
+  stream.barrier();
+  std::swap(cur_hyper, alt_hyper);
+
+  if (in_place_commit) {
+    Q4PleCommitParams pcp{HC * H, ly.ple.state_len, L, 0u, {0, 1, 2, 3, 4, 5, 6, 7}};
+    stream.set_pipeline(get_q4_hc_pso("oxil_q4_ple_commit_state", f16));
+    stream.set_buffer(ple_st, 0);
+    stream.set_buffer(sc.ple_normed, 1);
+    stream.set_bytes(&pcp, sizeof(pcp), 2);
+    stream.dispatch(MTLSizeMake((HC * H + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+    stream.barrier();
+  }
+}
+
+void encode_q4_moe_block(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const Qwen4PlanDesc& plan,
+    const Qwen4LayerDesc& ly,
+    const Qwen4ScratchRefs& sc,
+    std::uint32_t L) {
+  const auto& m = ly.moe;
+  const std::uint32_t H = plan.hidden_size;
+  const bool f16 = plan.act_is_f16;
+  const bool prescale_moe = (m.router.bits == 0u)
+      || (!m.has_packed_sg && m.sh_gate.bits == 0u)
+      || (L >= 3u);
+  if (prescale_moe) {
+    encode_prescale_x(stream, sc.mixed_in, sc.x_mma, sc.x_unscale, L, H, f16);
+    stream.barrier();
+  }
+  encode_q4_linear(stream, arena, m.router, sc.mixed_in, sc.moe_rlogits, L, sc.x_mma, sc.x_unscale, f16, f16, prescale_moe);
+  if (!m.has_packed_sg) {
+    encode_q4_linear(stream, arena, m.sh_gate, sc.mixed_in, sc.moe_sh_in, L, sc.x_mma, sc.x_unscale, f16, f16, prescale_moe);
+  }
+  stream.barrier();
+
+  const std::uint32_t br = m.rt_gate_up.bits, gr = m.rt_gate_up.group_size;
+  const std::uint32_t bs = m.sh_gate_up.bits, gs = m.sh_gate_up.group_size;
+  const std::uint32_t dbr = m.rt_down.bits, dgr = m.rt_down.group_size;
+  const std::uint32_t dbs = m.sh_down.bits, dgs = m.sh_down.group_size;
+  const std::uint32_t gu_q4 = (br == 4u && bs == 4u && (H & 255u) == 0u) ? 1u : 0u;
+  const std::uint32_t dn_q4 = (dbr == 4u && dbs == 4u && (m.intermediate_size & 511u) == 0u) ? 1u : 0u;
+  Q4MoeParams mp{
+      L, H, m.intermediate_size, m.num_experts, m.top_k, m.has_packed_sg ? 1u : 0u,
+      m.rt_gate_up.is_f16 ? 1u : 0u, m.sh_gate_up.is_f16 ? 1u : 0u,
+      m.norm_topk_prob ? 1u : 0u, gu_q4, dn_q4, 0u};
+  stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_route_pack", f16, br, gr, bs, gs));
+  stream.set_buffer(sc.moe_rlogits, 0);
+  stream.set_buffer(sc.moe_sh_in, 1);
+  stream.set_buffer(sc.moe_slot_info, 2);
+  stream.set_buffer(sc.moe_slot_w, 3);
+  stream.set_buffer(sc.moe_meta_s, 4);
+  stream.set_buffer(sc.moe_meta_b, 5);
+  stream.set_buffer(sc.moe_sh_out, 6);
+  stream.set_buffer(sc.moe_indirect, 7);
+  stream.set_bytes(&mp, sizeof(mp), 8);
+  stream.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+  stream.barrier();
+
+  stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_gu_small", f16, br, gr, bs, gs));
+  stream.set_buffer(sc.mixed_in, 0);
+  stream.set_buffer(BufRef{m.rt_gate_up.w_buf, m.rt_gate_up.w_off, 0}, 1);
+  stream.set_buffer(BufRef{m.rt_gate_up.s_buf, m.rt_gate_up.s_off, 0}, 2);
+  stream.set_buffer(BufRef{m.rt_gate_up.b_buf, m.rt_gate_up.b_off, 0}, 3);
+  stream.set_buffer(BufRef{m.sh_gate_up.w_buf, m.sh_gate_up.w_off, 0}, 4);
+  stream.set_buffer(BufRef{m.sh_gate_up.s_buf, m.sh_gate_up.s_off, 0}, 5);
+  stream.set_buffer(BufRef{m.sh_gate_up.b_buf, m.sh_gate_up.b_off, 0}, 6);
+  stream.set_buffer(sc.moe_slot_info, 7);
+  stream.set_buffer(sc.moe_meta_s, 8);
+  stream.set_buffer(sc.moe_act, 9);
+  stream.set_bytes(&mp, sizeof(mp), 10);
+  stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 0ULL, 12}, MTLSizeMake(64, 1, 1));
+
+  if (L >= 3u) {
+    stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_gu_big", f16, br, gr, bs, gs));
+    stream.set_buffer(sc.x_mma, 0);
+    stream.set_buffer(sc.x_unscale, 1);
+    stream.set_buffer(BufRef{m.rt_gate_up.w_buf, m.rt_gate_up.w_off, 0}, 2);
+    stream.set_buffer(BufRef{m.rt_gate_up.s_buf, m.rt_gate_up.s_off, 0}, 3);
+    stream.set_buffer(BufRef{m.rt_gate_up.b_buf, m.rt_gate_up.b_off, 0}, 4);
+    stream.set_buffer(BufRef{m.sh_gate_up.w_buf, m.sh_gate_up.w_off, 0}, 5);
+    stream.set_buffer(BufRef{m.sh_gate_up.s_buf, m.sh_gate_up.s_off, 0}, 6);
+    stream.set_buffer(BufRef{m.sh_gate_up.b_buf, m.sh_gate_up.b_off, 0}, 7);
+    stream.set_buffer(sc.moe_slot_info, 8);
+    stream.set_buffer(sc.moe_meta_b, 9);
+    stream.set_buffer(sc.moe_act, 10);
+    stream.set_bytes(&mp, sizeof(mp), 11);
+    stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 12ULL, 12}, MTLSizeMake(128, 1, 1));
+  }
+  stream.barrier();
+
+  mp.rt_f16 = m.rt_down.is_f16 ? 1u : 0u;
+  mp.sh_f16 = m.sh_down.is_f16 ? 1u : 0u;
+  if (L == 1u && m.top_k >= 1u && m.top_k <= 8u) {
+    stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_down_combine_l1", f16, dbr, dgr, dbs, dgs));
+    stream.set_buffer(sc.moe_act, 0);
+    stream.set_buffer(BufRef{m.rt_down.w_buf, m.rt_down.w_off, 0}, 1);
+    stream.set_buffer(BufRef{m.rt_down.s_buf, m.rt_down.s_off, 0}, 2);
+    stream.set_buffer(BufRef{m.rt_down.b_buf, m.rt_down.b_off, 0}, 3);
+    stream.set_buffer(BufRef{m.sh_down.w_buf, m.sh_down.w_off, 0}, 4);
+    stream.set_buffer(BufRef{m.sh_down.s_buf, m.sh_down.s_off, 0}, 5);
+    stream.set_buffer(BufRef{m.sh_down.b_buf, m.sh_down.b_off, 0}, 6);
+    stream.set_buffer(sc.moe_slot_info, 7);
+    stream.set_buffer(sc.moe_slot_w, 8);
+    stream.set_buffer(sc.moe_sh_out, 9);
+    stream.set_buffer(sc.mlp_out, 10);
+    stream.set_bytes(&mp, sizeof(mp), 11);
+    const std::uint32_t rows_tg = (dn_q4 != 0u) ? 8u : 4u;
+    stream.dispatch(MTLSizeMake(1, (H + rows_tg - 1u) / rows_tg, 1), MTLSizeMake(32u * (m.top_k + 1u), 1, 1));
+    stream.barrier();
+    return;
+  }
+
+  stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_down_small", f16, dbr, dgr, dbs, dgs));
+  stream.set_buffer(sc.moe_act, 0);
+  stream.set_buffer(BufRef{m.rt_down.w_buf, m.rt_down.w_off, 0}, 1);
+  stream.set_buffer(BufRef{m.rt_down.s_buf, m.rt_down.s_off, 0}, 2);
+  stream.set_buffer(BufRef{m.rt_down.b_buf, m.rt_down.b_off, 0}, 3);
+  stream.set_buffer(BufRef{m.sh_down.w_buf, m.sh_down.w_off, 0}, 4);
+  stream.set_buffer(BufRef{m.sh_down.s_buf, m.sh_down.s_off, 0}, 5);
+  stream.set_buffer(BufRef{m.sh_down.b_buf, m.sh_down.b_off, 0}, 6);
+  stream.set_buffer(sc.moe_meta_s, 7);
+  stream.set_buffer(sc.moe_slots, 8);
+  stream.set_bytes(&mp, sizeof(mp), 9);
+  stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 24ULL, 12}, MTLSizeMake(128, 1, 1));
+
+  if (L >= 3u) {
+    stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_down_big", f16, dbr, dgr, dbs, dgs));
+    stream.set_buffer(sc.moe_act, 0);
+    stream.set_buffer(BufRef{m.rt_down.w_buf, m.rt_down.w_off, 0}, 1);
+    stream.set_buffer(BufRef{m.rt_down.s_buf, m.rt_down.s_off, 0}, 2);
+    stream.set_buffer(BufRef{m.rt_down.b_buf, m.rt_down.b_off, 0}, 3);
+    stream.set_buffer(BufRef{m.sh_down.w_buf, m.sh_down.w_off, 0}, 4);
+    stream.set_buffer(BufRef{m.sh_down.s_buf, m.sh_down.s_off, 0}, 5);
+    stream.set_buffer(BufRef{m.sh_down.b_buf, m.sh_down.b_off, 0}, 6);
+    stream.set_buffer(sc.moe_meta_b, 7);
+    stream.set_buffer(sc.moe_slots, 8);
+    stream.set_bytes(&mp, sizeof(mp), 9);
+    stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 36ULL, 12}, MTLSizeMake(128, 1, 1));
+  }
+  stream.barrier();
+
+  stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_combine", f16, dbr, dgr, dbs, dgs));
+  stream.set_buffer(sc.moe_slots, 0);
+  stream.set_buffer(sc.moe_slot_info, 1);
+  stream.set_buffer(sc.moe_slot_w, 2);
+  stream.set_buffer(sc.moe_sh_out, 3);
+  stream.set_buffer(sc.mlp_out, 4);
+  stream.set_bytes(&mp, sizeof(mp), 5);
+  stream.dispatch(MTLSizeMake((H + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
+  stream.barrier();
+}
+
+}  // namespace oxil::metal

@@ -10,18 +10,18 @@ use crate::weights_fuse::{fuse_linears_along_rows, fuse_switch_linears_along_row
 
 /// Sparse `MoE` block combining top-k routed experts with a sigmoid-gated shared expert.
 pub struct SparseMoeLayer {
-    top_k: usize,
-    norm_topk_prob: bool,
-    router: LinearWeights,
+    pub(super) top_k: usize,
+    pub(super) norm_topk_prob: bool,
+    pub(super) router: LinearWeights,
     /// Optional fused `[router ; shared_expert_gate]` (`[NE + 1, H]`) for 1-launch L=3..=8 routing.
-    router_with_shgate: Option<LinearWeights>,
+    pub(super) router_with_shgate: Option<LinearWeights>,
     /// Fused `[switch_mlp.gate_proj ; switch_mlp.up_proj]` (`[256, 1024, 256]` Q4 gs=64).
-    switch_gate_up: SwitchLinearWeights,
-    switch_down: SwitchLinearWeights,
+    pub(super) switch_gate_up: SwitchLinearWeights,
+    pub(super) switch_down: SwitchLinearWeights,
     /// Fused `[shared_expert.gate_proj ; shared_expert.up_proj]` (`Q8 gs=128`).
-    shared_gate_up: LinearWeights,
-    shared_down_proj: LinearWeights,
-    shared_expert_gate: LinearWeights,
+    pub(super) shared_gate_up: LinearWeights,
+    pub(super) shared_down_proj: LinearWeights,
+    pub(super) shared_expert_gate: LinearWeights,
 }
 
 impl SparseMoeLayer {

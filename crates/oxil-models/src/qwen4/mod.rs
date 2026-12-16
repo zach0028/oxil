@@ -15,6 +15,8 @@ mod dflash_direct;
 mod dflash_layer;
 mod dflash_selector;
 mod dflash_taps;
+mod direct_plan;
+mod direct_target;
 mod gdn;
 mod hot_mtp;
 mod hot_session;
@@ -155,6 +157,7 @@ pub struct Qwen4MoeModel {
     pub(super) vision_config: Option<VisionConfig>,
     pub(super) vision_mode: Option<ResolvedVisionMode>,
     pub(super) vision_tokens: VisionSpecialTokens,
+    pub(crate) direct_plan: std::sync::Mutex<Option<direct_target::DirectQwen4Cache>>,
 }
 
 impl Qwen4MoeModel {
@@ -313,6 +316,7 @@ impl Qwen4MoeModel {
             vision_config,
             vision_mode,
             vision_tokens: model_cfg.vision_tokens,
+            direct_plan: std::sync::Mutex::new(None),
         };
         model.register_resident_weights(&backend);
         model.warmup_quest_shaders(&backend)?;

@@ -94,7 +94,19 @@ pub(super) fn try_rollback_attn_fast(
             &[1, to_i32_dec(keep)?, idx_dim],
         )?;
         Some(match snap.raw_index_tail.as_ref() {
-            Some(tail) if snap.raw_index_tail_len > 0 => backend.concat2(tail, &kept, 1)?,
+            Some(tail) if snap.raw_index_tail_len > 0 => {
+                let tail_cap = tail.shape().get(1).copied().unwrap_or(0);
+                let active_tail = if tail_cap > snap.raw_index_tail_len {
+                    backend.slice(
+                        tail,
+                        &[0, 0, 0],
+                        &[1, to_i32_dec(snap.raw_index_tail_len)?, idx_dim],
+                    )?
+                } else {
+                    tail.clone()
+                };
+                backend.concat2(&active_tail, &kept, 1)?
+            }
             _ => kept,
         })
     } else {
@@ -471,6 +483,11 @@ impl Qwen4MoeModel {
         token: TokenId,
         cache: &mut Qwen4Cache,
     ) -> Result<Tensor, ModelError> {
+        if let Some((logits, _)) =
+            self.try_forward_decode_one_direct(backend, token, cache, false)?
+        {
+            return Ok(logits);
+        }
         let id = i32::try_from(token.0)
             .map_err(|_| ModelError::InvalidShape("token id overflows i32".into()))?;
         let h = i32::try_from(self.config.hidden_size)

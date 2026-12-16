@@ -85,12 +85,26 @@ struct SelectParams {
 };
 
 id<MTLComputePipelineState> get_df_pso(const char* fn_name) {
+  std::uint64_t h = 14695981039346656037ULL;
+  for (const char* p = fn_name; *p; ++p) {
+    h ^= static_cast<std::uint8_t>(*p);
+    h *= 1099511628211ULL;
+  }
+  thread_local std::unordered_map<std::uint64_t, id<MTLComputePipelineState>> tl_cache;
+  auto it = tl_cache.find(h);
+  if (it != tl_cache.end()) return it->second;
+
   auto& ctx = OxilContext::instance();
   const bool bf16 = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lang_ver = bf16 ? 32u : 31u;
   const std::string key = std::string("df_") + fn_name + (bf16 ? "_a9" : "_a7");
-  std::string src = build_dflash_1cb_source(bf16);
-  return ctx.get_pipeline(key, src.c_str(), fn_name, lang_ver);
+  id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
+  if (!pso) {
+    std::string src = build_dflash_1cb_source(bf16);
+    pso = ctx.get_pipeline(key, src.c_str(), fn_name, lang_ver);
+  }
+  tl_cache.emplace(h, pso);
+  return pso;
 }
 
 void encode_linear(
@@ -469,6 +483,11 @@ DFlashStepOut oxil_metal_dflash_step(
         stream.set_bytes(&cp, sizeof(cp), 4);
         stream.dispatch(MTLSizeMake(1, 2u * NKV, n_ctx), MTLSizeMake(32, 1, 1));
       }
+    }
+
+    if (anchor_id == 0xFFFFFFFFu) {
+      stream.commit_and_wait();
+      return DFlashStepOut{};
     }
 
     // 2. Embed `[anchor, MASK * (B - 1)]` directly on GPU (concurrent with ctx scatter!).

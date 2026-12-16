@@ -16,19 +16,19 @@ use crate::weights_fuse::fuse_linears_along_rows;
 
 /// Softmax full-attention layer with fused QKV+indexer projection, QSA indexer, and partial `RoPE`.
 pub struct FullAttentionLayer {
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    rotary_dim: usize,
-    rope_theta: f32,
+    pub(super) num_heads: usize,
+    pub(super) num_kv_heads: usize,
+    pub(super) head_dim: usize,
+    pub(super) rotary_dim: usize,
+    pub(super) rope_theta: f32,
     eps: f32,
-    scale: f32,
+    pub(super) scale: f32,
     /// Fused `[q_proj ; k_proj ; v_proj ; indexer.index_qk_proj]` (`[9856, 2048]` Q8).
-    qkv_idx_proj: LinearWeights,
-    o_proj: LinearWeights,
-    q_norm: Tensor,
-    k_norm: Tensor,
-    indexer: QsaIndexer,
+    pub(super) qkv_idx_proj: LinearWeights,
+    pub(super) o_proj: LinearWeights,
+    pub(super) q_norm: Tensor,
+    pub(super) k_norm: Tensor,
+    pub(super) indexer: QsaIndexer,
 }
 
 impl FullAttentionLayer {

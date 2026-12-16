@@ -34,10 +34,21 @@ pub(super) fn direct_dflash_enabled() -> bool {
 pub(super) fn prefer_metal4_queue() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        !matches!(
+        if matches!(
             std::env::var("OXIL_NO_METAL4").as_deref(),
             Ok("1" | "true" | "TRUE")
-        )
+        ) {
+            return false;
+        }
+        if matches!(
+            std::env::var("OXIL_FORCE_METAL4").as_deref(),
+            Ok("1" | "true" | "TRUE")
+        ) {
+            return true;
+        }
+        // Use Metal 4 queues natively on Apple10+ (M5/M6 with hardware NAX); keep native
+        // Metal 3 queues on Apple7/8/9 (M1..M4) to avoid macOS 27 MTL4 emulation p95 jitter.
+        oxil_metal::probe_caps().has_metal4_nax
     })
 }
 
@@ -48,7 +59,7 @@ pub(super) struct DFlashDirectCache {
     plan: DFlashPlanDesc,
 }
 
-fn inspect_tensor_aligned(
+pub(super) fn inspect_tensor_aligned(
     backend: &MlxBackend,
     t: &Tensor,
 ) -> Result<Option<(RawBuf, u32)>, ModelError> {
@@ -59,7 +70,7 @@ fn inspect_tensor_aligned(
     Ok(Some((info.raw, info.dtype)))
 }
 
-fn inspect_linear(
+pub(super) fn inspect_linear(
     backend: &MlxBackend,
     lin: &LinearWeights,
 ) -> Result<Option<DFlashLinearDesc>, ModelError> {
@@ -129,7 +140,7 @@ fn inspect_linear(
     Ok(None)
 }
 
-fn inspect_embedding(
+pub(super) fn inspect_embedding(
     backend: &MlxBackend,
     emb: &EmbeddingWeights,
     hidden_size: usize,
@@ -209,7 +220,7 @@ fn inspect_embedding(
     }
 }
 
-fn empty_linear_desc() -> DFlashLinearDesc {
+pub(super) fn empty_linear_desc() -> DFlashLinearDesc {
     DFlashLinearDesc {
         w_buf: 0,
         w_off: 0,
@@ -434,6 +445,71 @@ impl DFlash2DraftModel {
         self.propose_block(target, backend, anchor, ring, temperature, uniforms)
     }
 
+    /// Runs optional raw-buffer context KV scatter + full 5-layer `DFlash2` draft inside ONE Metal
+    /// 3/4 CB (`0` MLX ops when consuming taps straight from direct `Qwen4`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_propose_block_direct_raw(
+        &self,
+        target: &Qwen4MoeModel,
+        backend: &MlxBackend,
+        anchor: TokenId,
+        ring: &mut DFlashKvRing,
+        pending_raw: Option<(RawBuf, bool, usize)>,
+        temperature: f32,
+        uniforms: &[f32],
+    ) -> Result<Option<SelectedDraftPath>, ModelError> {
+        let Some(plan) = self.resolve_direct_plan(target, backend)? else {
+            return Ok(None);
+        };
+        let (ctx_raw, ctx_is_f16, n_ctx) = match pending_raw {
+            Some((buf, f16, n)) if n > 0 && n <= 8 => (Some(buf), f16, n),
+            Some((_, _, 0)) | None => (None, false, 0),
+            Some(_) => return Ok(None),
+        };
+        self.exec_direct_dflash_core(
+            &plan,
+            backend,
+            anchor,
+            ring,
+            ctx_raw,
+            ctx_is_f16,
+            n_ctx,
+            temperature,
+            uniforms,
+        )
+    }
+
+    /// Scatters `n_ctx <= 8` raw direct-Metal taps into `ring` (`anchor_id = u32::MAX` early exit)
+    /// at end-of-turn so `HotSession` Turn 2 keeps a 100% up-to-date `DFlashKvRing`.
+    pub(super) fn append_context_raw_direct(
+        &self,
+        target: &Qwen4MoeModel,
+        backend: &MlxBackend,
+        raw: RawBuf,
+        is_f16: bool,
+        n_ctx: usize,
+        ring: &mut DFlashKvRing,
+    ) -> Result<bool, ModelError> {
+        if n_ctx == 0 || n_ctx > 8 {
+            return Ok(n_ctx == 0);
+        }
+        let Some(plan) = self.resolve_direct_plan(target, backend)? else {
+            return Ok(false);
+        };
+        let _ = self.exec_direct_dflash_core(
+            &plan,
+            backend,
+            TokenId(u32::MAX),
+            ring,
+            Some(raw),
+            is_f16,
+            n_ctx,
+            0.0,
+            &[],
+        )?;
+        Ok(true)
+    }
+
     #[allow(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -484,7 +560,38 @@ impl DFlash2DraftModel {
         } else {
             (None, false, 0usize)
         };
+        let out = self.exec_direct_dflash_core(
+            &plan,
+            backend,
+            anchor,
+            ring,
+            ctx_raw,
+            ctx_is_f16,
+            n_ctx,
+            temperature,
+            uniforms,
+        )?;
+        drop(owned_ctx);
+        Ok(out)
+    }
 
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::similar_names
+    )]
+    fn exec_direct_dflash_core(
+        &self,
+        plan: &DFlashPlanDesc,
+        backend: &MlxBackend,
+        anchor: TokenId,
+        ring: &mut DFlashKvRing,
+        ctx_raw: Option<RawBuf>,
+        ctx_is_f16: bool,
+        n_ctx: usize,
+        temperature: f32,
+        uniforms: &[f32],
+    ) -> Result<Option<SelectedDraftPath>, ModelError> {
         let max_ctx = ring.max_ctx_tokens;
         let n_kv = to_i32(self.config.num_key_value_heads)?;
         let max_ctx_i32 = to_i32(max_ctx)?;
@@ -578,7 +685,7 @@ impl DFlash2DraftModel {
         backend.sync_for_metal();
 
         let step_out = oxil_metal::dflash_step(
-            &plan,
+            plan,
             ctx_raw,
             ctx_is_f16,
             u32::try_from(n_ctx).unwrap_or(0),
@@ -599,12 +706,14 @@ impl DFlash2DraftModel {
             prefer_metal4_queue(),
         )
         .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
-        drop(owned_ctx);
 
         if n_ctx > 0 {
             ring.seq_pos += n_ctx;
             ring.ctx_len = new_ctx_len;
             ring.write_head = (ring.write_head + n_ctx) % max_ctx;
+        }
+        if anchor.0 == u32::MAX {
+            return Ok(None);
         }
 
         let slots = self.config.num_proposals();

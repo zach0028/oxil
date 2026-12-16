@@ -14,9 +14,23 @@ fn main() {
         "cpp/oxil_qgemm.mm",
         "cpp/oxil_dflash.hpp",
         "cpp/oxil_dflash.mm",
+        "cpp/oxil_qwen4.hpp",
+        "cpp/oxil_qwen4.mm",
+        "cpp/oxil_qwen4_encode.mm",
+        "cpp/oxil_qwen4_attn.mm",
+        "cpp/oxil_qwen4_commit.mm",
         "cpp/shaders/qgemm_m3.hpp",
+        "cpp/shaders/qgemm_m3_qmv.hpp",
         "cpp/shaders/qgemm_m4_nax.hpp",
         "cpp/shaders/dflash_1cb.hpp",
+        "cpp/shaders/qwen4_quant_helpers.hpp",
+        "cpp/shaders/qwen4_hc_ple.hpp",
+        "cpp/shaders/qwen4_hc_fused.hpp",
+        "cpp/shaders/qwen4_gdn.hpp",
+        "cpp/shaders/qwen4_qsa_prep.hpp",
+        "cpp/shaders/qwen4_qsa_attn.hpp",
+        "cpp/shaders/qwen4_moe_common.hpp",
+        "cpp/shaders/qwen4_moe.hpp",
     ];
     for file in watched {
         println!("cargo:rerun-if-changed={file}");
@@ -28,6 +42,10 @@ fn main() {
         .file("cpp/oxil_arena.mm")
         .file("cpp/oxil_qgemm.mm")
         .file("cpp/oxil_dflash.mm")
+        .file("cpp/oxil_qwen4.mm")
+        .file("cpp/oxil_qwen4_encode.mm")
+        .file("cpp/oxil_qwen4_attn.mm")
+        .file("cpp/oxil_qwen4_commit.mm")
         .include("cpp")
         .flag("-fobjc-arc")
         .flag_if_supported("-std=c++20")

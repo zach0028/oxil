@@ -37,10 +37,14 @@ class OxilCommandStream {
   void set_buffer(const BufRef& ref, std::uint32_t index);
   void set_bytes(const void* data, std::size_t length, std::uint32_t index);
   void dispatch(MTLSize grid_tgs, MTLSize tg_threads);
+  void dispatch_indirect(const BufRef& indirect_buf, MTLSize tg_threads);
   void barrier();
 
   // Commits the active command buffer asynchronously (for 2-CB Early-Kick pipelining).
   void commit();
+
+  // Enqueues a Metal 4 GPU-side queue wait so this stream executes strictly after `prev.commit()`.
+  void wait_for(const OxilCommandStream& prev);
 
   // Ends encoding if active, commits, and waits until GPU execution completes.
   void commit_and_wait();

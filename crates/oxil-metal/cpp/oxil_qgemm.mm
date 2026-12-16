@@ -19,13 +19,28 @@ namespace {
 
 id<MTLComputePipelineState> get_qgemm_pso(
     const char* fn_name, std::uint32_t bits, std::uint32_t gs) {
+  std::uint64_t h = 14695981039346656037ULL;
+  for (const char* p = fn_name; *p; ++p) {
+    h ^= static_cast<std::uint8_t>(*p);
+    h *= 1099511628211ULL;
+  }
+  h ^= (static_cast<std::uint64_t>(bits) << 40u) ^ (static_cast<std::uint64_t>(gs) << 48u);
+  thread_local std::unordered_map<std::uint64_t, id<MTLComputePipelineState>> tl_cache;
+  auto it = tl_cache.find(h);
+  if (it != tl_cache.end()) return it->second;
+
   auto& ctx = OxilContext::instance();
   const bool bf16_mma = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lang_ver = bf16_mma ? 32u : 31u;
   const std::string key = std::string(fn_name) + "_b" + std::to_string(bits) +
                           "_g" + std::to_string(gs) + (bf16_mma ? "_a9" : "_a7");
-  std::string src = build_qgemm_m3_source(bf16_mma, static_cast<int>(bits), static_cast<int>(gs));
-  return ctx.get_pipeline(key, src.c_str(), fn_name, lang_ver);
+  id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
+  if (!pso) {
+    std::string src = build_qgemm_m3_source(bf16_mma, static_cast<int>(bits), static_cast<int>(gs));
+    pso = ctx.get_pipeline(key, src.c_str(), fn_name, lang_ver);
+  }
+  tl_cache.emplace(h, pso);
+  return pso;
 }
 
 void validate_qgemm_args(
@@ -70,7 +85,7 @@ void encode_qgemm_impl(
     return;
   }
 
-  if (m <= 2 && variant == 0u) {
+  if (m <= 2u && variant == 0u) {
     id<MTLComputePipelineState> pso = get_qgemm_pso("oxil_qmv_vec_l12", bits, gs);
     stream.set_pipeline(pso);
     stream.set_buffer(x, 0);
@@ -79,7 +94,10 @@ void encode_qgemm_impl(
     stream.set_buffer(b, 3);
     stream.set_buffer(y, 4);
     stream.set_bytes(&params, sizeof(params), 5);
-    stream.dispatch(MTLSizeMake(1, (n + 7u) / 8u, 1), MTLSizeMake(128, 1, 1));
+    const std::uint32_t rows_tg = (m == 1u)
+        ? ((bits == 4u && (k & 255u) == 0u) ? 16u : 8u)
+        : 4u;
+    stream.dispatch(MTLSizeMake(1, (n + rows_tg - 1u) / rows_tg, 1), MTLSizeMake(64, 1, 1));
     return;
   }
 
@@ -95,8 +113,6 @@ void encode_qgemm_impl(
     stream.barrier();
   }
 
-  // Auto-select WN=4 (64 rows/TG, 0 cross-SG barriers, 96% DRAM roofline) for N >= 4096,
-  // and WK=4 (8 rows/TG, 256+ TGs hiding DRAM latency) for N < 4096.
   const bool use_wn4 = (variant == 1u) || (variant == 0u && n >= 4096u);
   if (use_wn4) {
     id<MTLComputePipelineState> pso = get_qgemm_pso("oxil_qgemm_mma_wn4", bits, gs);
@@ -108,7 +124,7 @@ void encode_qgemm_impl(
     stream.set_buffer(b, 4);
     stream.set_buffer(y, 5);
     stream.set_bytes(&params, sizeof(params), 6);
-    stream.dispatch(MTLSizeMake(1, (n + 63u) / 64u, 1), MTLSizeMake(128, 1, 1));
+    stream.dispatch(MTLSizeMake(1, (n + 31u) / 32u, 1), MTLSizeMake(128, 1, 1));
   } else {
     id<MTLComputePipelineState> pso = get_qgemm_pso("oxil_qgemm_mma_fast", bits, gs);
     stream.set_pipeline(pso);
@@ -208,26 +224,40 @@ void encode_lm_head_argmax(
     std::uint32_t dtype_flags) {
   const std::uint32_t n_tiles = (n + 15u) / 16u;
   const std::uint64_t tile_bytes = static_cast<std::uint64_t>(m) * n_tiles * 4ULL;
-  BufRef xm = arena.alloc_scratch(8ULL * k * 2ULL);
-  BufRef xu = arena.alloc_scratch(32ULL);
   BufRef tile_vals = arena.alloc_scratch(tile_bytes);
   BufRef tile_ids = arena.alloc_scratch(tile_bytes);
-
-  encode_prescale_x(stream, x, xm, xu, m, k, (dtype_flags & 1u) != 0u);
-  stream.barrier();
-
   QgemmParams params{m, n, k, gs, bits, 0u, 0u, dtype_flags};
-  id<MTLComputePipelineState> pso1 = get_qgemm_pso("oxil_lm_head_argmax_stage1", bits, gs);
-  stream.set_pipeline(pso1);
-  stream.set_buffer(xm, 0);
-  stream.set_buffer(xu, 1);
-  stream.set_buffer(w, 2);
-  stream.set_buffer(s, 3);
-  stream.set_buffer(b, 4);
-  stream.set_buffer(tile_vals, 5);
-  stream.set_buffer(tile_ids, 6);
-  stream.set_bytes(&params, sizeof(params), 7);
-  stream.dispatch(MTLSizeMake(1, (n + 63u) / 64u, 1), MTLSizeMake(128, 1, 1));
+
+  if (m <= 2u) {
+    id<MTLComputePipelineState> pso1 = get_qgemm_pso("oxil_lm_head_argmax_f32_stage1", bits, gs);
+    stream.set_pipeline(pso1);
+    stream.set_buffer(x, 0);
+    stream.set_buffer(w, 1);
+    stream.set_buffer(s, 2);
+    stream.set_buffer(b, 3);
+    stream.set_buffer(tile_vals, 4);
+    stream.set_buffer(tile_ids, 5);
+    stream.set_bytes(&params, sizeof(params), 6);
+    const std::uint32_t tg = (m == 1u && bits == 4u && (k & 255u) == 0u) ? 64u : 128u;
+    stream.dispatch(MTLSizeMake(1, n_tiles, 1), MTLSizeMake(tg, 1, 1));
+  } else {
+    BufRef xm = arena.alloc_scratch(8ULL * k * 2ULL);
+    BufRef xu = arena.alloc_scratch(32ULL);
+    encode_prescale_x(stream, x, xm, xu, m, k, (dtype_flags & 1u) != 0u);
+    stream.barrier();
+
+    id<MTLComputePipelineState> pso1 = get_qgemm_pso("oxil_lm_head_argmax_stage1", bits, gs);
+    stream.set_pipeline(pso1);
+    stream.set_buffer(xm, 0);
+    stream.set_buffer(xu, 1);
+    stream.set_buffer(w, 2);
+    stream.set_buffer(s, 3);
+    stream.set_buffer(b, 4);
+    stream.set_buffer(tile_vals, 5);
+    stream.set_buffer(tile_ids, 6);
+    stream.set_bytes(&params, sizeof(params), 7);
+    stream.dispatch(MTLSizeMake(1, (n + 31u) / 32u, 1), MTLSizeMake(128, 1, 1));
+  }
 
   stream.barrier();
 

@@ -116,12 +116,177 @@ pub(crate) mod raw {
         pair_scores: Vec<f32>,
     }
 
+    #[derive(Clone)]
+    struct Qwen4HcDesc {
+        hc_norm_buf: u64,
+        hc_norm_off: u64,
+        norm_groups: u32,
+        hc_lowrank: u32,
+        has_fused_inject: bool,
+        down_proj: Vec<DFlashLinearDesc>,
+        up_proj: DFlashLinearDesc,
+    }
+
+    #[derive(Clone)]
+    struct Qwen4PleDesc {
+        present: bool,
+        ple_embed_dim: u32,
+        state_len: u32,
+        kernel_size: u32,
+        dilation: u32,
+        kv_proj: Vec<DFlashLinearDesc>,
+        norm_key_buf: u64,
+        norm_key_off: u64,
+        norm_key_groups: u32,
+        norm_query_buf: u64,
+        norm_query_off: u64,
+        norm_query_groups: u32,
+        norm_conv_buf: u64,
+        norm_conv_off: u64,
+        norm_conv_groups: u32,
+        conv1d_w_buf: u64,
+        conv1d_w_off: u64,
+    }
+
+    #[derive(Clone)]
+    struct Qwen4GdnDesc {
+        num_k_heads: u32,
+        num_v_heads: u32,
+        head_dim: u32,
+        use_sigmoid_gate: bool,
+        a_log_dtype: u32,
+        in_proj_all: Vec<DFlashLinearDesc>,
+        conv1d_w_buf: u64,
+        conv1d_w_off: u64,
+        a_log_buf: u64,
+        a_log_off: u64,
+        dt_bias_buf: u64,
+        dt_bias_off: u64,
+        norm_w_buf: u64,
+        norm_w_off: u64,
+        out_proj: DFlashLinearDesc,
+    }
+
+    #[derive(Clone)]
+    struct Qwen4QsaDesc {
+        num_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        idx_heads: u32,
+        idx_dim: u32,
+        compress_ratio: u32,
+        block_topk: u32,
+        rope_theta: f32,
+        scale: f32,
+        qkv_idx_proj: Vec<DFlashLinearDesc>,
+        q_norm_buf: u64,
+        q_norm_off: u64,
+        k_norm_buf: u64,
+        k_norm_off: u64,
+        q_idx_ln_buf: u64,
+        q_idx_ln_off: u64,
+        k_idx_ln_buf: u64,
+        k_idx_ln_off: u64,
+        o_proj: DFlashLinearDesc,
+    }
+
+    #[derive(Clone)]
+    struct Qwen4MoeDesc {
+        num_experts: u32,
+        top_k: u32,
+        intermediate_size: u32,
+        norm_topk_prob: bool,
+        has_packed_sg: bool,
+        router: DFlashLinearDesc,
+        sh_gate: DFlashLinearDesc,
+        rt_gate_up: DFlashLinearDesc,
+        rt_down: DFlashLinearDesc,
+        sh_gate_up: DFlashLinearDesc,
+        sh_down: DFlashLinearDesc,
+    }
+
+    #[derive(Clone)]
+    struct Qwen4LayerDesc {
+        is_full_attn: bool,
+        attn_hc: Qwen4HcDesc,
+        mlp_hc: Qwen4HcDesc,
+        ple: Qwen4PleDesc,
+        gdn: Qwen4GdnDesc,
+        qsa: Qwen4QsaDesc,
+        moe: Qwen4MoeDesc,
+    }
+
+    #[derive(Clone)]
+    struct Qwen4PlanDesc {
+        hidden_size: u32,
+        hc_count: u32,
+        vocab_size: u32,
+        rms_norm_eps: f32,
+        act_is_f16: bool,
+        embed_tokens: DFlashLinearDesc,
+        final_hc: Qwen4HcDesc,
+        lm_head: DFlashLinearDesc,
+        layers: Vec<Qwen4LayerDesc>,
+    }
+
+    #[derive(Clone)]
+    struct Qwen4LayerCacheDesc {
+        // GDN slots (valid when !is_full_attn)
+        gdn_state_buf: u64,
+        gdn_state_off: u64,
+        gdn_conv_buf: u64,
+        gdn_conv_off: u64,
+        gdn_has_state: bool,
+        ple_conv_buf: u64,
+        ple_conv_off: u64,
+        // QSA slots (valid when is_full_attn)
+        kv_is_tq4: bool,
+        kv_cap: u32,
+        kv_offset: u32,
+        rope_offset: i32,
+        k_main_buf: u64,
+        k_main_off: u64,
+        k_sc_buf: u64,
+        k_sc_off: u64,
+        v_main_buf: u64,
+        v_main_off: u64,
+        v_sc_buf: u64,
+        v_sc_off: u64,
+        raw_tail_buf: u64,
+        raw_tail_off: u64,
+        raw_tail_len: u32,
+        pooled_buf: u64,
+        pooled_off: u64,
+        pooled_blocks: u32,
+        quest_buf: u64,
+        quest_off: u64,
+        quest_pages: u32,
+        quest_page_blocks: u32,
+        quest_page_topk: u32,
+    }
+
+    struct Qwen4StepOut {
+        argmax_tokens: Vec<u32>,
+        taps_mtl_buf: u64,
+        taps_offset: u64,
+        taps_is_f16: bool,
+        snap_gen: u64,
+    }
+
+    struct Qwen4CommitOut {
+        taps_mtl_buf: u64,
+        taps_offset: u64,
+        taps_is_f16: bool,
+    }
+
     unsafe extern "C++" {
         include!("oxil_qgemm.hpp");
         include!("oxil_dflash.hpp");
+        include!("oxil_qwen4.hpp");
 
         fn oxil_metal_probe_caps() -> MetalCapsRaw;
         fn oxil_metal_selftest() -> bool;
+        fn oxil_metal_qwen4_selftest() -> bool;
 
         fn oxil_metal_pin_weight(mtl_buf: u64);
         fn oxil_metal_commit_weights();
@@ -151,6 +316,37 @@ pub(crate) mod raw {
             vocab_sub_n: u32,
             prefer_metal4: bool,
         ) -> Result<DFlashStepOut>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn oxil_metal_qwen4_forward_step(
+            plan: &Qwen4PlanDesc,
+            caches: &[Qwen4LayerCacheDesc],
+            tok_ids: &[u32],
+            trunk_len: u32,
+            fork_idx: u32,
+            ple_emb_buf: u64,
+            ple_emb_off: u64,
+            ple_emb_is_f16: bool,
+            tap_layers: &[u32],
+            tap_mode: u32,
+            logits_out_buf: u64,
+            logits_out_off: u64,
+            oracle_out_buf: u64,
+            oracle_out_off: u64,
+            in_place_commit: bool,
+            prefer_metal4: bool,
+        ) -> Result<Qwen4StepOut>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn oxil_metal_qwen4_commit_step(
+            plan: &Qwen4PlanDesc,
+            caches: &[Qwen4LayerCacheDesc],
+            commit_indices: &[u32],
+            trunk_len: u32,
+            fork_idx: u32,
+            expected_snap_gen: u64,
+            prefer_metal4: bool,
+        ) -> Result<Qwen4CommitOut>;
 
         #[allow(clippy::too_many_arguments)]
         fn oxil_metal_qgemm_raw(

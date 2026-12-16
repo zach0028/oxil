@@ -138,7 +138,19 @@ impl AttentionLayerCache {
         }
 
         let combined = match self.raw_index_tail.take() {
-            Some(tail) if self.raw_index_tail_len > 0 => backend.concat2(&tail, new_raw, 1)?,
+            Some(tail) if self.raw_index_tail_len > 0 => {
+                let tail_cap = tail.shape().get(1).copied().unwrap_or(0);
+                let active_tail = if tail_cap > self.raw_index_tail_len {
+                    backend.slice(
+                        &tail,
+                        &[0, 0, 0],
+                        &[to_i32(b)?, to_i32(self.raw_index_tail_len)?, to_i32(dim)?],
+                    )?
+                } else {
+                    tail
+                };
+                backend.concat2(&active_tail, new_raw, 1)?
+            }
             _ => new_raw.clone(),
         };
         let combined_len = self.raw_index_tail_len + add_len;

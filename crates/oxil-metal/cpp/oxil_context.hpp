@@ -45,6 +45,9 @@ class OxilContext {
 #endif
   const GpuCaps& caps() const noexcept { return caps_; }
 
+  // Fast lock-checked cache lookup without building shader source.
+  id<MTLComputePipelineState> find_pipeline(const std::string& cache_key) const;
+
   // Compiles (or fetches from cache / MTLBinaryArchive) a compute pipeline state.
   // `lang_ver`: 0 = default (3.1), 32 = Metal 3.2 (bfloat), 40 = Metal 4.0 (MPP NAX).
   id<MTLComputePipelineState> get_pipeline(

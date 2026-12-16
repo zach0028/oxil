@@ -85,6 +85,11 @@ impl Qwen4MoeModel {
         cache: &mut Qwen4Cache,
         capture_layers: bool,
     ) -> Result<(Tensor, Vec<Tensor>), ModelError> {
+        if let Some(direct) =
+            self.try_forward_decode_one_direct(backend, token, cache, capture_layers)?
+        {
+            return Ok(direct);
+        }
         if !capture_layers {
             return Ok((self.forward_decode_one(backend, token, cache)?, Vec::new()));
         }
@@ -126,6 +131,22 @@ impl Qwen4MoeModel {
         tokens: &[TokenId],
         cache: &mut Qwen4Cache,
     ) -> Result<Tensor, ModelError> {
+        if let Some(dir) = self.try_forward_verify_direct(
+            backend,
+            tokens,
+            tokens.len(),
+            0,
+            cache,
+            &[],
+            DFlashTapMode::LayerOutputMean,
+            true,
+        )? {
+            let commit_indices: Vec<usize> = (0..tokens.len()).collect();
+            let _ = self.commit_verify_direct(cache, &dir.state, &commit_indices)?;
+            if let Some(logits) = dir.logits {
+                return Ok(logits);
+            }
+        }
         let (logits, _, state, _) = self.forward_verify_batch_tapped(
             backend,
             tokens,

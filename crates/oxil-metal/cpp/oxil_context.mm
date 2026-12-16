@@ -220,6 +220,12 @@ void OxilContext::init_residency() {
 #endif
 }
 
+id<MTLComputePipelineState> OxilContext::find_pipeline(const std::string& cache_key) const {
+  std::lock_guard<std::mutex> lk(pso_mu_);
+  auto it = pso_cache_.find(cache_key);
+  return (it != pso_cache_.end()) ? it->second : nil;
+}
+
 id<MTLComputePipelineState> OxilContext::get_pipeline(
     const std::string& cache_key,
     const char* source_utf8,

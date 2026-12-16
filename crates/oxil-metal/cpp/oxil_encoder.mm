@@ -167,6 +167,22 @@ void OxilCommandStream::dispatch(MTLSize grid_tgs, MTLSize tg_threads) {
   [enc_m3_ dispatchThreadgroups:grid_tgs threadsPerThreadgroup:tg_threads];
 }
 
+void OxilCommandStream::dispatch_indirect(const BufRef& indirect_buf, MTLSize tg_threads) {
+  id<MTLBuffer> buf = OxilArena::unwrap(indirect_buf);
+  if (use_m4_) {
+#if OXIL_HAS_METAL4_SDK
+    if (@available(macOS 26.0, *)) {
+      const std::uint64_t addr = buf ? (buf.gpuAddress + indirect_buf.offset) : 0ULL;
+      [enc_m4_ dispatchThreadgroupsWithIndirectBuffer:addr threadsPerThreadgroup:tg_threads];
+      return;
+    }
+#endif
+  }
+  [enc_m3_ dispatchThreadgroupsWithIndirectBuffer:buf
+                             indirectBufferOffset:indirect_buf.offset
+                            threadsPerThreadgroup:tg_threads];
+}
+
 void OxilCommandStream::barrier() {
   if (use_m4_) {
 #if OXIL_HAS_METAL4_SDK
@@ -191,7 +207,10 @@ void OxilCommandStream::commit() {
       }
       [cb_m4_ endCommandBuffer];
       id<MTL4CommandBuffer> cbs[1] = {cb_m4_};
-      [OxilContext::instance().queue_m4() commit:cbs count:1];
+      id<MTL4CommandQueue> q = OxilContext::instance().queue_m4();
+      [q commit:cbs count:1];
+      const std::uint64_t target = ++event_val_;
+      [q signalEvent:event_m4_ value:target];
       return;
     }
 #endif
@@ -205,13 +224,24 @@ void OxilCommandStream::commit() {
   }
 }
 
+void OxilCommandStream::wait_for(const OxilCommandStream& prev) {
+  if (use_m4_ && prev.use_m4_) {
+#if OXIL_HAS_METAL4_SDK
+    if (@available(macOS 26.0, *)) {
+      if (prev.event_m4_ && prev.event_val_ > 0ULL) {
+        [OxilContext::instance().queue_m4() waitForEvent:prev.event_m4_ value:prev.event_val_];
+      }
+    }
+#endif
+  }
+}
+
 void OxilCommandStream::commit_and_wait() {
   if (use_m4_) {
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
       commit();
-      const std::uint64_t target = ++event_val_;
-      [OxilContext::instance().queue_m4() signalEvent:event_m4_ value:target];
+      const std::uint64_t target = event_val_;
       while (event_m4_.signaledValue < target) {
         [event_m4_ waitUntilSignaledValue:target timeoutMS:5000];
       }
