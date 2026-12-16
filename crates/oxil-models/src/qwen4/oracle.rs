@@ -57,21 +57,11 @@ impl Qwen4MoeModel {
         let embedded = backend.reshape(&emb_2d, &[1, 1, h])?;
         let mut hidden = backend.tile(&embedded, &[1, 1, hc])?;
         let tok_slice = [token];
-        let mut traces = Vec::with_capacity(if capture_layers {
-            self.layers.len()
-        } else {
-            0
-        });
+        let mut traces = Vec::with_capacity(if capture_layers { self.layers.len() } else { 0 });
 
         for (layer, slot) in self.layers.iter().zip(cache.layers.iter_mut()) {
-            let (after_attn, pending, _) = layer.forward_prefill_step_tapped(
-                backend,
-                &hidden,
-                None,
-                &tok_slice,
-                slot,
-                None,
-            )?;
+            let (after_attn, pending, _) = layer
+                .forward_prefill_step_tapped(backend, &hidden, None, &tok_slice, slot, None)?;
             hidden = match pending {
                 Some((branch, inj)) => GatedResidual::inject(backend, &after_attn, &branch, &inj)?,
                 None => after_attn,
@@ -96,10 +86,7 @@ impl Qwen4MoeModel {
         capture_layers: bool,
     ) -> Result<(Tensor, Vec<Tensor>), ModelError> {
         if !capture_layers {
-            return Ok((
-                self.forward_decode_one(backend, token, cache)?,
-                Vec::new(),
-            ));
+            return Ok((self.forward_decode_one(backend, token, cache)?, Vec::new()));
         }
         let h = to_i32(self.config.hidden_size)?;
         let hc = to_i32(self.config.hc_count)?;

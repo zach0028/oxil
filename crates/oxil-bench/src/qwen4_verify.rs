@@ -6,9 +6,7 @@ use std::time::Instant;
 
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
 use oxil_engine::current_phys_footprint;
-use oxil_models::{
-    DFlashTapMode, KvQuantMode, MtpDecodeStats, Qwen4LoadOptions, Qwen4MoeModel,
-};
+use oxil_models::{DFlashTapMode, KvQuantMode, MtpDecodeStats, Qwen4LoadOptions, Qwen4MoeModel};
 use serde::Serialize;
 
 use crate::dflash_compare::{run_dflash_compare, run_mtp_compare};

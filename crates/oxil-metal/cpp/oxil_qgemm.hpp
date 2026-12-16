@@ -20,7 +20,8 @@ void encode_prescale_x(
     const BufRef& x_mma,
     const BufRef& x_unscale,
     std::uint32_t m,
-    std::uint32_t k);
+    std::uint32_t k,
+    bool x_f16 = false);
 
 void encode_qgemm_auto(
     OxilCommandStream& stream,
@@ -38,7 +39,8 @@ void encode_qgemm_auto(
     std::uint32_t prefix_rows = 0u,
     std::uint32_t tail_start = 0u,
     const BufRef* prescaled_x = nullptr,
-    const BufRef* prescaled_unscale = nullptr);
+    const BufRef* prescaled_unscale = nullptr,
+    std::uint32_t dtype_flags = 0u);
 
 void encode_dense_bf16_auto(
     OxilCommandStream& stream,
@@ -50,7 +52,8 @@ void encode_dense_bf16_auto(
     std::uint32_t n,
     std::uint32_t k,
     const BufRef* prescaled_x = nullptr,
-    const BufRef* prescaled_unscale = nullptr);
+    const BufRef* prescaled_unscale = nullptr,
+    std::uint32_t dtype_flags = 0u);
 
 void encode_lm_head_argmax(
     OxilCommandStream& stream,
@@ -64,7 +67,8 @@ void encode_lm_head_argmax(
     std::uint32_t k,
     std::uint32_t bits,
     std::uint32_t gs,
-    const BufRef& argmax_shared_out);
+    const BufRef& argmax_shared_out,
+    std::uint32_t dtype_flags = 0u);
 #endif
 
 MetalCapsRaw oxil_metal_probe_caps();

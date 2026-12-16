@@ -50,8 +50,54 @@ pub(super) fn gather_tree_seq_3d(
     Ok(backend.concat2(&a, &b, 1)?)
 }
 
+/// Returns `true` unless the user disables dynamic MoE-aware draft depth via `OXIL_NO_DYNAMIC_K=1`.
+#[must_use]
+pub(super) fn dynamic_k_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("OXIL_NO_DYNAMIC_K").as_deref(),
+            Ok("1" | "true" | "TRUE")
+        )
+    })
+}
+
+/// Chooses the lossless MoE-aware draft depth `k* in 2..=max_props` maximizing expected
+/// committed tokens per unit step cost `E(k) / C(1 + k)`, where `C(L)` models Qwen4-35B-A3B's
+/// expected unique routed experts `U(L) = 256 * (1 - (248/256)^L)` plus fixed draft/dense work.
+#[must_use]
+pub(super) fn choose_dynamic_k(trunk_cum: &[f32], max_props: usize) -> usize {
+    if max_props <= 2 || !dynamic_k_enabled() || trunk_cum.is_empty() {
+        return max_props;
+    }
+    let u_experts = |l: usize| -> f32 {
+        let miss = (248.0_f32 / 256.0_f32).powi(i32::try_from(l).unwrap_or(8));
+        256.0_f32 * (1.0_f32 - miss)
+    };
+    let u_max = u_experts(1 + max_props).max(1.0);
+    let mut best_k = max_props;
+    let mut best_rate = -1.0_f32;
+    let mut exp_toks = 1.0_f32;
+    let limit = max_props.min(trunk_cum.len());
+    for (i, &p) in trunk_cum.iter().enumerate().take(limit) {
+        let k = i + 1;
+        exp_toks += p;
+        if k < 2 {
+            continue;
+        }
+        // ~42% fixed per-step work (DFlash2 + dense/QSA/GDN/lm_head) + ~58% MoE expert reads.
+        let cost = 0.42_f32 + 0.58_f32 * (u_experts(1 + k) / u_max);
+        let rate = exp_toks / cost;
+        if rate > best_rate {
+            best_rate = rate;
+            best_k = k;
+        }
+    }
+    best_k
+}
+
 /// Depth-decay factor calibrating DFlash2's raw softmax confidence against empirical acceptance.
-const DEPTH_DISCOUNT: f32 = 0.90;
+pub(super) const DEPTH_DISCOUNT: f32 = 0.90;
 /// Minimum conditional probability of the #2 candidate at fork depth `f` to consider branching.
 const MIN_ALT_ROOT_PROB: f32 = 0.14;
 /// Minimum expected-token gain (`E[tree] - E[linear]`) required before replacing linear tail slots.
@@ -360,5 +406,16 @@ mod tests {
             assert_eq!(out_trunk.accepted_tokens, vec![TokenId(10), TokenId(12)]);
             assert_eq!(out_trunk.bonus_or_fix, TokenId(77));
         }
+    }
+
+    #[test]
+    fn choose_dynamic_k_adapts_depth_to_confidence() {
+        let high = [0.90_f32, 0.81, 0.73, 0.65, 0.59, 0.53, 0.47];
+        assert_eq!(choose_dynamic_k(&high, 7), 7);
+        let low = [0.18_f32, 0.04, 0.01, 0.002, 0.0005, 0.0001, 0.00002];
+        assert_eq!(choose_dynamic_k(&low, 7), 2);
+        let mid = [0.85_f32, 0.72, 0.60, 0.12, 0.03, 0.01, 0.002];
+        let k_mid = choose_dynamic_k(&mid, 7);
+        assert!((3..=4).contains(&k_mid), "unexpected k_mid={k_mid}");
     }
 }

@@ -691,6 +691,7 @@ version = "0.1.7"
 dependencies = [
  "cxx",
  "cxx-build",
+ "oxil-metal",
  "thiserror",
 ]
 
@@ -742,6 +743,15 @@ dependencies = [
  "oxil-backend",
  "serde",
  "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "oxil-metal"
+version = "0.1.7"
+dependencies = [
+ "cxx",
+ "cxx-build",
  "thiserror",
 ]
 

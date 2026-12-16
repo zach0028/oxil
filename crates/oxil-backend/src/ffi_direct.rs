@@ -35,6 +35,8 @@ pub(crate) mod raw_direct {
         pub mtl_buf: u64,
         pub offset: u64,
         pub nbytes: u64,
+        /// `0 = BF16`, `1 = F16`, `2 = F32`, `3 = U32`, `4 = U8`, `5 = I32`, `99 = other`.
+        pub dtype: u32,
         pub is_contiguous: bool,
         pub is_donatable: bool,
     }

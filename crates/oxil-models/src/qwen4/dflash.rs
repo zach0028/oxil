@@ -1,7 +1,7 @@
 //! `DFlash2` 5-layer causal sliding-window block-diffusion draft model.
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
 
@@ -9,6 +9,7 @@ use crate::ModelError;
 use crate::qwen4::Qwen4MoeModel;
 use crate::qwen4::dflash_config::{DFlashConfig, DFlashKvRing, DFlashTapMode};
 use crate::qwen4::dflash_conv::to_i32;
+use crate::qwen4::dflash_direct::DFlashDirectCache;
 use crate::qwen4::dflash_layer::{DFlashDecoderLayer, maybe_quantize_linear};
 use crate::qwen4::dflash_selector::{CandidateSelector, SelectedDraftPath};
 use crate::weights::{LinearWeights, WeightStore};
@@ -16,16 +17,17 @@ use crate::weights::{LinearWeights, WeightStore};
 /// Complete `DFlash2` block-diffusion speculative drafter sharing the target's `embed_tokens`
 /// and `lm_head`.
 pub struct DFlash2DraftModel {
-    config: DFlashConfig,
-    tap_mode: DFlashTapMode,
-    quantized_q8: bool,
-    fc: LinearWeights,
-    hidden_norm: Tensor,
-    layers: Vec<DFlashDecoderLayer>,
-    norm: Tensor,
-    selector: CandidateSelector,
-    attn_scale: f32,
-    mask_tiled_cache: OnceLock<Tensor>,
+    pub(super) config: DFlashConfig,
+    pub(super) tap_mode: DFlashTapMode,
+    pub(super) quantized_q8: bool,
+    pub(super) fc: LinearWeights,
+    pub(super) hidden_norm: Tensor,
+    pub(super) layers: Vec<DFlashDecoderLayer>,
+    pub(super) norm: Tensor,
+    pub(super) selector: CandidateSelector,
+    pub(super) attn_scale: f32,
+    pub(super) mask_tiled_cache: OnceLock<Tensor>,
+    pub(super) direct_plan: Mutex<Option<DFlashDirectCache>>,
 }
 
 impl DFlash2DraftModel {
@@ -77,6 +79,7 @@ impl DFlash2DraftModel {
             norm,
             selector,
             mask_tiled_cache: OnceLock::new(),
+            direct_plan: Mutex::new(None),
         })
     }
 

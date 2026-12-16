@@ -2,6 +2,10 @@
 
 mod ffi;
 
+pub use ffi::raw::{
+    DFlashConvDesc, DFlashLayerDesc, DFlashLinearDesc, DFlashPlanDesc, DFlashStepOut,
+};
+
 use thiserror::Error;
 
 /// Errors raised by the direct Metal execution engine.
@@ -43,6 +47,7 @@ impl GpuTier {
 
 /// Detected Apple Silicon Metal capabilities for the active host GPU.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct MetalCaps {
     /// Metal GPU device display name (e.g. `"Apple M1 Max"`).
     pub device_name: String,
@@ -146,7 +151,7 @@ pub fn resident_weight_count() -> u64 {
 }
 
 /// Executes a single zero-copy affine QGEMM over externally pinned `MTLBuffer`s (`1 <= M <= 8`).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
 pub fn qgemm_raw(
     x: RawBuf,
     w: RawBuf,
@@ -186,7 +191,7 @@ pub fn qgemm_raw(
 }
 
 /// Executes 2-stage fused `lm_head + tile-argmax` returning `m` greedy token IDs (`0` 8 MB DRAM write).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
 pub fn lm_head_argmax_raw(
     x: RawBuf,
     w: RawBuf,
@@ -217,6 +222,55 @@ pub fn lm_head_argmax_raw(
     )?)
 }
 
+/// Executes an entire `DFlash2` step (optional context KV scatter + 5 decoder layers +
+/// single-pass narrow-vocab `lm_head` + GPU Top-16 + bilinear selector) in ONE Metal 3/4 CB.
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+pub fn dflash_step(
+    plan: &DFlashPlanDesc,
+    ctx_hidden: Option<RawBuf>,
+    ctx_is_f16: bool,
+    n_ctx: u32,
+    write_head: u32,
+    start_pos: i32,
+    ring_k_bufs: &[u64],
+    ring_k_offs: &[u64],
+    ring_v_bufs: &[u64],
+    ring_v_offs: &[u64],
+    ring_is_f16: bool,
+    max_ctx: u32,
+    new_ctx_len: u32,
+    anchor_id: u32,
+    pos_offset: i32,
+    vocab_prefix: u32,
+    vocab_tail_start: u32,
+    vocab_sub_n: u32,
+    prefer_metal4: bool,
+) -> Result<DFlashStepOut, MetalError> {
+    let (cb, co) = ctx_hidden.map_or((0, 0), |r| (r.mtl_buf, r.offset));
+    Ok(ffi::raw::oxil_metal_dflash_step(
+        plan,
+        cb,
+        co,
+        ctx_is_f16,
+        n_ctx,
+        write_head,
+        start_pos,
+        ring_k_bufs,
+        ring_k_offs,
+        ring_v_bufs,
+        ring_v_offs,
+        ring_is_f16,
+        max_ctx,
+        new_ctx_len,
+        anchor_id,
+        pos_offset,
+        vocab_prefix,
+        vocab_tail_start,
+        vocab_sub_n,
+        prefer_metal4,
+    )?)
+}
+
 /// Benchmarks a pure-Metal affine QGEMM shape `(M, N, K, bits, gs)` in isolation (`zero MLX`).
 /// `variant`: `0` = `sram_f32`/`qmv_l12`, `1` = `mma_wk4`, `2` = fused `lm_head + tile_argmax`.
 #[allow(clippy::too_many_arguments)]
@@ -230,16 +284,8 @@ pub fn bench_qgemm(
     prefer_metal4: bool,
     variant: u32,
 ) -> Result<QgemmBenchResult, MetalError> {
-    let r = ffi::raw::oxil_metal_bench_qgemm(
-        m,
-        n,
-        k,
-        bits,
-        group_size,
-        iters,
-        prefer_metal4,
-        variant,
-    )?;
+    let r =
+        ffi::raw::oxil_metal_bench_qgemm(m, n, k, bits, group_size, iters, prefer_metal4, variant)?;
     Ok(QgemmBenchResult {
         median_us: r.median_us,
         achieved_gb_s: r.achieved_gb_s,
@@ -300,37 +346,84 @@ mod tests {
         } {
             for &bits in &[2u32, 3, 4, 5, 6, 8] {
                 let err_l1 = verify_qgemm_parity(1, 128, 512, bits, 64, use_m4, 0)?;
-                let err_m3 = verify_qgemm_parity(3, 128, 512, bits, 64, use_m4, 0)?;
-                let err_m8 = verify_qgemm_parity(8, 128, 512, bits, 64, use_m4, 1)?;
+                let err_three = verify_qgemm_parity(3, 128, 512, bits, 64, use_m4, 0)?;
+                let err_eight = verify_qgemm_parity(8, 128, 512, bits, 64, use_m4, 1)?;
                 let err_arg = verify_qgemm_parity(8, 256, 512, bits, 64, use_m4, 2)?;
                 eprintln!(
-                    "  PARITY m4={use_m4:<5} Q{bits}: qmv_l1={err_l1:.2e} mma_m3={err_m3:.2e} mma_m8={err_m8:.2e} argmax={err_arg:.1e}"
+                    "  PARITY m4={use_m4:<5} Q{bits}: qmv_l1={err_l1:.2e} mma_m3={err_three:.2e} mma_m8={err_eight:.2e} argmax={err_arg:.1e}"
                 );
                 assert!(err_l1 < 5e-3, "qmv_l1 Q{bits} parity failed: {err_l1}");
-                assert!(err_m3 < 8e-3, "mma_m3 Q{bits} parity failed: {err_m3}");
-                assert!(err_m8 < 8e-3, "mma_m8 Q{bits} parity failed: {err_m8}");
+                assert!(
+                    err_three < 8e-3,
+                    "mma_m3 Q{bits} parity failed: {err_three}"
+                );
+                assert!(
+                    err_eight < 8e-3,
+                    "mma_m8 Q{bits} parity failed: {err_eight}"
+                );
             }
         }
 
         // 2. Auto-dispatched Qwen4-35B-A3B bandwidth check (Metal 3 & Metal 4)!
         let shapes = [
-            ("GDN in_proj_all Q4 L=8", 8u32, 12352u32, 2048u32, 4u32, 64u32),
-            ("QSA qkv_idx     Q4 L=8", 8u32, 9856u32, 2048u32, 4u32, 64u32),
-            ("GDN out_proj    Q4 L=8", 8u32, 2048u32, 4096u32, 4u32, 64u32),
-            ("lm_head         Q8 L=8", 8u32, 248320u32, 2048u32, 8u32, 64u32),
-            ("GDN in_proj_all Q4 L=1", 1u32, 12352u32, 2048u32, 4u32, 64u32),
+            (
+                "GDN in_proj_all Q4 L=8",
+                8u32,
+                12352u32,
+                2048u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "QSA qkv_idx     Q4 L=8",
+                8u32,
+                9856u32,
+                2048u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "GDN out_proj    Q4 L=8",
+                8u32,
+                2048u32,
+                4096u32,
+                4u32,
+                64u32,
+            ),
+            (
+                "lm_head         Q8 L=8",
+                8u32,
+                248_320_u32,
+                2048u32,
+                8u32,
+                64u32,
+            ),
+            (
+                "GDN in_proj_all Q4 L=1",
+                1u32,
+                12352u32,
+                2048u32,
+                4u32,
+                64u32,
+            ),
         ];
         for (label, m, n, k, bits, gs) in shapes {
             let v0 = bench_qgemm(m, n, k, bits, gs, 8, false, 0)?;
             let varg = if n > 100_000 {
                 let r = bench_qgemm(m, n, k, bits, gs, 8, false, 2)?;
-                format!(" | argmax: {:6.1}us ({:5.1} GB/s)", r.median_us, r.achieved_gb_s)
+                format!(
+                    " | argmax: {:6.1}us ({:5.1} GB/s)",
+                    r.median_us, r.achieved_gb_s
+                )
             } else {
                 String::new()
             };
             let vm4 = if caps.has_metal4_queue {
                 let r = bench_qgemm(m, n, k, bits, gs, 8, true, if n > 100_000 { 2 } else { 0 })?;
-                format!(" | M4: {:6.1}us ({:5.1} GB/s)", r.median_us, r.achieved_gb_s)
+                format!(
+                    " | M4: {:6.1}us ({:5.1} GB/s)",
+                    r.median_us, r.achieved_gb_s
+                )
             } else {
                 String::new()
             };

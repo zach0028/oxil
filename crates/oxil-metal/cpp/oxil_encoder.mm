@@ -91,6 +91,23 @@ void OxilCommandStream::begin() {
   enc_m3_ = [cb_m3_ computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 }
 
+#if OXIL_HAS_METAL32_SDK
+void OxilCommandStream::use_residency_set(id<MTLResidencySet> set) {
+  if (!set) return;
+  if (use_m4_) {
+#if OXIL_HAS_METAL4_SDK
+    if (@available(macOS 26.0, *)) {
+      if (cb_m4_) [cb_m4_ useResidencySet:set];
+      return;
+    }
+#endif
+  }
+  if (@available(macOS 15.0, *)) {
+    if (cb_m3_) [cb_m3_ useResidencySet:set];
+  }
+}
+#endif
+
 void OxilCommandStream::set_pipeline(id<MTLComputePipelineState> pso) {
   if (pso == bound_pso_) return;
   bound_pso_ = pso;

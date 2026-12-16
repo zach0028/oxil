@@ -509,6 +509,16 @@ bool direct_metal_selftest() {
   }
 }
 
+static std::uint32_t encode_mlx_dtype(mx::Dtype dt) noexcept {
+  if (dt == mx::bfloat16) return 0u;
+  if (dt == mx::float16) return 1u;
+  if (dt == mx::float32) return 2u;
+  if (dt == mx::uint32) return 3u;
+  if (dt == mx::uint8) return 4u;
+  if (dt == mx::int32) return 5u;
+  return 99u;
+}
+
 MlxMetalBufInfoRaw mlx_metal_inspect_buf(const MlxArray& arr) {
   if (arr.inner.status() != mx::array::Status::available) {
     mx::array tmp = arr.inner;
@@ -523,6 +533,7 @@ MlxMetalBufInfoRaw mlx_metal_inspect_buf(const MlxArray& arr) {
       .mtl_buf = reinterpret_cast<std::uint64_t>(ptr),
       .offset = static_cast<std::uint64_t>(arr.inner.offset()),
       .nbytes = static_cast<std::uint64_t>(arr.inner.nbytes()),
+      .dtype = encode_mlx_dtype(arr.inner.dtype()),
       .is_contiguous = arr.inner.flags().row_contiguous,
       .is_donatable = arr.inner.is_donatable(),
   };

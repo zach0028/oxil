@@ -5,7 +5,8 @@
     clippy::similar_names,
     clippy::many_single_char_names,
     clippy::too_many_arguments,
-    clippy::too_many_lines
+    clippy::too_many_lines,
+    clippy::if_not_else
 )]
 
 //! Fast zero-swap numerical oracle tests for a synthetic 4-layer Affine Q4/Q8 `Qwen4MoeModel`:
@@ -263,15 +264,32 @@ fn build_mini_affine_qwen4(
             for sh in 0..ple_shards {
                 let sp = format!("{lp}.ple.ple_embedding.ngram_embedding.shards.{sh}");
                 st.push_affine_2d(backend, &mut rng, &sp, per_shard_rows, per_head_dim, 4, 32)?;
-                q_over.insert(
-                    sp,
-                    json!({ "bits": 4, "group_size": 32, "mode": "affine" }),
-                );
+                q_over.insert(sp, json!({ "bits": 4, "group_size": 32, "mode": "affine" }));
             }
-            st.push_affine_2d(backend, &mut rng, &format!("{lp}.ple.key_proj"), hc * h, ple_dim, 4, 64)?;
-            st.push_affine_2d(backend, &mut rng, &format!("{lp}.ple.value_proj"), h, ple_dim, 4, 64)?;
+            st.push_affine_2d(
+                backend,
+                &mut rng,
+                &format!("{lp}.ple.key_proj"),
+                hc * h,
+                ple_dim,
+                4,
+                64,
+            )?;
+            st.push_affine_2d(
+                backend,
+                &mut rng,
+                &format!("{lp}.ple.value_proj"),
+                h,
+                ple_dim,
+                4,
+                64,
+            )?;
             st.push_bf16(format!("{lp}.ple.norm_key.weight"), vec![h], &vec![0.0; h]);
-            st.push_bf16(format!("{lp}.ple.norm_query.weight"), vec![h], &vec![0.0; h]);
+            st.push_bf16(
+                format!("{lp}.ple.norm_query.weight"),
+                vec![h],
+                &vec![0.0; h],
+            );
             st.push_bf16(format!("{lp}.ple.norm_conv.weight"), vec![h], &vec![0.0; h]);
             st.push_bf16(
                 format!("{lp}.ple.conv1d.weight"),
@@ -283,35 +301,194 @@ fn build_mini_affine_qwen4(
         if idx != 2 {
             let conv_dim = (2 * hk + hv) * gdn_d;
             let z_dim = hv * gdn_d;
-            st.push_affine_2d(backend, &mut rng, &format!("{lp}.linear_attn.in_proj_qkv"), conv_dim, h, 4, 64)?;
-            st.push_affine_2d(backend, &mut rng, &format!("{lp}.linear_attn.in_proj_z"), z_dim, h, 4, 64)?;
-            st.push_bf16(format!("{lp}.linear_attn.in_proj_b.weight"), vec![hv, h], &rand_vec(&mut rng, hv * h, 0.02));
-            st.push_bf16(format!("{lp}.linear_attn.in_proj_a.weight"), vec![hv, h], &rand_vec(&mut rng, hv * h, 0.02));
-            st.push_bf16(format!("{lp}.linear_attn.conv1d.weight"), vec![conv_dim, 1, conv_k], &rand_vec(&mut rng, conv_dim * conv_k, 0.05));
+            st.push_affine_2d(
+                backend,
+                &mut rng,
+                &format!("{lp}.linear_attn.in_proj_qkv"),
+                conv_dim,
+                h,
+                4,
+                64,
+            )?;
+            st.push_affine_2d(
+                backend,
+                &mut rng,
+                &format!("{lp}.linear_attn.in_proj_z"),
+                z_dim,
+                h,
+                4,
+                64,
+            )?;
+            st.push_bf16(
+                format!("{lp}.linear_attn.in_proj_b.weight"),
+                vec![hv, h],
+                &rand_vec(&mut rng, hv * h, 0.02),
+            );
+            st.push_bf16(
+                format!("{lp}.linear_attn.in_proj_a.weight"),
+                vec![hv, h],
+                &rand_vec(&mut rng, hv * h, 0.02),
+            );
+            st.push_bf16(
+                format!("{lp}.linear_attn.conv1d.weight"),
+                vec![conv_dim, 1, conv_k],
+                &rand_vec(&mut rng, conv_dim * conv_k, 0.05),
+            );
             st.push_f32(format!("{lp}.linear_attn.A_log"), vec![hv], &vec![-1.0; hv]);
-            st.push_bf16(format!("{lp}.linear_attn.dt_bias"), vec![hv], &vec![0.1; hv]);
-            st.push_bf16(format!("{lp}.linear_attn.norm.weight"), vec![gdn_d], &vec![1.0; gdn_d]);
-            st.push_affine_2d(backend, &mut rng, &format!("{lp}.linear_attn.out_proj"), h, z_dim, 4, 64)?;
+            st.push_bf16(
+                format!("{lp}.linear_attn.dt_bias"),
+                vec![hv],
+                &vec![0.1; hv],
+            );
+            st.push_bf16(
+                format!("{lp}.linear_attn.norm.weight"),
+                vec![gdn_d],
+                &vec![1.0; gdn_d],
+            );
+            st.push_affine_2d(
+                backend,
+                &mut rng,
+                &format!("{lp}.linear_attn.out_proj"),
+                h,
+                z_dim,
+                4,
+                64,
+            )?;
         } else {
-            st.push_affine_2d(backend, &mut rng, &format!("{lp}.self_attn.q_proj"), fn_heads * fhd * 2, h, 4, 64)?;
-            st.push_affine_2d(backend, &mut rng, &format!("{lp}.self_attn.k_proj"), fn_kv * fhd, h, 4, 64)?;
-            st.push_affine_2d(backend, &mut rng, &format!("{lp}.self_attn.v_proj"), fn_kv * fhd, h, 4, 64)?;
-            st.push_affine_2d(backend, &mut rng, &format!("{lp}.self_attn.indexer.index_qk_proj"), (fidx_h + 1) * fidx_d, h, 4, 64)?;
-            st.push_affine_2d(backend, &mut rng, &format!("{lp}.self_attn.o_proj"), h, fn_heads * fhd, 4, 64)?;
-            st.push_bf16(format!("{lp}.self_attn.q_norm.weight"), vec![fhd], &vec![0.0; fhd]);
-            st.push_bf16(format!("{lp}.self_attn.k_norm.weight"), vec![fhd], &vec![0.0; fhd]);
-            st.push_bf16(format!("{lp}.self_attn.indexer.q_layernorm.weight"), vec![fidx_d], &vec![0.0; fidx_d]);
-            st.push_bf16(format!("{lp}.self_attn.indexer.k_layernorm.weight"), vec![fidx_d], &vec![0.0; fidx_d]);
+            st.push_affine_2d(
+                backend,
+                &mut rng,
+                &format!("{lp}.self_attn.q_proj"),
+                fn_heads * fhd * 2,
+                h,
+                4,
+                64,
+            )?;
+            st.push_affine_2d(
+                backend,
+                &mut rng,
+                &format!("{lp}.self_attn.k_proj"),
+                fn_kv * fhd,
+                h,
+                4,
+                64,
+            )?;
+            st.push_affine_2d(
+                backend,
+                &mut rng,
+                &format!("{lp}.self_attn.v_proj"),
+                fn_kv * fhd,
+                h,
+                4,
+                64,
+            )?;
+            st.push_affine_2d(
+                backend,
+                &mut rng,
+                &format!("{lp}.self_attn.indexer.index_qk_proj"),
+                (fidx_h + 1) * fidx_d,
+                h,
+                4,
+                64,
+            )?;
+            st.push_affine_2d(
+                backend,
+                &mut rng,
+                &format!("{lp}.self_attn.o_proj"),
+                h,
+                fn_heads * fhd,
+                4,
+                64,
+            )?;
+            st.push_bf16(
+                format!("{lp}.self_attn.q_norm.weight"),
+                vec![fhd],
+                &vec![0.0; fhd],
+            );
+            st.push_bf16(
+                format!("{lp}.self_attn.k_norm.weight"),
+                vec![fhd],
+                &vec![0.0; fhd],
+            );
+            st.push_bf16(
+                format!("{lp}.self_attn.indexer.q_layernorm.weight"),
+                vec![fidx_d],
+                &vec![0.0; fidx_d],
+            );
+            st.push_bf16(
+                format!("{lp}.self_attn.indexer.k_layernorm.weight"),
+                vec![fidx_d],
+                &vec![0.0; fidx_d],
+            );
         }
 
-        st.push_bf16(format!("{lp}.mlp.gate.weight"), vec![ne, h], &rand_vec(&mut rng, ne * h, 0.05));
-        st.push_bf16(format!("{lp}.mlp.shared_expert_gate.weight"), vec![1, h], &rand_vec(&mut rng, h, 0.05));
-        st.push_affine_2d(backend, &mut rng, &format!("{lp}.mlp.shared_expert.gate_proj"), ns, h, 4, 64)?;
-        st.push_affine_2d(backend, &mut rng, &format!("{lp}.mlp.shared_expert.up_proj"), ns, h, 4, 64)?;
-        st.push_affine_2d(backend, &mut rng, &format!("{lp}.mlp.shared_expert.down_proj"), h, ns, 4, 64)?;
-        st.push_affine_switch_3d(backend, &mut rng, &format!("{lp}.mlp.switch_mlp.gate_proj"), ne, ni, h, 4, 64)?;
-        st.push_affine_switch_3d(backend, &mut rng, &format!("{lp}.mlp.switch_mlp.up_proj"), ne, ni, h, 4, 64)?;
-        st.push_affine_switch_3d(backend, &mut rng, &format!("{lp}.mlp.switch_mlp.down_proj"), ne, h, ni, 4, 64)?;
+        st.push_bf16(
+            format!("{lp}.mlp.gate.weight"),
+            vec![ne, h],
+            &rand_vec(&mut rng, ne * h, 0.05),
+        );
+        st.push_bf16(
+            format!("{lp}.mlp.shared_expert_gate.weight"),
+            vec![1, h],
+            &rand_vec(&mut rng, h, 0.05),
+        );
+        st.push_affine_2d(
+            backend,
+            &mut rng,
+            &format!("{lp}.mlp.shared_expert.gate_proj"),
+            ns,
+            h,
+            4,
+            64,
+        )?;
+        st.push_affine_2d(
+            backend,
+            &mut rng,
+            &format!("{lp}.mlp.shared_expert.up_proj"),
+            ns,
+            h,
+            4,
+            64,
+        )?;
+        st.push_affine_2d(
+            backend,
+            &mut rng,
+            &format!("{lp}.mlp.shared_expert.down_proj"),
+            h,
+            ns,
+            4,
+            64,
+        )?;
+        st.push_affine_switch_3d(
+            backend,
+            &mut rng,
+            &format!("{lp}.mlp.switch_mlp.gate_proj"),
+            ne,
+            ni,
+            h,
+            4,
+            64,
+        )?;
+        st.push_affine_switch_3d(
+            backend,
+            &mut rng,
+            &format!("{lp}.mlp.switch_mlp.up_proj"),
+            ne,
+            ni,
+            h,
+            4,
+            64,
+        )?;
+        st.push_affine_switch_3d(
+            backend,
+            &mut rng,
+            &format!("{lp}.mlp.switch_mlp.down_proj"),
+            ne,
+            h,
+            ni,
+            4,
+            64,
+        )?;
     }
 
     let mut quant_obj = serde_json::Map::new();
@@ -385,7 +562,10 @@ fn affine_qwen4_numerical_oracle_decode_l8_and_cow_snapshot()
     )?;
 
     let prompt: Vec<TokenId> = (1u32..=24).map(TokenId).collect();
-    let decode_toks: Vec<TokenId> = [5u32, 17, 42, 3, 99, 12, 64, 8].into_iter().map(TokenId).collect();
+    let decode_toks: Vec<TokenId> = [5u32, 17, 42, 3, 99, 12, 64, 8]
+        .into_iter()
+        .map(TokenId)
+        .collect();
 
     for kv_mode in [KvQuantMode::Bf16, KvQuantMode::TurboQuant4] {
         let mut cache_ref = model.new_cache_reserved(&backend, kv_mode, 64)?;
@@ -405,8 +585,14 @@ fn affine_qwen4_numerical_oracle_decode_l8_and_cow_snapshot()
                 metrics.kl_fwd < 1e-4 && metrics.kl_rev < 1e-4,
                 "L=1 oracle KL too high ({kv_mode:?}): {metrics:?}"
             );
-            assert!(metrics.top1_match, "L=1 top1 mismatch ({kv_mode:?}): {metrics:?}");
-            assert_eq!(metrics.top5_overlap, 5, "L=1 top5 mismatch ({kv_mode:?}): {metrics:?}");
+            assert!(
+                metrics.top1_match,
+                "L=1 top1 mismatch ({kv_mode:?}): {metrics:?}"
+            );
+            assert_eq!(
+                metrics.top5_overlap, 5,
+                "L=1 top5 mismatch ({kv_mode:?}): {metrics:?}"
+            );
             for tr in &traces {
                 assert!(
                     tr.rel_l2 < 5e-3,
@@ -422,7 +608,8 @@ fn affine_qwen4_numerical_oracle_decode_l8_and_cow_snapshot()
         let _ = model.forward(&backend, &prompt, &mut cache_l8_ref)?;
         let _ = model.forward(&backend, &prompt, &mut cache_l8_cand)?;
 
-        let l8_logits = model.forward_verify_batch_oracle(&backend, &decode_toks, &mut cache_l8_cand)?;
+        let l8_logits =
+            model.forward_verify_batch_oracle(&backend, &decode_toks, &mut cache_l8_cand)?;
         let vocab_i32 = i32::try_from(model.config().vocab_size)?;
         for (pos, &tok) in decode_toks.iter().enumerate() {
             let (ref_logits, _) =
@@ -434,7 +621,10 @@ fn affine_qwen4_numerical_oracle_decode_l8_and_cow_snapshot()
                 metrics.kl_fwd < 1e-4 && metrics.kl_rev < 1e-4,
                 "L=8 pos {pos} KL too high ({kv_mode:?}): {metrics:?}"
             );
-            assert!(metrics.top1_match, "L=8 pos {pos} top1 mismatch ({kv_mode:?}): {metrics:?}");
+            assert!(
+                metrics.top1_match,
+                "L=8 pos {pos} top1 mismatch ({kv_mode:?}): {metrics:?}"
+            );
         }
     }
 

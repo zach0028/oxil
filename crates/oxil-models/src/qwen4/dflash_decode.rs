@@ -90,11 +90,15 @@ impl DFlash2DraftModel {
         let mut verify_secs = 0.0_f64;
         let mut commit_secs = 0.0_f64;
         let mut uniforms = vec![0.0_f32; num_props];
+        let mut pending_taps: Option<Tensor> = None;
 
         let t_start = Instant::now();
         while produced < max_new_tokens {
             let remaining = max_new_tokens - produced;
             if remaining == 1 {
+                if let Some(taps) = pending_taps.take() {
+                    self.append_context_hidden_lazy(backend, &taps, ring)?;
+                }
                 let tv = Instant::now();
                 let (logits, _, _, maybe_taps) = model.forward_verify_batch_tapped(
                     backend,
@@ -133,25 +137,34 @@ impl DFlash2DraftModel {
                     }
                 }
             }
-            let path = self.propose_block(model, backend, cur_tok, ring, temp, &uniforms)?;
+            let path = self.propose_block_fused(
+                model,
+                backend,
+                cur_tok,
+                ring,
+                pending_taps.take().as_ref(),
+                temp,
+                &uniforms,
+            )?;
             draft_secs += td.elapsed().as_secs_f64();
 
-            let active_props = num_props.min(remaining - 1);
-            let tree_plan = if sample_cfg.is_none()
-                && active_props == num_props
+            let max_props = num_props.min(remaining - 1);
+            let (tree_plan, active_props) = if sample_cfg.is_none()
+                && max_props == num_props
                 && spec_tree_enabled()
                 && model.can_verify_tree(target_cache)
                 && let Some(tree) = path
                     .greedy_tree
                     .as_ref()
-                    .filter(|t| t.has_fork() && t.tokens.len() == 1 + active_props)
+                    .filter(|t| t.has_fork() && t.tokens.len() == 1 + max_props)
             {
-                tree.clone()
+                (tree.clone(), max_props)
             } else {
-                let mut verify_toks = Vec::with_capacity(1 + active_props);
+                let dyn_k = path.dynamic_k.clamp(2, num_props).min(max_props);
+                let mut verify_toks = Vec::with_capacity(1 + dyn_k);
                 verify_toks.push(cur_tok);
-                verify_toks.extend_from_slice(&path.tokens[..active_props]);
-                SpecTreePlan::linear(verify_toks)
+                verify_toks.extend_from_slice(&path.tokens[..dyn_k]);
+                (SpecTreePlan::linear(verify_toks), dyn_k)
             };
 
             let tv = Instant::now();
@@ -259,7 +272,7 @@ impl DFlash2DraftModel {
             if let Some(taps) = maybe_taps {
                 let kept_taps =
                     gather_tree_seq_3d(backend, &taps, &tree_plan, commit_indices, tap_width)?;
-                self.append_context_hidden_lazy(backend, &kept_taps, ring)?;
+                pending_taps = Some(kept_taps);
             }
             commit_secs += tc.elapsed().as_secs_f64();
 
@@ -273,6 +286,9 @@ impl DFlash2DraftModel {
             if stop {
                 break;
             }
+        }
+        if let Some(taps) = pending_taps.take() {
+            self.append_context_hidden(backend, &taps, ring)?;
         }
         ring.materialize(backend)?;
         backend.synchronize()?;

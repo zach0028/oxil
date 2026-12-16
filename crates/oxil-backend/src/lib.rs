@@ -30,7 +30,6 @@ pub use ops_decode_fused::{
     HcDecodeOutput, HcDecodeWeights, HcPendingWrite, MoeDecodeWeights, QuantizedAffine,
 };
 pub use ops_direct::{GpuCapabilities, GpuExecTier, MetalBufInfo};
-pub use oxil_metal;
 pub use ops_fitq::{
     FitqMoeDecodeParams, FitqPlain8LinearParams, FitqSwitchProj, FitqTrellisLinearParams,
 };
@@ -40,6 +39,7 @@ pub use ops_kernels::GdnDecodePrep;
 pub use ops_qsa_decode::{QsaDecodePrep, QsaDecodePrepParams};
 pub use ops_qsa_quest::QsaQuestSelectParams;
 pub use ops_tq4::Tq4Tensor;
+pub use oxil_metal;
 pub use tensor::{GdnStepOutput, PreparedSafetensorsShard, QuantArgs, SafetensorsShard, Tensor};
 pub use types::{ByteBudget, HeadIdx, LayerIdx, MemoryStats, RawDType, TensorShape, TokenId};
 

@@ -151,6 +151,8 @@ pub struct MetalBufInfo {
     pub raw: oxil_metal::RawBuf,
     /// Payload size in bytes.
     pub nbytes: u64,
+    /// Tensor element dtype code (`0 = BF16`, `1 = F16`, `2 = F32`, `3 = U32`, `4 = U8`, `5 = I32`).
+    pub dtype: u32,
     /// Whether the backing tensor is row-contiguous.
     pub is_contiguous: bool,
     /// Whether the underlying `mlx::core::array::Data` is uniquely owned (`CoW` safe for in-place write).
@@ -170,6 +172,7 @@ impl MlxBackend {
                 offset: info.offset,
             },
             nbytes: info.nbytes,
+            dtype: info.dtype,
             is_contiguous: info.is_contiguous,
             is_donatable: info.is_donatable,
         })
@@ -191,6 +194,7 @@ impl MlxBackend {
                     offset: info.offset,
                 },
                 nbytes: info.nbytes,
+                dtype: info.dtype,
                 is_contiguous: info.is_contiguous,
                 is_donatable: info.is_donatable,
             });
@@ -205,6 +209,7 @@ impl MlxBackend {
                 offset: detached.offset,
             },
             nbytes: detached.nbytes,
+            dtype: detached.dtype,
             is_contiguous: detached.is_contiguous,
             is_donatable: detached.is_donatable,
         })
@@ -240,6 +245,13 @@ impl MlxBackend {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::map_unwrap_or
+)]
 mod tests {
     use crate::types::TensorShape;
     use crate::{ComputeBackend, QuantArgs, require_metal_backend};
@@ -282,13 +294,8 @@ mod tests {
                 mode: "affine",
             };
             let q = backend.quantize_affine(&w_bf16, 64, bits)?;
-            let y_mlx = backend.quantized_matmul(
-                &x_bf16,
-                &q.weight,
-                &q.scales,
-                Some(&q.biases),
-                qa,
-            )?;
+            let y_mlx =
+                backend.quantized_matmul(&x_bf16, &q.weight, &q.scales, Some(&q.biases), qa)?;
             let mut y_direct = backend.zeros_bf16(&[m as i32, n as i32])?;
             backend.eval(&x_bf16)?;
             backend.eval(&q.weight)?;
@@ -307,7 +314,10 @@ mod tests {
 
             // `ensure_mutable_metal_buf` MUST detach `y_direct` so `snap` stays zeroed!
             let y_info = backend.ensure_mutable_metal_buf(&mut y_direct)?;
-            assert!(y_info.is_donatable, "detached tensor must be uniquely owned");
+            assert!(
+                y_info.is_donatable,
+                "detached tensor must be uniquely owned"
+            );
             assert_ne!(
                 y_info.raw.mtl_buf, before_info.raw.mtl_buf,
                 "CoW detach must allocate a distinct backing MTLBuffer"
@@ -352,7 +362,9 @@ mod tests {
                 r2 += f64::from(r).powi(2);
             }
             let rel_l2 = d2.sqrt() / (r2.sqrt() + 1e-12);
-            eprintln!("  GATE M1 zero-copy MLX<->oxil-metal Q{bits}: rel_l2={rel_l2:.3e} (CoW PASS)");
+            eprintln!(
+                "  GATE M1 zero-copy MLX<->oxil-metal Q{bits}: rel_l2={rel_l2:.3e} (CoW PASS)"
+            );
             assert!(
                 rel_l2 < 5e-3,
                 "MLX <-> oxil-metal zero-copy Q{bits} parity failed: rel_l2={rel_l2:.3e}"
@@ -360,7 +372,15 @@ mod tests {
 
             // 3. Fused lm_head_argmax zero-copy exact parity vs MLX!
             let arg_ids = oxil_metal::lm_head_argmax_raw(
-                bx.raw, bw.raw, bs.raw, bb.raw, m as u32, n as u32, k as u32, bits as u32, 64,
+                bx.raw,
+                bw.raw,
+                bs.raw,
+                bb.raw,
+                m as u32,
+                n as u32,
+                k as u32,
+                bits as u32,
+                64,
                 true,
             )
             .map_err(|e| format!("{e}"))?;

@@ -332,17 +332,18 @@ fn parse_dflash_tap(raw: &str) -> Result<DFlashTapMode, Box<dyn Error>> {
 }
 
 fn parse_load_options(ple: &str, vision: &str) -> Result<Qwen4LoadOptions, Box<dyn Error>> {
-    let ple_mode = PleOffloadMode::from_label(ple)
-        .ok_or_else(|| format!("unsupported --ple-offload '{ple}' (expected 'auto', 'ram', or 'mmap')"))?;
+    let ple_mode = PleOffloadMode::from_label(ple).ok_or_else(|| {
+        format!("unsupported --ple-offload '{ple}' (expected 'auto', 'ram', or 'mmap')")
+    })?;
     let vision_mode = match vision.trim().to_ascii_lowercase().as_str() {
         "off" => ResolvedVisionMode::Off,
         "lazy" => ResolvedVisionMode::Lazy,
         "eager" => ResolvedVisionMode::Eager,
         other => {
-            return Err(
-                format!("unsupported --vision '{other}' (expected 'off', 'lazy', or 'eager')")
-                    .into(),
-            );
+            return Err(format!(
+                "unsupported --vision '{other}' (expected 'off', 'lazy', or 'eager')"
+            )
+            .into());
         }
     };
     Ok(Qwen4LoadOptions {

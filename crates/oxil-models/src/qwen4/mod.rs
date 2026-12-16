@@ -11,6 +11,7 @@ mod dflash_adaptive_l1;
 mod dflash_config;
 mod dflash_conv;
 mod dflash_decode;
+mod dflash_direct;
 mod dflash_layer;
 mod dflash_selector;
 mod dflash_taps;

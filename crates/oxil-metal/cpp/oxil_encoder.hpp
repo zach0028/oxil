@@ -28,6 +28,10 @@ class OxilCommandStream {
 
   // Begins a new command buffer + concurrent compute encoder (zero heap allocs on Metal 4).
   void begin();
+#if OXIL_HAS_METAL32_SDK
+  // Attaches a transient residency set to the active command buffer (required for dynamic buffers on Metal 4).
+  void use_residency_set(id<MTLResidencySet> set) API_AVAILABLE(macos(15.0));
+#endif
 
   void set_pipeline(id<MTLComputePipelineState> pso);
   void set_buffer(const BufRef& ref, std::uint32_t index);

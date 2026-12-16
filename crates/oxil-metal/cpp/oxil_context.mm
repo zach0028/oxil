@@ -254,6 +254,7 @@ id<MTLComputePipelineState> OxilContext::get_pipeline(
     }
 #if OXIL_HAS_METAL32_SDK
     if (@available(macOS 15.0, *)) {
+      // All oxil-metal shaders use finite sentinels (-1e30f), enabling full Fast math FMA/BF16 throughput.
       opts.mathMode = MTLMathModeFast;
     } else {
 #pragma clang diagnostic push

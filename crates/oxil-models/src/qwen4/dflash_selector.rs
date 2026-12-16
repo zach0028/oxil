@@ -5,7 +5,9 @@ use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TensorShape, TokenId};
 use crate::ModelError;
 use crate::qwen4::dflash_config::DFlashConfig;
 use crate::qwen4::dflash_conv::to_i32;
-use crate::qwen4::spec_tree::{SpecTreePlan, build_best_greedy_tree};
+use crate::qwen4::spec_tree::{
+    DEPTH_DISCOUNT, SpecTreePlan, build_best_greedy_tree, choose_dynamic_k,
+};
 use crate::weights::{LinearWeights, WeightStore};
 
 /// Selected draft path and per-slot proposal distribution (for lossless stochastic verification).
@@ -19,17 +21,19 @@ pub(super) struct SelectedDraftPath {
     pub(super) q_rows: Vec<Vec<f32>>,
     /// Optional 100% lossless adaptive 2-branch greedy verification tree (`L <= 8`).
     pub(super) greedy_tree: Option<SpecTreePlan>,
+    /// MoE-aware lossless dynamic draft depth `k* in 2..=num_proposals`.
+    pub(super) dynamic_k: usize,
 }
 
 /// Low-rank bilinear `CandidateSelector` walking a coherent continuation path across block slots.
 pub(super) struct CandidateSelector {
-    rank: usize,
-    top_k: usize,
-    output_multiplier: f32,
-    softcap: Option<f32>,
-    hidden_projection: LinearWeights,
-    predecessor_codebook: Tensor,
-    successor_codebook: Tensor,
+    pub(super) rank: usize,
+    pub(super) top_k: usize,
+    pub(super) output_multiplier: f32,
+    pub(super) softcap: Option<f32>,
+    pub(super) hidden_projection: LinearWeights,
+    pub(super) predecessor_codebook: Tensor,
+    pub(super) successor_codebook: Tensor,
 }
 
 impl CandidateSelector {
@@ -238,7 +242,7 @@ impl CandidateSelector {
     }
 }
 
-fn walk_lattice(
+pub(super) fn walk_lattice(
     anchor: TokenId,
     cand_ids: &[Vec<u32>],
     unary_logits: &[Vec<f32>],
@@ -257,6 +261,8 @@ fn walk_lattice(
 
     let mut tokens = Vec::with_capacity(slots);
     let mut q_rows = Vec::with_capacity(slots);
+    let mut trunk_cum = Vec::with_capacity(slots);
+    let mut cum = 1.0_f32;
     let mut prev_idx = 0usize;
 
     for s in 0..slots {
@@ -265,7 +271,19 @@ fn walk_lattice(
         for c in 0..k {
             row_scores[c] = unary_logits[s][c] + pair_scores[row_base + c];
         }
-        let (chosen, q_row) = if greedy {
+        let max_v = row_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs = vec![0.0_f32; k];
+        let mut sum = 0.0_f32;
+        for c in 0..k {
+            let p = ((row_scores[c] - max_v) * inv_t).exp();
+            probs[c] = p;
+            sum += p;
+        }
+        let inv_sum = if sum > 0.0 { 1.0 / sum } else { 1.0 };
+        for p in &mut probs {
+            *p *= inv_sum;
+        }
+        let (chosen, q_row, chosen_prob) = if greedy {
             let mut best = 0usize;
             for c in 1..k {
                 if row_scores[c] > row_scores[best] {
@@ -274,20 +292,8 @@ fn walk_lattice(
             }
             let mut one_hot = vec![0.0_f32; k];
             one_hot[best] = 1.0;
-            (best, one_hot)
+            (best, one_hot, probs[best])
         } else {
-            let max_v = row_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut probs = vec![0.0_f32; k];
-            let mut sum = 0.0_f32;
-            for c in 0..k {
-                let p = ((row_scores[c] - max_v) * inv_t).exp();
-                probs[c] = p;
-                sum += p;
-            }
-            let inv_sum = if sum > 0.0 { 1.0 / sum } else { 1.0 };
-            for p in &mut probs {
-                *p *= inv_sum;
-            }
             let u = uniforms
                 .get(s)
                 .copied()
@@ -302,8 +308,11 @@ fn walk_lattice(
                     break;
                 }
             }
-            (chosen, probs)
+            let cp = probs[chosen];
+            (chosen, probs, cp)
         };
+        cum *= DEPTH_DISCOUNT * chosen_prob;
+        trunk_cum.push(cum);
         tokens.push(TokenId(cand_ids[s][chosen]));
         q_rows.push(q_row);
         prev_idx = chosen;
@@ -311,12 +320,14 @@ fn walk_lattice(
 
     let greedy_tree =
         greedy.then(|| build_best_greedy_tree(anchor, cand_ids, unary_logits, pair_scores, slots));
+    let dynamic_k = choose_dynamic_k(&trunk_cum, slots);
 
     SelectedDraftPath {
         tokens,
         candidate_ids: cand_ids.to_vec(),
         q_rows,
         greedy_tree,
+        dynamic_k,
     }
 }
 

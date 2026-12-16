@@ -12,12 +12,12 @@ use crate::weights::{LinearWeights, WeightStore};
 /// For each block position `t`, channel group `g`, and tap `j`:
 /// `out[t] = sum_{j=0..taps, t >= j} (base[side, j] + delta[t, side, j, g]) * x[t - j]`.
 pub(super) struct DFlashGroupedConv {
-    taps: usize,
-    num_groups: usize,
-    group_size: usize,
-    base_side0_f32: Tensor,
-    base_side1_f32: Tensor,
-    kernel_projection: LinearWeights,
+    pub(super) taps: usize,
+    pub(super) num_groups: usize,
+    pub(super) group_size: usize,
+    pub(super) base_side0_f32: Tensor,
+    pub(super) base_side1_f32: Tensor,
+    pub(super) kernel_projection: LinearWeights,
 }
 
 impl DFlashGroupedConv {

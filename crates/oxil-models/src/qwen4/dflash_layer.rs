@@ -8,20 +8,20 @@ use crate::qwen4::dflash_conv::{DFlashGroupedConv, to_i32};
 use crate::weights::{LinearWeights, WeightStore};
 
 pub(super) struct DFlashDecoderLayer {
-    input_layernorm: Tensor,
-    post_attention_layernorm: Tensor,
-    attention_conv: Option<DFlashGroupedConv>,
-    mlp_conv: Option<DFlashGroupedConv>,
+    pub(super) input_layernorm: Tensor,
+    pub(super) post_attention_layernorm: Tensor,
+    pub(super) attention_conv: Option<DFlashGroupedConv>,
+    pub(super) mlp_conv: Option<DFlashGroupedConv>,
     /// Fused `[q_proj ; k_proj ; v_proj]` (`[(n_q + 2 * n_kv) * head_dim, hidden_size]`).
-    qkv_proj: LinearWeights,
+    pub(super) qkv_proj: LinearWeights,
     /// Fused `[k_proj ; v_proj]` (`[2 * kv_dim, hidden_size]`) for context KV updates.
-    kv_proj: LinearWeights,
-    o_proj: LinearWeights,
-    q_norm: Tensor,
-    k_norm: Tensor,
+    pub(super) kv_proj: LinearWeights,
+    pub(super) o_proj: LinearWeights,
+    pub(super) q_norm: Tensor,
+    pub(super) k_norm: Tensor,
     /// Fused `[gate_proj ; up_proj]` (`[2 * intermediate_size, hidden_size]`).
-    gate_up_proj: LinearWeights,
-    down_proj: LinearWeights,
+    pub(super) gate_up_proj: LinearWeights,
+    pub(super) down_proj: LinearWeights,
 }
 
 impl DFlashDecoderLayer {

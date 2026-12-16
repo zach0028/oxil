@@ -91,7 +91,13 @@ pub fn run_oracle(model_dir: &Path, opts: &OracleOpts) -> Result<OracleReport, B
     // without allocating 3 copies of 64K KV simultaneously!
     let mut cache = model.new_cache_reserved(&backend, opts.kv_mode, total_reserve)?;
     let prefill_start = Instant::now();
-    let prefill_logits = prefill_chunked(&model, &backend, &prompt_ids, opts.prefill_chunk, &mut cache)?;
+    let prefill_logits = prefill_chunked(
+        &model,
+        &backend,
+        &prompt_ids,
+        opts.prefill_chunk,
+        &mut cache,
+    )?;
     let first_tok = TokenId(u32::try_from(backend.argmax_last_token(&prefill_logits)?)?);
     cache.materialize(&backend)?;
     let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1_000.0;
@@ -108,7 +114,8 @@ pub fn run_oracle(model_dir: &Path, opts: &OracleOpts) -> Result<OracleReport, B
     for step in 0..ref_count {
         ref_tokens.push(cur);
         let capture = opts.layer_trace && step == 0;
-        let (logits, traces) = model.forward_decode_reference_one(&backend, cur, &mut cache, capture)?;
+        let (logits, traces) =
+            model.forward_decode_reference_one(&backend, cur, &mut cache, capture)?;
         backend.eval(&logits)?;
         for t in &traces {
             backend.eval(t)?;
@@ -144,13 +151,18 @@ pub fn run_oracle(model_dir: &Path, opts: &OracleOpts) -> Result<OracleReport, B
     let mut l8_positions = Vec::new();
     if opts.compare_l8 && ref_tokens.len() >= 8 {
         cache.restore_hot(&prefix_snap);
-        let l8_logits = model.forward_verify_batch_oracle(&backend, &ref_tokens[..8], &mut cache)?;
+        let l8_logits =
+            model.forward_verify_batch_oracle(&backend, &ref_tokens[..8], &mut cache)?;
         backend.eval(&l8_logits)?;
         let vocab_i32 = i32::try_from(model.config().vocab_size)?;
         for pos in 0..8usize {
             let p = i32::try_from(pos)?;
             let row = backend.slice(&l8_logits, &[0, p, 0], &[1, p + 1, vocab_i32])?;
-            l8_positions.push(compute_logit_oracle_metrics(&backend, &row, &ref_logits_list[pos])?);
+            l8_positions.push(compute_logit_oracle_metrics(
+                &backend,
+                &row,
+                &ref_logits_list[pos],
+            )?);
         }
     }
 
@@ -164,8 +176,13 @@ pub fn run_oracle(model_dir: &Path, opts: &OracleOpts) -> Result<OracleReport, B
         backend.clear_cache();
         let mut bf_cache =
             model.new_cache_reserved(&backend, KvQuantMode::Bf16, prompt_ids.len() + 16)?;
-        let bf_logits =
-            prefill_chunked(&model, &backend, &prompt_ids, opts.prefill_chunk, &mut bf_cache)?;
+        let bf_logits = prefill_chunked(
+            &model,
+            &backend,
+            &prompt_ids,
+            opts.prefill_chunk,
+            &mut bf_cache,
+        )?;
         let kl = backend.kl_divergence_last_token(&prefill_logits, &bf_logits)?;
         drop(bf_cache);
         backend.clear_cache();
@@ -182,8 +199,12 @@ pub fn run_oracle(model_dir: &Path, opts: &OracleOpts) -> Result<OracleReport, B
     } else {
         top1_hits as f64 / l1_steps.len() as f64
     };
-    let l8_max_kl_fwd = (!l8_positions.is_empty())
-        .then(|| l8_positions.iter().map(|m| m.kl_fwd).fold(0.0_f64, f64::max));
+    let l8_max_kl_fwd = (!l8_positions.is_empty()).then(|| {
+        l8_positions
+            .iter()
+            .map(|m| m.kl_fwd)
+            .fold(0.0_f64, f64::max)
+    });
 
     Ok(OracleReport {
         load_secs,
@@ -242,7 +263,11 @@ fn prefill_chunked(
     Ok(last_logits.ok_or("prompt must not be empty")?)
 }
 
-fn build_deterministic_prompt(model_dir: &Path, target_len: usize, vocab_size: usize) -> Vec<TokenId> {
+fn build_deterministic_prompt(
+    model_dir: &Path,
+    target_len: usize,
+    vocab_size: usize,
+) -> Vec<TokenId> {
     let target = target_len.max(16);
     if let Ok(tok) = Qwen4Tokenizer::load(model_dir) {
         let mut text = String::with_capacity(target * 5);
