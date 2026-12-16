@@ -459,7 +459,9 @@ kernel void oxil_dense_bf16_mma_fast(
   const uint n_base = tgp.y * 8u;
   if (n_base >= p.N) return;
   const uint m_lo = min(8u, p.M);
+#if OXIL_L16
   const uint m_hi = (p.M > 8u) ? min(8u, p.M - 8u) : 0u;
+#endif
   const bool w_f16 = ((p.flags & 2u) != 0u);
   const bool y_f16 = ((p.flags & 4u) != 0u);
 
@@ -475,7 +477,9 @@ kernel void oxil_dense_bf16_mma_fast(
       reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(my_ws + r_loc * W_STRIDE + c16 * 16u);
 
   simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#if OXIL_L16
   simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#endif
   for (uint k_base = sg * BK_SG; k_base < p.K; k_base += BK_TG) {
     const uint k0 = k_base + c16 * 16u;
     if (row_ok && k0 < p.K) {
@@ -502,10 +506,12 @@ kernel void oxil_dense_bf16_mma_fast(
       simdgroup_load(xm, x_mma + size_t(k_base + uint(c) * 8u), size_t(p.K));
       simdgroup_load(wm, my_ws + uint(c) * 8u, W_STRIDE, ulong2(0, 0), true);
       simdgroup_multiply_accumulate(acc0, xm, wm, acc0);
+#if OXIL_L16
       if (m_hi > 0u) {
         simdgroup_load(xm, x_mma + 8u * size_t(p.K) + size_t(k_base + uint(c) * 8u), size_t(p.K));
         simdgroup_multiply_accumulate(acc1, xm, wm, acc1);
       }
+#endif
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -513,7 +519,9 @@ kernel void oxil_dense_bf16_mma_fast(
   threadgroup_barrier(mem_flags::mem_threadgroup);
   threadgroup float* red = reinterpret_cast<threadgroup float*>(sg_w);
   simdgroup_store(acc0, red + sg * 64u, 8u);
+#if OXIL_L16
   if (m_hi > 0u) simdgroup_store(acc1, red + 256u + sg * 64u, 8u);
+#endif
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg == 0u) {
     for (uint e = lane; e < 64u; e += 32u) {
@@ -524,7 +532,9 @@ kernel void oxil_dense_bf16_mma_fast(
         y[size_t(r) * size_t(p.N) + size_t(n_base + c)] = oxil_st16(sum, y_f16);
       }
     }
-  } else if (m_hi > 0u && sg == 1u) {
+  }
+#if OXIL_L16
+  else if (m_hi > 0u && sg == 1u) {
     for (uint e = lane; e < 64u; e += 32u) {
       const uint r = e >> 3u;
       const uint c = e & 7u;
@@ -534,6 +544,109 @@ kernel void oxil_dense_bf16_mma_fast(
         y[size_t(8u + r) * size_t(p.N) + size_t(n_base + c)] = oxil_st16(sum, y_f16);
       }
     }
+  }
+#endif
+}
+
+// High-BW double-buffered SRAM-X + SRAM-W dense BF16/F16 MMA (`WN=4, BN_TG=32, TG=128`).
+kernel void oxil_dense_bf16_mma_wn4(
+    const device OxilMmaT* x_mma [[buffer(0)]],
+    const device float* x_unscale [[buffer(1)]],
+    const device OxilStorageT* w [[buffer(2)]],
+    device OxilStorageT* y [[buffer(3)]],
+    constant QgemmParams& p [[buffer(4)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint BK = 64u;
+  constexpr uint X_STRIDE = 72u;
+  constexpr uint W_STRIDE = 72u;
+  const uint tid = sg * 32u + lane;
+  const uint m_lo = min(8u, p.M);
+#if OXIL_L16
+  const uint m_hi = (p.M > 8u) ? min(8u, p.M - 8u) : 0u;
+#endif
+  const uint n_sg = tgp.y * 32u + sg * 8u;
+  const bool w_f16 = ((p.flags & 2u) != 0u);
+  const bool y_f16 = ((p.flags & 4u) != 0u);
+
+  alignas(16) threadgroup OxilMmaT x_s[2 * 8 * X_STRIDE];
+  alignas(16) threadgroup OxilMmaT sg_w[4 * 8 * W_STRIDE];
+  threadgroup OxilMmaT* my_ws = sg_w + sg * (8u * W_STRIDE);
+
+  const uint xr = tid >> 4u;
+  const uint xc4 = (tid & 15u) * 4u;
+  const uint r_loc = lane >> 2u;
+  const uint c16 = lane & 3u;
+  const uint out_r = n_sg + r_loc;
+  const bool ok = (out_r < p.N);
+  const device OxilStorageT* w_ptr = w + size_t(ok ? out_r : 0u) * size_t(p.K);
+  threadgroup vec<OxilMmaT, 4>* wd =
+      reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(my_ws + r_loc * W_STRIDE + c16 * 16u);
+  simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#if OXIL_L16
+  simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#endif
+
+  uint buf = 0u;
+  for (uint k_base = 0u; k_base < p.K; k_base += BK) {
+    threadgroup OxilMmaT* cur_xs = x_s + buf * (8u * X_STRIDE);
+    reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(cur_xs + xr * X_STRIDE + xc4)[0] =
+        reinterpret_cast<const device vec<OxilMmaT, 4>*>(
+            x_mma + size_t(xr) * size_t(p.K) + size_t(k_base + xc4))[0];
+    const uint k0 = k_base + c16 * 16u;
+    if (ok && k0 < p.K) {
+      const device ushort4* wp = (const device ushort4*)(w_ptr + k0);
+#if OXIL_USE_BF16_HW
+      wd[0] = bfloat4(oxil_ld16x4(wp[0], w_f16));
+      wd[1] = bfloat4(oxil_ld16x4(wp[1], w_f16));
+      wd[2] = bfloat4(oxil_ld16x4(wp[2], w_f16));
+      wd[3] = bfloat4(oxil_ld16x4(wp[3], w_f16));
+#else
+      wd[0] = half4(oxil_ld16x4(wp[0], w_f16) * 64.0f);
+      wd[1] = half4(oxil_ld16x4(wp[1], w_f16) * 64.0f);
+      wd[2] = half4(oxil_ld16x4(wp[2], w_f16) * 64.0f);
+      wd[3] = half4(oxil_ld16x4(wp[3], w_f16) * 64.0f);
+#endif
+    } else {
+      wd[0] = vec<OxilMmaT, 4>(OxilMmaT(0.0f)); wd[1] = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
+      wd[2] = vec<OxilMmaT, 4>(OxilMmaT(0.0f)); wd[3] = vec<OxilMmaT, 4>(OxilMmaT(0.0f));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      OxilSgmMat xm, wm;
+      simdgroup_load(xm, cur_xs + uint(c) * 8u, X_STRIDE);
+      simdgroup_load(wm, my_ws + uint(c) * 8u, W_STRIDE, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(acc0, xm, wm, acc0);
+#if OXIL_L16
+      if (m_hi > 0u) {
+        simdgroup_load(xm, x_mma + 8u * size_t(p.K) + size_t(k_base + uint(c) * 8u), size_t(p.K));
+        simdgroup_multiply_accumulate(acc1, xm, wm, acc1);
+      }
+#endif
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    buf ^= 1u;
+  }
+  threadgroup float* out_s = reinterpret_cast<threadgroup float*>(my_ws);
+  simdgroup_store(acc0, out_s, 8u);
+#if OXIL_L16
+  if (m_hi > 0u) simdgroup_store(acc1, out_s + 64u, 8u);
+#endif
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint e = lane; e < 64u; e += 32u) {
+    const uint r = e >> 3u;
+    const uint c = e & 7u;
+    if (r < m_lo && (n_sg + c) < p.N) {
+      y[size_t(r) * size_t(p.N) + size_t(n_sg + c)] = oxil_st16(out_s[e] * x_unscale[r], y_f16);
+    }
+#if OXIL_L16
+    if (r < m_hi && (n_sg + c) < p.N) {
+      y[size_t(8u + r) * size_t(p.N) + size_t(n_sg + c)] =
+          oxil_st16(out_s[64u + e] * x_unscale[8u + r], y_f16);
+    }
+#endif
   }
 }
 )";

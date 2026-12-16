@@ -148,15 +148,15 @@ inline void q4_dequant16_sram(
     const uint2 wv = ((const device uint2*)p)[0];
     const uint32_t w0 = wv.x, w1 = wv.y;
     const uint32_t w0h = w0 >> 16u, w1h = w1 >> 16u;
-    constexpr half4 kH = half4(1.0h, 1.0h / 16.0h, 1.0h / 256.0h, 1.0h / 4096.0h);
+    const half4 sc4 = sc * half4(1.0h, 1.0h / 16.0h, 1.0h / 256.0h, 1.0h / 4096.0h);
     dst[0] = fma(half4(half(ushort(w0 & 0x000Fu)), half(ushort(w0 & 0x00F0u)),
-                       half(ushort(w0 & 0x0F00u)), half(ushort(w0 & 0xF000u))) * kH, sc, bi);
+                       half(ushort(w0 & 0x0F00u)), half(ushort(w0 & 0xF000u))), sc4, bi);
     dst[1] = fma(half4(half(ushort(w0h & 0x000Fu)), half(ushort(w0h & 0x00F0u)),
-                       half(ushort(w0h & 0x0F00u)), half(ushort(w0h & 0xF000u))) * kH, sc, bi);
+                       half(ushort(w0h & 0x0F00u)), half(ushort(w0h & 0xF000u))), sc4, bi);
     dst[2] = fma(half4(half(ushort(w1 & 0x000Fu)), half(ushort(w1 & 0x00F0u)),
-                       half(ushort(w1 & 0x0F00u)), half(ushort(w1 & 0xF000u))) * kH, sc, bi);
+                       half(ushort(w1 & 0x0F00u)), half(ushort(w1 & 0xF000u))), sc4, bi);
     dst[3] = fma(half4(half(ushort(w1h & 0x000Fu)), half(ushort(w1h & 0x00F0u)),
-                       half(ushort(w1h & 0x0F00u)), half(ushort(w1h & 0xF000u))) * kH, sc, bi);
+                       half(ushort(w1h & 0x0F00u)), half(ushort(w1h & 0xF000u))), sc4, bi);
   } else if (BITS == 8) {
     const uint4 wv = ((const device uint4*)p)[0];
     dst[0] = fma(half4(as_type<uchar4>(wv.x)), sc, bi);

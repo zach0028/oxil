@@ -495,7 +495,12 @@ DFlashStepOut oxil_metal_dflash_step(
       bool armed = true;
       ~StreamGuard() { if (armed && s) s->abort(); }
     } stream_guard{&stream};
-    stream.begin();
+    id<MTLEvent> commit_ev = nil;
+    std::uint64_t commit_val = 0ULL;
+    if (!stream.using_metal4()) {
+      qwen4_pending_commit_event(&commit_ev, &commit_val);
+    }
+    stream.begin(false, commit_ev, commit_val);
     rt.attach_transient_residency(stream, n_ctx > 0u ? ctx_hidden_buf : 0ULL, ring_k_bufs, ring_v_bufs);
 
     // 1. Optional Context KV Scatter + Embed block (parallelized across all 5 layers -> 3 barriers total!).

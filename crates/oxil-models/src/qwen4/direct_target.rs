@@ -688,7 +688,7 @@ impl Qwen4MoeModel {
         state: &DirectVerifyState,
         commit_indices: &[usize],
         tap_width: usize,
-        _reuse_taps: bool,
+        reuse_taps: bool,
     ) -> Result<Option<(Tensor, RawBuf, bool, usize)>, ModelError> {
         let keep = commit_indices.len();
         let (taps_tensor, taps_raw) = if tap_width > 0 && keep > 0 {
@@ -714,6 +714,7 @@ impl Qwen4MoeModel {
             state.snap_gen,
             taps_raw,
             prefer_metal4_queue(),
+            !reuse_taps,
         )
         .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
         self.commit_direct_metadata(cache, &state.tokens, commit_indices);

@@ -145,6 +145,29 @@ OxilCommandStream& Qwen4Runtime::ensure_body(bool prefer_metal4) {
   return *body_m3;
 }
 
+OxilCommandStream& Qwen4Runtime::ensure_commit_m3() {
+  if (!commit_m3) commit_m3 = std::make_unique<OxilCommandStream>(false);
+  return *commit_m3;
+}
+
+void Qwen4Runtime::wait_commit() {
+  if (commit_m3) commit_m3->wait_and_check_committed();
+}
+
+void oxil_metal_qwen4_sync() {
+  @autoreleasepool {
+    auto& rt = qwen4_runtime();
+    std::lock_guard<std::mutex> lock(rt.mu);
+    rt.wait_commit();
+  }
+}
+
+bool qwen4_pending_commit_event(id<MTLEvent>* ev_out, std::uint64_t* val_out) noexcept {
+  auto& rt = qwen4_runtime();
+  std::lock_guard<std::mutex> lock(rt.mu);
+  return rt.commit_m3 && rt.commit_m3->pending_m3_event(ev_out, val_out);
+}
+
 void Qwen4Runtime::ensure_plan_pinned(const Qwen4PlanDesc& plan) {
   const std::uint64_t cur_epoch = OxilContext::instance().weight_residency_epoch();
   if (pinned_epoch == cur_epoch && pinned_embed == plan.embed_tokens.w_buf &&
@@ -262,7 +285,8 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
     std::uint64_t expected_snap_gen,
     std::uint64_t taps_out_buf,
     std::uint64_t taps_out_off,
-    bool prefer_metal4) {
+    bool prefer_metal4,
+    bool sync_wait) {
   const std::uint32_t n_layers = static_cast<std::uint32_t>(plan.layers.size());
   const std::uint32_t keep = static_cast<std::uint32_t>(commit_indices.size());
   if (n_layers == 0 || caches.size() != n_layers || keep == 0 || keep > 16u) {
@@ -273,6 +297,7 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
     @try {
     auto& rt = qwen4_runtime();
     std::lock_guard<std::mutex> lock(rt.mu);
+    rt.wait_commit();
     if (!rt.arena || rt.snap.gdn.size() != n_layers
         || expected_snap_gen == 0ULL || rt.snap.gen != expected_snap_gen) {
       throw std::runtime_error(
@@ -294,13 +319,14 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
     const bool used_alt = (trunk_len < rt.snap.L) && (keep > fork_idx + 1u)
         && (commit_indices[fork_idx + 1u] == trunk_len);
 
-    OxilCommandStream& stream = rt.ensure_body(prefer_metal4);
+    const bool async_m3 = (!prefer_metal4) && (!sync_wait);
+    OxilCommandStream& stream = async_m3 ? rt.ensure_commit_m3() : rt.ensure_body(prefer_metal4);
     struct StreamGuard {
       OxilCommandStream* s;
       bool armed = true;
       ~StreamGuard() { if (armed && s) s->abort(); }
     } stream_guard{&stream};
-    stream.begin();
+    stream.begin(async_m3);
     rt.attach_transient_residency(stream, nullptr, caches, taps_out_buf, 0ULL, 0ULL, 0ULL);
 
     // Dispatch ALL 30 GDN state/conv commits + PLE commit + 10 QSA compact/pool CONCURRENTLY in 1 CB!
@@ -391,7 +417,11 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
       final_taps = dst_taps;
     }
 
-    stream.commit_and_wait();
+    if (async_m3 && !stream.using_metal4()) {
+      stream.commit_signal_m3();
+    } else {
+      stream.commit_and_wait();
+    }
     stream_guard.armed = false;
 
     return Qwen4CommitOut{

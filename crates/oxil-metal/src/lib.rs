@@ -336,6 +336,7 @@ pub fn qwen4_commit_step(
     expected_snap_gen: u64,
     taps_out: Option<RawBuf>,
     prefer_metal4: bool,
+    sync_wait: bool,
 ) -> Result<Qwen4CommitOut, MetalError> {
     let (tp_b, tp_o) = taps_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
     Ok(ffi::raw::oxil_metal_qwen4_commit_step(
@@ -348,7 +349,13 @@ pub fn qwen4_commit_step(
         tp_b,
         tp_o,
         prefer_metal4,
+        sync_wait,
     )?)
+}
+
+/// Drains any pending asynchronous Metal 3 commit CB before MLX reads target caches or taps.
+pub fn qwen4_sync() -> Result<(), MetalError> {
+    Ok(ffi::raw::oxil_metal_qwen4_sync()?)
 }
 
 /// Benchmarks a pure-Metal affine QGEMM shape `(M, N, K, bits, gs)` in isolation (`zero MLX`).

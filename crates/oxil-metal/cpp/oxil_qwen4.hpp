@@ -46,6 +46,8 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     bool prefer_metal4);
 
 // 1-CB GPU commit/rollback across all 30 GDN + 1 PLE + 10 QSA layers + tap gather!
+// When `sync_wait == false` on Metal 3, commits asynchronously onto the shared Metal 3 queue so the
+// next Direct Metal DFlash2 / Qwen4 CB pipelines back-to-back with zero CPU-GPU bubble!
 Qwen4CommitOut oxil_metal_qwen4_commit_step(
     const Qwen4PlanDesc& plan,
     rust::Slice<const Qwen4LayerCacheDesc> caches,
@@ -55,7 +57,11 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
     std::uint64_t expected_snap_gen,
     std::uint64_t taps_out_buf,
     std::uint64_t taps_out_off,
-    bool prefer_metal4);
+    bool prefer_metal4,
+    bool sync_wait);
+
+// Drains any pending async Metal 3 commit CB before MLX reads target caches or taps.
+void oxil_metal_qwen4_sync();
 
 // Compiles every direct Qwen4 Metal pipeline (`BF16` and `F16`) to verify shader health.
 bool oxil_metal_qwen4_selftest();
@@ -105,6 +111,7 @@ struct Qwen4Runtime {
   std::unique_ptr<OxilArena> arena;
   std::unique_ptr<OxilCommandStream> kick_m3;
   std::unique_ptr<OxilCommandStream> body_m3;
+  std::unique_ptr<OxilCommandStream> commit_m3;
   std::unique_ptr<OxilCommandStream> kick_m4;
   std::unique_ptr<OxilCommandStream> body_m4;
   std::uint64_t pinned_embed = 0;
@@ -120,6 +127,8 @@ struct Qwen4Runtime {
   OxilArena& ensure_arena(std::uint64_t private_need, std::uint64_t shared_need);
   OxilCommandStream& ensure_kick(bool prefer_metal4);
   OxilCommandStream& ensure_body(bool prefer_metal4);
+  OxilCommandStream& ensure_commit_m3();
+  void wait_commit();
   void ensure_plan_pinned(const Qwen4PlanDesc& plan);
   void attach_transient_residency(
       OxilCommandStream& s0,
@@ -132,6 +141,8 @@ struct Qwen4Runtime {
 };
 
 Qwen4Runtime& qwen4_runtime();
+// Queries any in-flight Metal 3 async commit CB event so direct Metal DFlash2 orders strictly after it.
+bool qwen4_pending_commit_event(id<MTLEvent>* ev_out, std::uint64_t* val_out) noexcept;
 id<MTLComputePipelineState> get_q4_hc_pso(const char* fn, bool act_is_f16);
 id<MTLComputePipelineState> get_q4_hc_fused_pso(
     const char* fn, bool act_is_f16, std::uint32_t bd, std::uint32_t gd,

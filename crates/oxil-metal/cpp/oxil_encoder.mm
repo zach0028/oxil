@@ -59,7 +59,7 @@ void OxilCommandStream::ensure_m4_resources() {
 #endif
 }
 
-void OxilCommandStream::begin() {
+void OxilCommandStream::begin(bool retained, id<MTLEvent> wait_ev, std::uint64_t wait_val) {
   if (cb_open_ || committed_pending_) {
     abort();
   }
@@ -85,11 +85,16 @@ void OxilCommandStream::begin() {
     }
 #endif
   }
-  cb_m3_ = [ctx.queue_m3() commandBufferWithUnretainedReferences];
+  cb_m3_ = retained
+      ? [ctx.queue_m3() commandBuffer]
+      : [ctx.queue_m3() commandBufferWithUnretainedReferences];
   if (!cb_m3_) {
     throw std::runtime_error("oxil-metal: failed to create MTLCommandBuffer");
   }
   ctx.attach_residency_m3(cb_m3_);
+  if (wait_ev && wait_val > 0ULL) {
+    [cb_m3_ encodeWaitForEvent:wait_ev value:wait_val];
+  }
   enc_m3_ = [cb_m3_ computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
   if (!enc_m3_) {
     cb_m3_ = nil;
@@ -248,6 +253,41 @@ void OxilCommandStream::commit() {
     [cb_m3_ commit];
     committed_pending_ = true;
   }
+}
+
+void OxilCommandStream::commit_signal_m3() {
+  if (use_m4_) {
+    commit();
+    return;
+  }
+  if (enc_m3_) {
+    [enc_m3_ endEncoding];
+    enc_m3_ = nil;
+  }
+  cb_open_ = false;
+  if (cb_m3_) {
+    if (!event_m3_) {
+      event_m3_ = [OxilContext::instance().device() newEvent];
+    }
+    if (!event_m3_) {
+      commit_and_wait();
+      return;
+    }
+    const std::uint64_t sig = ++event_m3_val_;
+    [cb_m3_ encodeSignalEvent:event_m3_ value:sig];
+    [cb_m3_ commit];
+    committed_pending_ = true;
+  }
+}
+
+bool OxilCommandStream::pending_m3_event(
+    id<MTLEvent>* ev_out, std::uint64_t* val_out) const noexcept {
+  if (committed_pending_ && !use_m4_ && event_m3_ && event_m3_val_ > 0ULL) {
+    if (ev_out) *ev_out = event_m3_;
+    if (val_out) *val_out = event_m3_val_;
+    return true;
+  }
+  return false;
 }
 
 void OxilCommandStream::wait_for(const OxilCommandStream& prev) {

@@ -34,7 +34,7 @@ id<MTLComputePipelineState> get_qgemm_pso(
   const bool bf16_mma = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lang_ver = bf16_mma ? 32u : 31u;
   const std::string key = std::string(fn_name) + "_b" + std::to_string(bits) +
-                          "_g" + std::to_string(gs) + (bf16_mma ? "_a14" : "_a12") +
+                          "_g" + std::to_string(gs) + (bf16_mma ? "_a15" : "_a13") +
                           (is_l16 ? "_l16" : "");
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
   if (!pso) {
@@ -213,14 +213,17 @@ void encode_dense_bf16_auto(
     encode_prescale_x(stream, x, xm, xu, m, k, (dtype_flags & 1u) != 0u);
     stream.barrier();
   }
-  id<MTLComputePipelineState> pso = get_qgemm_pso("oxil_dense_bf16_mma_fast", 4, 64);
+  const bool use_wn4 = (n >= 2560u) && ((k % 64u) == 0u);
+  id<MTLComputePipelineState> pso = get_qgemm_pso(
+      use_wn4 ? "oxil_dense_bf16_mma_wn4" : "oxil_dense_bf16_mma_fast", 4, 64, m > 8u);
   stream.set_pipeline(pso);
   stream.set_buffer(xm, 0);
   stream.set_buffer(xu, 1);
   stream.set_buffer(w, 2);
   stream.set_buffer(y, 3);
   stream.set_bytes(&params, sizeof(params), 4);
-  stream.dispatch(MTLSizeMake(1, (n + 7u) / 8u, 1), MTLSizeMake(128, 1, 1));
+  const std::uint32_t bn_tg = use_wn4 ? 32u : 8u;
+  stream.dispatch(MTLSizeMake(1, (n + bn_tg - 1u) / bn_tg, 1), MTLSizeMake(128, 1, 1));
 }
 
 void encode_lm_head_argmax_impl(
@@ -328,7 +331,8 @@ bool oxil_metal_selftest() {
         auto pa1 = get_qgemm_pso("oxil_lm_head_argmax_stage1", 8, 64);
         auto pa2 = get_qgemm_pso("oxil_lm_head_argmax_stage2", 8, 64);
         auto pdn = get_qgemm_pso("oxil_dense_bf16_mma_fast", 4, 64);
-        if (!p0 || !p4 || !pw4 || !p8 || !pmv || !pa1 || !pa2 || !pdn) return false;
+        auto pdw = get_qgemm_pso("oxil_dense_bf16_mma_wn4", 4, 64);
+        if (!p0 || !p4 || !pw4 || !p8 || !pmv || !pa1 || !pa2 || !pdn || !pdw) return false;
         if (ctx.caps().has_metal4_nax) {
           auto pn = ctx.get_pipeline(
               "oxil_qgemm_q4_nax_m4", kQgemmM4NaxSource, "oxil_qgemm_q4_nax_m4", 40u);

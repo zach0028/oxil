@@ -158,6 +158,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     @try {
     auto& rt = qwen4_runtime();
     std::lock_guard<std::mutex> lock(rt.mu);
+    rt.wait_commit();
 
     const std::uint32_t H = plan.hidden_size;
     const std::uint32_t HC = plan.hc_count;

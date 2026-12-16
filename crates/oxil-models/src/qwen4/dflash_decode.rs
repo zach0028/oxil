@@ -12,8 +12,9 @@ use crate::qwen4::dflash::DFlash2DraftModel;
 use crate::qwen4::dflash_config::DFlashKvRing;
 use crate::qwen4::dflash_conv::to_i32;
 use crate::qwen4::direct_spec_ops::{
-    PendingTaps, commit_block_direct_or_mlx, flush_pending_taps, propose_block_with_pending,
-    verify_block_direct_or_mlx, verify_single_direct_or_mlx,
+    DirectCommitSyncGuard, PendingTaps, commit_block_direct_or_mlx, flush_pending_taps,
+    propose_block_with_pending, sync_direct_qwen4, verify_block_direct_or_mlx,
+    verify_single_direct_or_mlx,
 };
 use crate::qwen4::mtp_decode::{MtpDecodeStats, build_mtp_stats};
 use crate::qwen4::mtp_sampled::{MtpSampleConfig, SparseDist, SplitMixRng};
@@ -76,6 +77,7 @@ impl DFlash2DraftModel {
     where
         F: FnMut(TokenId) -> bool,
     {
+        let _commit_sync_guard = DirectCommitSyncGuard;
         let num_props = self.config().num_proposals();
         let tap_layers = &self.config().target_layer_ids;
         let tap_width_usize = tap_layers.len() * self.config().hidden_size;
@@ -266,6 +268,7 @@ impl DFlash2DraftModel {
             proposed_drafts += active_props;
             accepted_drafts += accepted;
             if verify_steps.is_multiple_of(32) {
+                sync_direct_qwen4()?;
                 target_cache.materialize_quest(backend)?;
             }
             cur_tok = verified.bonus_or_fix;
@@ -273,6 +276,7 @@ impl DFlash2DraftModel {
                 break;
             }
         }
+        sync_direct_qwen4()?;
         flush_pending_taps(
             self,
             model,

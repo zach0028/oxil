@@ -26,8 +26,9 @@ class OxilCommandStream {
 
   bool using_metal4() const noexcept { return use_m4_; }
 
-  // Begins a new command buffer + concurrent compute encoder (zero heap allocs on Metal 4).
-  void begin();
+  // Begins a new command buffer + concurrent compute encoder (`retained=true` retains bound buffers for async CBs;
+  // optional `wait_ev`/`wait_val` inserts a GPU-side Metal 3 MTLEvent wait for untracked MLX buffers).
+  void begin(bool retained = false, id<MTLEvent> wait_ev = nil, std::uint64_t wait_val = 0);
 #if OXIL_HAS_METAL32_SDK
   // Attaches a transient residency set to the active command buffer (required for dynamic buffers on Metal 4).
   void use_residency_set(id<MTLResidencySet> set) API_AVAILABLE(macos(15.0));
@@ -44,6 +45,13 @@ class OxilCommandStream {
 
   // Commits the active command buffer asynchronously (for 2-CB Early-Kick pipelining).
   void commit();
+
+  // Commits the active Metal 3 CB asynchronously and signals a GPU-side MTLEvent for cross-CB ordering
+  // over untracked MLX buffers (zero CPU-GPU wait bubble).
+  void commit_signal_m3();
+
+  // Returns the pending Metal 3 MTLEvent + value if this stream has an in-flight signaled async CB.
+  bool pending_m3_event(id<MTLEvent>* ev_out, std::uint64_t* val_out) const noexcept;
 
   // Enqueues a Metal 4 GPU-side queue wait so this stream executes strictly after `prev.commit()`.
   void wait_for(const OxilCommandStream& prev);
@@ -69,6 +77,8 @@ class OxilCommandStream {
   id<MTLCommandBuffer> cb_m3_ = nil;
   id<MTLComputeCommandEncoder> enc_m3_ = nil;
   id<MTLComputePipelineState> bound_pso_ = nil;
+  id<MTLEvent> event_m3_ = nil;
+  std::uint64_t event_m3_val_ = 0;
   double last_gpu_ms_ = 0.0;
 
 #if OXIL_HAS_METAL4_SDK

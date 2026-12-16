@@ -17,8 +17,9 @@ use crate::qwen4::dflash_config::DFlashKvRing;
 use crate::qwen4::dflash_conv::to_i32;
 use crate::qwen4::dflash_decode::verify_greedy_chain;
 use crate::qwen4::direct_spec_ops::{
-    PendingTaps, VerifyBackendState, commit_block_direct_or_mlx, flush_pending_taps,
-    propose_block_with_pending, verify_block_direct_or_mlx, verify_single_direct_or_mlx,
+    DirectCommitSyncGuard, PendingTaps, VerifyBackendState, commit_block_direct_or_mlx,
+    flush_pending_taps, propose_block_with_pending, sync_direct_qwen4, verify_block_direct_or_mlx,
+    verify_single_direct_or_mlx,
 };
 use crate::qwen4::hot_mtp::HotMtpState;
 use crate::qwen4::mtp::MtpDraftModel;
@@ -50,6 +51,7 @@ pub fn decode_adaptive_dual_streaming<F>(
 where
     F: FnMut(TokenId) -> bool,
 {
+    let _commit_sync_guard = DirectCommitSyncGuard;
     let num_props = dflash.config().num_proposals();
     let tap_layers = &dflash.config().target_layer_ids;
     let tap_width_usize = tap_layers.len() * dflash.config().hidden_size;
@@ -352,6 +354,7 @@ where
             let switched =
                 !done && policy.observe_dflash(&step_emitted, step_t0.elapsed().as_secs_f64());
             if done || switched {
+                sync_direct_qwen4()?;
                 deferred.flush_dflash(dflash, backend, ring)?;
                 flush_pending_taps(
                     dflash,
@@ -377,6 +380,7 @@ where
             proposed_drafts += active_props;
             accepted_drafts += accepted;
             if verify_steps % 32 == 0 {
+                sync_direct_qwen4()?;
                 target_cache.materialize_quest(backend)?;
             }
             cur_tok = verified.bonus_or_fix;

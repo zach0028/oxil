@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use oxil_backend::oxil_metal::RawBuf;
+use oxil_backend::oxil_metal::{self, RawBuf};
 use oxil_backend::{MlxBackend, Tensor, TokenId};
 
 use crate::ModelError;
@@ -36,6 +36,20 @@ pub(super) enum PendingTaps {
     },
 }
 
+/// Drains any pending asynchronous Direct Metal commit CB before MLX accesses caches or taps.
+pub(super) fn sync_direct_qwen4() -> Result<(), ModelError> {
+    oxil_metal::qwen4_sync().map_err(|e| ModelError::InvalidShape(e.to_string()))
+}
+
+/// RAII guard ensuring any in-flight async Direct Metal commit CB drains on early error exit.
+pub(super) struct DirectCommitSyncGuard;
+
+impl Drop for DirectCommitSyncGuard {
+    fn drop(&mut self) {
+        let _ = oxil_metal::qwen4_sync();
+    }
+}
+
 impl PendingTaps {
     pub(super) fn into_exact_tensor(
         self,
@@ -45,6 +59,7 @@ impl PendingTaps {
         match self {
             Self::Tensor(t) => Ok(t),
             Self::OwnedDirect { tensor, n_ctx, .. } => {
+                sync_direct_qwen4()?;
                 if tensor.shape().get(1).copied().unwrap_or(0) == n_ctx {
                     Ok(tensor)
                 } else {
@@ -280,6 +295,7 @@ pub(super) fn verify_block_direct_or_mlx(
             v_state: VerifyBackendState::Direct(Box::new(dir.state)),
         });
     }
+    sync_direct_qwen4()?;
     let mlx_len = tree_plan.tokens.len().min(8);
     let mlx_tokens = &tree_plan.tokens[..mlx_len];
     let mlx_props = active_props.min(mlx_len.saturating_sub(1));
@@ -459,6 +475,7 @@ pub(super) fn verify_single_direct_or_mlx(
             });
         return Ok((next_tok, dir.target_hiddens, kept));
     }
+    sync_direct_qwen4()?;
     let (logits, h_out, _, maybe_taps) = model.forward_verify_batch_tapped(
         backend,
         &[cur_tok],

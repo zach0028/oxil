@@ -368,7 +368,10 @@ pub(crate) mod raw {
             taps_out_buf: u64,
             taps_out_off: u64,
             prefer_metal4: bool,
+            sync_wait: bool,
         ) -> Result<Qwen4CommitOut>;
+
+        fn oxil_metal_qwen4_sync() -> Result<()>;
 
         #[allow(clippy::too_many_arguments)]
         fn oxil_metal_qgemm_raw(
