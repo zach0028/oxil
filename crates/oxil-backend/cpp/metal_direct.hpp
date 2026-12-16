@@ -8,6 +8,7 @@
 namespace oxil::bridge {
 
 struct GpuCapabilitiesRaw;
+struct MlxMetalBufInfoRaw;
 
 GpuCapabilitiesRaw probe_gpu_capabilities();
 std::uint32_t direct_apple_gpu_family();
@@ -19,6 +20,10 @@ void direct_residency_touch();
 void direct_residency_clear();
 std::uint64_t direct_residency_buffer_count();
 bool direct_metal_selftest();
+
+MlxMetalBufInfoRaw mlx_metal_inspect_buf(const MlxArray& arr);
+std::unique_ptr<MlxArray> mlx_metal_detach_copy(const MlxArray& arr);
+void mlx_metal_sync_gpu();
 
 std::unique_ptr<MlxArray> op_direct_affine_linear(
     const MlxArray& x,

@@ -29,7 +29,8 @@ pub use mlx_abi::{MlxAbiStatus, MlxVersion, check_mlx_abi};
 pub use ops_decode_fused::{
     HcDecodeOutput, HcDecodeWeights, HcPendingWrite, MoeDecodeWeights, QuantizedAffine,
 };
-pub use ops_direct::{GpuCapabilities, GpuExecTier};
+pub use ops_direct::{GpuCapabilities, GpuExecTier, MetalBufInfo};
+pub use oxil_metal;
 pub use ops_fitq::{
     FitqMoeDecodeParams, FitqPlain8LinearParams, FitqSwitchProj, FitqTrellisLinearParams,
 };

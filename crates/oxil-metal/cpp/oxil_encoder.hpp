@@ -1,0 +1,67 @@
+#pragma once
+
+#include "oxil_context.hpp"
+#include "oxil_types.hpp"
+
+#include <cstddef>
+#include <cstdint>
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#endif
+
+namespace oxil::metal {
+
+#ifdef __OBJC__
+
+// Unified single-CB compute stream supporting both Metal 3 (concurrent encoder + memoryBarrier)
+// and Metal 4 (MTL4CommandBuffer + MTL4ArgumentTable + 256 KiB double-buffered UniformRing).
+class OxilCommandStream {
+ public:
+  explicit OxilCommandStream(bool prefer_metal4 = false);
+  ~OxilCommandStream();
+
+  OxilCommandStream(const OxilCommandStream&) = delete;
+  OxilCommandStream& operator=(const OxilCommandStream&) = delete;
+
+  bool using_metal4() const noexcept { return use_m4_; }
+
+  // Begins a new command buffer + concurrent compute encoder (zero heap allocs on Metal 4).
+  void begin();
+
+  void set_pipeline(id<MTLComputePipelineState> pso);
+  void set_buffer(const BufRef& ref, std::uint32_t index);
+  void set_bytes(const void* data, std::size_t length, std::uint32_t index);
+  void dispatch(MTLSize grid_tgs, MTLSize tg_threads);
+  void barrier();
+
+  // Commits the active command buffer asynchronously (for 2-CB Early-Kick pipelining).
+  void commit();
+
+  // Ends encoding if active, commits, and waits until GPU execution completes.
+  void commit_and_wait();
+
+ private:
+  void ensure_m4_resources();
+
+  bool use_m4_ = false;
+  id<MTLCommandBuffer> cb_m3_ = nil;
+  id<MTLComputeCommandEncoder> enc_m3_ = nil;
+  id<MTLComputePipelineState> bound_pso_ = nil;
+
+#if OXIL_HAS_METAL4_SDK
+  id<MTL4CommandAllocator> alloc_m4_[2] API_AVAILABLE(macos(26.0)) = {nil, nil};
+  id<MTL4CommandBuffer> cb_m4_ API_AVAILABLE(macos(26.0)) = nil;
+  id<MTL4ComputeCommandEncoder> enc_m4_ API_AVAILABLE(macos(26.0)) = nil;
+  id<MTL4ArgumentTable> arg_table_ API_AVAILABLE(macos(26.0)) = nil;
+  id<MTLSharedEvent> event_m4_ API_AVAILABLE(macos(26.0)) = nil;
+  id<MTLBuffer> uniform_ring_[2] = {nil, nil};
+  std::uint64_t uniform_cursor_ = 0;
+  std::uint64_t event_val_ = 0;
+  std::uint32_t ring_slot_ = 0;
+#endif
+};
+
+#endif
+
+}  // namespace oxil::metal

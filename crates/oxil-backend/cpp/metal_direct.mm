@@ -509,6 +509,63 @@ bool direct_metal_selftest() {
   }
 }
 
+MlxMetalBufInfoRaw mlx_metal_inspect_buf(const MlxArray& arr) {
+  if (arr.inner.status() != mx::array::Status::available) {
+    mx::array tmp = arr.inner;
+    tmp.eval();
+    tmp.wait();
+  }
+  const void* ptr = arr.inner.buffer().ptr();
+  if (!ptr) {
+    throw std::runtime_error("mlx_metal_inspect_buf: tensor has null MTLBuffer");
+  }
+  return MlxMetalBufInfoRaw{
+      .mtl_buf = reinterpret_cast<std::uint64_t>(ptr),
+      .offset = static_cast<std::uint64_t>(arr.inner.offset()),
+      .nbytes = static_cast<std::uint64_t>(arr.inner.nbytes()),
+      .is_contiguous = arr.inner.flags().row_contiguous,
+      .is_donatable = arr.inner.is_donatable(),
+  };
+}
+
+std::unique_ptr<MlxArray> mlx_metal_detach_copy(const MlxArray& arr) {
+  mx::array src = arr.inner.flags().row_contiguous ? arr.inner : mx::contiguous(arr.inner);
+  if (src.status() != mx::array::Status::available) {
+    src.eval();
+  }
+  mx::synchronize(mx::default_stream(mx::Device::gpu));
+  const std::size_t nbytes = src.nbytes();
+  mx::array dst(mx::allocator::malloc(nbytes), src.shape(), src.dtype());
+  if (nbytes > 0) {
+    @autoreleasepool {
+      id<MTLBuffer> sb = (__bridge id<MTLBuffer>)src.buffer().ptr();
+      id<MTLBuffer> db = (__bridge id<MTLBuffer>)dst.buffer().ptr();
+      auto& ctx = OxilDirectContext::instance();
+      id<MTLCommandBuffer> cb = [ctx.queue() commandBufferWithUnretainedReferences];
+      id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
+      if (!cb || !blit || !sb || !db) {
+        throw std::runtime_error("mlx_metal_detach_copy: Metal blit encoder creation failed");
+      }
+      [blit copyFromBuffer:sb
+              sourceOffset:static_cast<NSUInteger>(src.offset())
+                  toBuffer:db
+         destinationOffset:0
+                      size:static_cast<NSUInteger>(nbytes)];
+      [blit endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.status != MTLCommandBufferStatusCompleted) {
+        throw std::runtime_error("mlx_metal_detach_copy: Metal blit copy failed");
+      }
+    }
+  }
+  return std::make_unique<MlxArray>(std::move(dst));
+}
+
+void mlx_metal_sync_gpu() {
+  mx::synchronize(mx::default_stream(mx::Device::gpu));
+}
+
 std::unique_ptr<MlxArray> op_direct_affine_linear(
     const MlxArray& x,
     const MlxArray& w,

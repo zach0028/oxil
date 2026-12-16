@@ -142,6 +142,79 @@ impl MlxBackend {
     pub fn direct_metal_selftest(&self) -> bool {
         raw_direct::direct_metal_selftest()
     }
+}
+
+/// Probed zero-copy Metal buffer metadata extracted from an evaluated MLX [`Tensor`].
+#[derive(Debug, Clone, Copy)]
+pub struct MetalBufInfo {
+    /// Raw `MTLBuffer` handle + byte offset consumable by `oxil-metal`.
+    pub raw: oxil_metal::RawBuf,
+    /// Payload size in bytes.
+    pub nbytes: u64,
+    /// Whether the backing tensor is row-contiguous.
+    pub is_contiguous: bool,
+    /// Whether the underlying `mlx::core::array::Data` is uniquely owned (`CoW` safe for in-place write).
+    pub is_donatable: bool,
+}
+
+impl MlxBackend {
+    /// Inspects the backing `MTLBuffer` of an MLX [`Tensor`] (evaluating lazily if needed).
+    /// Also pins the buffer (or its parent `MTLHeap`) into `oxil-metal`'s residency set so
+    /// Metal 4 `MTL4CommandQueue` dispatches never fault on externally owned MLX weights/caches.
+    pub fn inspect_metal_buf(&self, tensor: &Tensor) -> Result<MetalBufInfo, BackendError> {
+        let info = raw_direct::mlx_metal_inspect_buf(&tensor.inner)?;
+        oxil_metal::pin_weight_buffer(info.mtl_buf);
+        Ok(MetalBufInfo {
+            raw: oxil_metal::RawBuf {
+                mtl_buf: info.mtl_buf,
+                offset: info.offset,
+            },
+            nbytes: info.nbytes,
+            is_contiguous: info.is_contiguous,
+            is_donatable: info.is_donatable,
+        })
+    }
+
+    /// Ensures `tensor` is uniquely owned (`is_donatable()`), row-contiguous, and 16-byte aligned
+    /// before in-place mutation by `oxil-metal`. Detaches via `mx::copy` if any snapshot
+    /// (`HotSessionSnapshot` / `DFlashKvSnap`) shares the underlying buffer!
+    pub fn ensure_mutable_metal_buf(
+        &self,
+        tensor: &mut Tensor,
+    ) -> Result<MetalBufInfo, BackendError> {
+        let info = raw_direct::mlx_metal_inspect_buf(&tensor.inner)?;
+        if info.is_donatable && info.is_contiguous && (info.offset % 16) == 0 {
+            oxil_metal::pin_weight_buffer(info.mtl_buf);
+            return Ok(MetalBufInfo {
+                raw: oxil_metal::RawBuf {
+                    mtl_buf: info.mtl_buf,
+                    offset: info.offset,
+                },
+                nbytes: info.nbytes,
+                is_contiguous: info.is_contiguous,
+                is_donatable: info.is_donatable,
+            });
+        }
+        *tensor = Tensor::from_raw(raw_direct::mlx_metal_detach_copy(&tensor.inner)?);
+        let detached = raw_direct::mlx_metal_inspect_buf(&tensor.inner)?;
+        oxil_metal::pin_weight_buffer(detached.mtl_buf);
+        oxil_metal::commit_weight_residency();
+        Ok(MetalBufInfo {
+            raw: oxil_metal::RawBuf {
+                mtl_buf: detached.mtl_buf,
+                offset: detached.offset,
+            },
+            nbytes: detached.nbytes,
+            is_contiguous: detached.is_contiguous,
+            is_donatable: detached.is_donatable,
+        })
+    }
+
+    /// Synchronizes MLX's default GPU stream before handing off raw `MTLBuffer`s to `oxil-metal`.
+    pub fn sync_for_metal(&self) {
+        raw_direct::mlx_metal_sync_gpu();
+        oxil_metal::commit_weight_residency();
+    }
 
     /// Executes a zero-copy Direct Metal single-encoder affine `Q4`/`Q8` linear projection
     /// directly over MLX backing `MTLBuffer`s using the active Apple Silicon tier shader
@@ -163,5 +236,148 @@ impl MlxBackend {
             group_size,
             bits,
         )?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::types::TensorShape;
+    use crate::{ComputeBackend, QuantArgs, require_metal_backend};
+
+    #[test]
+    fn gate_m1_zero_copy_mlx_oxil_metal_parity_and_cow() -> Result<(), Box<dyn std::error::Error>> {
+        let backend = require_metal_backend!();
+        let m = 8usize;
+        let n = 128usize;
+        let k = 512usize;
+
+        let mut rng: u64 = 0xCAFE_BABE_1234_5678;
+        let mut next_f = || -> f32 {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (((rng >> 40) & 0xFF_FFFF) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        };
+        let x_data: Vec<f32> = (0..m * k)
+            .map(|i| {
+                if i % k == 7 {
+                    next_f() * 500.0
+                } else {
+                    next_f() * 1.5
+                }
+            })
+            .collect();
+        let w_data: Vec<f32> = (0..n * k).map(|_| next_f() * 0.2).collect();
+
+        let bf16_ref = backend.zeros_bf16(&[1])?;
+        let x_f32 = backend.tensor_from_f32(&x_data, &TensorShape::new(vec![m, k]))?;
+        let x_bf16 = backend.cast_like(&x_f32, &bf16_ref)?;
+        let w_f32 = backend.tensor_from_f32(&w_data, &TensorShape::new(vec![n, k]))?;
+        let w_bf16 = backend.cast_like(&w_f32, &bf16_ref)?;
+
+        for &bits in &[4i32, 8i32] {
+            let qa = QuantArgs {
+                group_size: 64,
+                bits,
+                mode: "affine",
+            };
+            let q = backend.quantize_affine(&w_bf16, 64, bits)?;
+            let y_mlx = backend.quantized_matmul(
+                &x_bf16,
+                &q.weight,
+                &q.scales,
+                Some(&q.biases),
+                qa,
+            )?;
+            let mut y_direct = backend.zeros_bf16(&[m as i32, n as i32])?;
+            backend.eval(&x_bf16)?;
+            backend.eval(&q.weight)?;
+            backend.eval(&q.scales)?;
+            backend.eval(&q.biases)?;
+            backend.eval(&y_mlx)?;
+            backend.eval(&y_direct)?;
+
+            // Clone `y_direct` to simulate a `HotSessionSnapshot` sharing the buffer!
+            let snap = y_direct.clone();
+            let before_info = backend.inspect_metal_buf(&y_direct)?;
+            assert!(
+                !before_info.is_donatable,
+                "cloned tensor must NOT be donatable before CoW detach"
+            );
+
+            // `ensure_mutable_metal_buf` MUST detach `y_direct` so `snap` stays zeroed!
+            let y_info = backend.ensure_mutable_metal_buf(&mut y_direct)?;
+            assert!(y_info.is_donatable, "detached tensor must be uniquely owned");
+            assert_ne!(
+                y_info.raw.mtl_buf, before_info.raw.mtl_buf,
+                "CoW detach must allocate a distinct backing MTLBuffer"
+            );
+
+            let bx = backend.inspect_metal_buf(&x_bf16)?;
+            let bw = backend.inspect_metal_buf(&q.weight)?;
+            let bs = backend.inspect_metal_buf(&q.scales)?;
+            let bb = backend.inspect_metal_buf(&q.biases)?;
+            backend.sync_for_metal();
+
+            oxil_metal::qgemm_raw(
+                bx.raw,
+                bw.raw,
+                bs.raw,
+                bb.raw,
+                y_info.raw,
+                m as u32,
+                n as u32,
+                k as u32,
+                bits as u32,
+                64,
+                0,
+                0,
+                true,
+            )
+            .map_err(|e| format!("{e}"))?;
+
+            // 1. Snapshot immutability check: `snap` must still be 100% zeros!
+            let snap_vals = snap.to_vec_f32()?;
+            assert!(
+                snap_vals.iter().all(|&v| v == 0.0),
+                "CoW violation: HotSessionSnapshot buffer was mutated!"
+            );
+
+            // 2. Numerical parity vs libmlx::quantized_matmul!
+            let ref_vals = y_mlx.to_vec_f32()?;
+            let got_vals = y_direct.to_vec_f32()?;
+            let (mut d2, mut r2) = (0.0f64, 0.0f64);
+            for (&g, &r) in got_vals.iter().zip(ref_vals.iter()) {
+                d2 += f64::from(g - r).powi(2);
+                r2 += f64::from(r).powi(2);
+            }
+            let rel_l2 = d2.sqrt() / (r2.sqrt() + 1e-12);
+            eprintln!("  GATE M1 zero-copy MLX<->oxil-metal Q{bits}: rel_l2={rel_l2:.3e} (CoW PASS)");
+            assert!(
+                rel_l2 < 5e-3,
+                "MLX <-> oxil-metal zero-copy Q{bits} parity failed: rel_l2={rel_l2:.3e}"
+            );
+
+            // 3. Fused lm_head_argmax zero-copy exact parity vs MLX!
+            let arg_ids = oxil_metal::lm_head_argmax_raw(
+                bx.raw, bw.raw, bs.raw, bb.raw, m as u32, n as u32, k as u32, bits as u32, 64,
+                true,
+            )
+            .map_err(|e| format!("{e}"))?;
+            for row in 0..m {
+                let slice = &ref_vals[row * n..(row + 1) * n];
+                let ref_arg = slice
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map(|(i, _)| i as u32)
+                    .unwrap_or(0);
+                assert_eq!(
+                    arg_ids[row], ref_arg,
+                    "zero-copy lm_head_argmax Q{bits} row {row} mismatch"
+                );
+            }
+        }
+        Ok(())
     }
 }

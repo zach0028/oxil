@@ -29,6 +29,16 @@ pub(crate) mod raw_direct {
         pub exec_tier: u32,
     }
 
+    /// Zero-copy backing `MTLBuffer` descriptor inspected from an evaluated `mlx::core::array`.
+    #[derive(Debug, Clone, Copy)]
+    pub struct MlxMetalBufInfoRaw {
+        pub mtl_buf: u64,
+        pub offset: u64,
+        pub nbytes: u64,
+        pub is_contiguous: bool,
+        pub is_donatable: bool,
+    }
+
     unsafe extern "C++" {
         include!("bridge.hpp");
         include!("metal_direct.hpp");
@@ -42,6 +52,9 @@ pub(crate) mod raw_direct {
         fn direct_residency_clear();
         fn direct_residency_buffer_count() -> u64;
         fn direct_metal_selftest() -> bool;
+        fn mlx_metal_inspect_buf(arr: &MlxArray) -> Result<MlxMetalBufInfoRaw>;
+        fn mlx_metal_detach_copy(arr: &MlxArray) -> Result<UniquePtr<MlxArray>>;
+        fn mlx_metal_sync_gpu();
         fn op_direct_affine_linear(
             x: &MlxArray,
             w: &MlxArray,
