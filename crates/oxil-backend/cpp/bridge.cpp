@@ -10,6 +10,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <sys/utsname.h>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -97,7 +98,25 @@ bool gpu_is_available() {
                                                 ? (512ULL << 20)
                                                 : (1024ULL << 20);
       mx::set_cache_limit(cache_limit);
-      if (ws > 0) {
+      // On macOS 26+ (Darwin >= 25), Direct Metal 4 owns a single MTLResidencySet attached to
+      // MTL4CommandQueue. Leaving libmlx's wired_limit at 0 avoids a second competing 30+ GB
+      // MLX Metal 3 residency set fighting MTL4CommandQueue under tight RAM (which caused a
+      // 250 ms/step cross-queue eviction storm on 35+ GB checkpoints in `--ple-offload ram`).
+      const bool direct_m4_active = []() {
+        const char* no_m4 = std::getenv("OXIL_NO_METAL4");
+        const char* no_dir = std::getenv("OXIL_NO_DIRECT_QWEN4");
+        if ((no_m4 && no_m4[0] != '\0' && no_m4[0] != '0') ||
+            (no_dir && no_dir[0] != '\0' && no_dir[0] != '0')) {
+          return false;
+        }
+        struct utsname u{};
+        if (uname(&u) != 0) return false;
+        return std::atoi(u.release) >= 25;
+      }();
+      const char* no_wired = std::getenv("OXIL_NO_MLX_WIRED");
+      const bool skip_wired =
+          direct_m4_active || (no_wired && no_wired[0] != '\0' && no_wired[0] != '0');
+      if (ws > 0 && !skip_wired) {
         mx::set_wired_limit(static_cast<std::size_t>((ws * 85ULL) / 100ULL));
       }
     });

@@ -392,5 +392,10 @@ pub(crate) mod raw_extra {
             shape: &[i32],
             dtype_code: i32,
         ) -> Result<UniquePtr<MlxArray>>;
+        fn array_append_rows_raw_bytes(
+            table: &MlxArray,
+            rows: &[i32],
+            out: &mut Vec<u8>,
+        ) -> Result<i32>;
     }
 }

@@ -417,7 +417,6 @@ void OxilContext::commit_weight_residency() {
     if (!weight_res_dirty_) return;
     id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(weight_res_set_);
     [set commit];
-    [set requestResidency];
     weight_res_dirty_ = false;
   }
 #endif
@@ -467,7 +466,6 @@ void OxilContext::attach_residency_m3(id<MTLCommandBuffer> cb) {
     if (weight_res_dirty_) {
       id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(weight_res_set_);
       [set commit];
-      [set requestResidency];
       weight_res_dirty_ = false;
     }
     [cb useResidencySet:static_cast<id<MTLResidencySet>>(weight_res_set_)];
