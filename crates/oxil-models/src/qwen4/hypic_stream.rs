@@ -16,7 +16,6 @@ use crate::qwen4::hot_mtp::HotMtpState;
 use crate::qwen4::hypic_gdn_stream::{
     RecordProfiler, StreamGdnLayerAcc, finish_stream_gdn, init_stream_gdn, step_stream_gdn,
 };
-use crate::qwen4::hypic_ops::MAX_LIVE_STEP_TOKENS;
 use crate::qwen4::hypic_probe::{compress_qsa_layers, finalize_prefix_only_gdn, push_qsa_eval};
 use crate::qwen4::mtp::MtpDraftModel;
 use crate::qwen4::{CaptureOptions, Qwen4MoeModel};
@@ -57,10 +56,11 @@ impl Qwen4MoeModel {
         let mut gdn_acc: Option<Vec<StreamGdnLayerAcc>> = None;
         let mut last_hidden: Option<Tensor> = None;
 
+        let step_cap = self.live_prefill_step_tokens(backend);
         let mut offset = 0usize;
         let mut sub_idx = 0usize;
         while offset < chunk_tokens.len() {
-            let end = (offset + MAX_LIVE_STEP_TOKENS).min(chunk_tokens.len());
+            let end = (offset + step_cap).min(chunk_tokens.len());
             let sub_toks = &chunk_tokens[offset..end];
             let sub_opts = CaptureOptions {
                 seam_tokens: if !is_prefix_only && sub_idx == 0 {
@@ -185,7 +185,7 @@ impl Qwen4MoeModel {
             last_hidden = Some(hidden);
             offset = end;
             sub_idx += 1;
-            if sub_idx.is_multiple_of(2) && offset < chunk_tokens.len() {
+            if (step_cap <= 512 || sub_idx.is_multiple_of(2)) && offset < chunk_tokens.len() {
                 let t_c = prof.tick();
                 backend.clear_cache();
                 RecordProfiler::add(&mut prof.clear_ms, t_c);

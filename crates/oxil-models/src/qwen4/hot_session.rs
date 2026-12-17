@@ -16,7 +16,6 @@ use crate::qwen4::dflash_config::DFlashKvRing;
 use crate::qwen4::hot_mtp::HotMtpState;
 use crate::qwen4::hot_snap::materialize_hot_states;
 use crate::qwen4::hypic_gdn_stream::RecordProfiler;
-use crate::qwen4::hypic_ops::MAX_LIVE_STEP_TOKENS;
 use crate::qwen4::hypic_probe::extract_ple_state;
 use crate::qwen4::hypic_stream::StreamRecordOpts;
 use crate::qwen4::mtp::MtpDraftModel;
@@ -257,10 +256,11 @@ impl Qwen4MoeModel {
         mut mtp_ctx: Option<(&MtpDraftModel, &mut HotMtpState)>,
         mut dflash_ctx: Option<(&DFlash2DraftModel, &mut DFlashKvRing, usize)>,
     ) -> Result<Tensor, ModelError> {
+        let step_cap = self.live_prefill_step_tokens(backend);
         let mut offset = 0usize;
         let mut last_chunk_hidden: Option<Tensor> = None;
         while offset < tokens.len() {
-            let end = (offset + MAX_LIVE_STEP_TOKENS).min(tokens.len());
+            let end = (offset + step_cap).min(tokens.len());
             let sub_toks = &tokens[offset..end];
             let sub_end_global = slice_start_global + end;
             let (h, maybe_taps) = if let Some((df, _, tap_start)) = dflash_ctx.as_ref()
@@ -295,7 +295,7 @@ impl Qwen4MoeModel {
                 if let Some((_, ms)) = mtp_ctx.as_ref() {
                     ms.materialize(backend)?;
                 }
-                if end % 4096 < MAX_LIVE_STEP_TOKENS {
+                if step_cap <= 512 || end % 4096 < step_cap {
                     backend.clear_cache();
                 }
             }

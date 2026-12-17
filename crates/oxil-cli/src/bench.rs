@@ -135,7 +135,13 @@ pub fn cmd_bench(
         && delta > 128.0
     {
         eprintln!(
-            "\n[!] macOS swapped +{delta:.1} MB during this benchmark. Close heavy apps or run `oxil config set ple_offload mmap && oxil restart` for peak numbers."
+            "\n[!] {}",
+            format_swap_warning(
+                delta,
+                &report.ple_offload,
+                report.ram_gb,
+                report.dflash_loaded && report.mtp_loaded
+            )
         );
     }
     if markdown {
@@ -346,6 +352,29 @@ fn parse_swap_used_mb(raw: &str) -> Option<f64> {
 
 fn read_swap_used_mb() -> Option<f64> {
     sysctl_string("vm.swapusage").and_then(|s| parse_swap_used_mb(&s))
+}
+
+fn format_swap_warning(
+    delta_mb: f64,
+    ple_offload: &str,
+    ram_gb: u64,
+    dual_drafters: bool,
+) -> String {
+    if ple_offload == "mmap" {
+        if ram_gb > 0 && ram_gb <= 28 && dual_drafters {
+            format!(
+                "macOS swapped +{delta_mb:.1} MB during this benchmark (PLE mmap is already active). Close heavy apps or pass `--no-mtp` (~530 MB saved) / a smaller quant for peak numbers."
+            )
+        } else {
+            format!(
+                "macOS swapped +{delta_mb:.1} MB during this benchmark (PLE mmap is already active). Close heavy apps or use a smaller quant for peak numbers."
+            )
+        }
+    } else {
+        format!(
+            "macOS swapped +{delta_mb:.1} MB during this benchmark. Close heavy apps or run `oxil config set ple_offload mmap && oxil restart` for peak numbers."
+        )
+    }
 }
 
 fn model_looks_high_precision(name: &str) -> bool {
@@ -628,5 +657,11 @@ mod tests {
             parse_swap_used_mb("total = 4.00G  used = 1.50G  free = 2.50G"),
             Some(1536.0)
         );
+        let w_ram = format_swap_warning(1200.0, "ram", 32, true);
+        assert!(w_ram.contains("ple_offload mmap"));
+        let w_mmap = format_swap_warning(2936.8, "mmap", 24, true);
+        assert!(w_mmap.contains("already active"));
+        assert!(!w_mmap.contains("config set ple_offload mmap"));
+        assert!(w_mmap.contains("--no-mtp"));
     }
 }

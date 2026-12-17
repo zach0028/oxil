@@ -58,6 +58,29 @@ pub struct HypicPrefillReport {
 
 pub(super) const MAX_LIVE_STEP_TOKENS: usize = 2048;
 
+/// Computes a RAM-aware GPU prefill micro-step size to bound transient MLX graph peak memory on
+/// 24-36 GB unified-memory Macs while keeping full `2048`-token throughput on 48 GB+ Macs.
+///
+/// On 24 GB Macs (`recommended_working_set_bytes` ~16-18 GiB), a 2048-token `oQ2.5h`/FITQ prefill
+/// sub-step spikes GPU memory by `+6 GiB` (`15 -> 21.2 GiB`) and triggers Metal OOM at 32K.
+/// Capping to `256` (FITQ) / `512` (affine) cuts the transient peak to `~0.8-1.6 GiB`.
+#[must_use]
+pub(super) const fn live_step_tokens_for_working_set(
+    working_set_bytes: u64,
+    has_trellis_moe: bool,
+) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if working_set_bytes == 0 || working_set_bytes >= 32 * GIB {
+        MAX_LIVE_STEP_TOKENS
+    } else if working_set_bytes >= 20 * GIB {
+        if has_trellis_moe { 512 } else { 1024 }
+    } else if has_trellis_moe {
+        256
+    } else {
+        512
+    }
+}
+
 pub(super) fn empty_report(total_tokens: usize) -> HypicPrefillReport {
     HypicPrefillReport {
         total_tokens,
@@ -83,6 +106,21 @@ pub(super) fn record_drift(report: &mut HypicPrefillReport, obs: &DriftObservati
 }
 
 impl Qwen4MoeModel {
+    /// Returns the active GPU prefill micro-step cap (`OXIL_PREFILL_STEP_TOKENS` override or
+    /// RAM-aware default from `recommended_working_set_bytes`).
+    #[must_use]
+    pub(super) fn live_prefill_step_tokens(&self, backend: &MlxBackend) -> usize {
+        if let Ok(raw) = std::env::var("OXIL_PREFILL_STEP_TOKENS")
+            && let Ok(n) = raw.trim().parse::<usize>()
+            && n >= 128
+        {
+            return n.min(MAX_LIVE_STEP_TOKENS);
+        }
+        let ws = backend.recommended_working_set_bytes().as_bytes();
+        let has_trellis = self.layers.iter().any(|l| l.mlp.has_trellis_experts());
+        live_step_tokens_for_working_set(ws, has_trellis)
+    }
+
     pub(super) fn forward_hidden_capturing(
         &self,
         backend: &MlxBackend,
@@ -215,7 +253,8 @@ impl Qwen4MoeModel {
         cached_next: &CachedChunkEntry,
         cache: &mut Qwen4Cache,
     ) -> Result<(Tensor, DriftObservation), ModelError> {
-        let split_at = tokens.len().saturating_sub(MAX_LIVE_STEP_TOKENS);
+        let step_cap = self.live_prefill_step_tokens(backend).max(seam_tokens);
+        let split_at = tokens.len().saturating_sub(step_cap);
         if split_at > 0 {
             let _ = self.run_live_chunked(backend, &tokens[..split_at], cache)?;
         }
@@ -364,17 +403,39 @@ impl Qwen4MoeModel {
         tokens: &[TokenId],
         cache: &mut Qwen4Cache,
     ) -> Result<Tensor, ModelError> {
+        let step_cap = self.live_prefill_step_tokens(backend);
         let mut offset = 0usize;
         let mut last = None;
         while offset < tokens.len() {
-            let end = (offset + MAX_LIVE_STEP_TOKENS).min(tokens.len());
+            let end = (offset + step_cap).min(tokens.len());
             let (h, _) = self.forward_hidden(backend, &tokens[offset..end], cache, 0)?;
             if end < tokens.len() {
                 backend.eval(&h)?;
+                if step_cap <= 512 {
+                    cache.materialize(backend)?;
+                    backend.clear_cache();
+                }
             }
             last = Some(h);
             offset = end;
         }
         last.ok_or_else(|| ModelError::InvalidShape("empty live chunk".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::live_step_tokens_for_working_set;
+
+    #[test]
+    fn ram_aware_prefill_step_caps_tight_macs_without_slowing_48gb_plus() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(live_step_tokens_for_working_set(16 * GIB, true), 256);
+        assert_eq!(live_step_tokens_for_working_set(17 * GIB, false), 512);
+        assert_eq!(live_step_tokens_for_working_set(24 * GIB, true), 512);
+        assert_eq!(live_step_tokens_for_working_set(24 * GIB, false), 1024);
+        assert_eq!(live_step_tokens_for_working_set(32 * GIB, true), 2048);
+        assert_eq!(live_step_tokens_for_working_set(48 * GIB, true), 2048);
+        assert_eq!(live_step_tokens_for_working_set(0, true), 2048);
     }
 }

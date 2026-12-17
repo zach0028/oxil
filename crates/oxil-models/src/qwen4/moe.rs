@@ -25,6 +25,16 @@ pub struct SparseMoeLayer {
 }
 
 impl SparseMoeLayer {
+    /// Returns `true` when routed experts use FITQ / `oQh` trellis weights (higher prefill MoE
+    /// rotation scratch per token on tight unified-memory Macs).
+    #[must_use]
+    pub(super) const fn has_trellis_experts(&self) -> bool {
+        matches!(
+            self.switch_gate_up,
+            SwitchLinearWeights::Trellis(_) | SwitchLinearWeights::TrellisMixed(_)
+        )
+    }
+
     /// Loads `mlp.*` weights and fuses `gate + up` projections for routed and shared experts.
     pub fn load(
         backend: &MlxBackend,

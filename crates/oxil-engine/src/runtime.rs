@@ -77,6 +77,15 @@ pub(crate) struct InitResult {
     pub(crate) vision_cfg: Option<VisionConfig>,
 }
 
+/// Unified RAM threshold (`<= 28 GiB`) at or below which loading `MTP` alongside `DFlash2`
+/// is skipped by default to save ~530 MiB of wired GPU memory on 24 GB Macs.
+const COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES: u64 = 28 * 1024 * 1024 * 1024;
+
+#[must_use]
+const fn should_skip_redundant_mtp(phys_ram: u64, has_dflash: bool, force_mtp: bool) -> bool {
+    phys_ram > 0 && phys_ram <= COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES && has_dflash && !force_mtp
+}
+
 pub(crate) fn init_runtime(
     cfg: &EngineConfig,
     shared: WorkerShared,
@@ -95,21 +104,6 @@ pub(crate) fn init_runtime(
     let phys_ram = physical_memory_bytes();
     let ple_backing = cfg.ple_offload.resolve_for_model(phys_ram, default_bits);
     let requested_vision = cfg.vision_mode.resolve();
-    let (model, mtp) = Qwen4MoeModel::load_with_options_and_mtp(
-        &cfg.model_dir,
-        Qwen4LoadOptions {
-            ple_backing,
-            ple_row_cache_bytes: cfg.ple_row_cache_bytes,
-            vision_mode: requested_vision,
-        },
-        cfg.enable_mtp,
-    )?;
-    let max_context_tokens = model.config().max_position_embeddings;
-    // Populate `vision_cfg` from parsed config (not resident tower) so async CPU predecode works
-    // even before lazy on-demand `Qwen4VisionTower` loading.
-    let vision_cfg = model.vision_config().cloned();
-    let vision_mode = model.vision_mode();
-    let tokenizer = Qwen4Tokenizer::load(&cfg.model_dir)?;
     let dflash = match cfg.dflash_dir.as_deref() {
         Some(d) => match DFlash2DraftModel::load(d, cfg.dflash_q8, DFlashTapMode::PostNextHcMix) {
             Ok(df) => Some(df),
@@ -125,6 +119,32 @@ pub(crate) fn init_runtime(
         },
         None => None,
     };
+    let force_mtp = std::env::var("OXIL_FORCE_MTP")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    let skip_mtp =
+        cfg.enable_mtp && should_skip_redundant_mtp(phys_ram, dflash.is_some(), force_mtp);
+    if skip_mtp {
+        tracing::info!(
+            system_ram_gib = phys_ram / (1024 * 1024 * 1024),
+            "skipping redundant MTP head on <=28 GiB Mac while DFlash2 is active (~530 MiB wired RAM saved; set OXIL_FORCE_MTP=1 to keep both)"
+        );
+    }
+    let effective_enable_mtp = cfg.enable_mtp && !skip_mtp;
+    let (model, mtp) = Qwen4MoeModel::load_with_options_and_mtp(
+        &cfg.model_dir,
+        Qwen4LoadOptions {
+            ple_backing,
+            ple_row_cache_bytes: cfg.ple_row_cache_bytes,
+            vision_mode: requested_vision,
+        },
+        effective_enable_mtp,
+    )?;
+    let max_context_tokens = model.config().max_position_embeddings;
+    // Populate `vision_cfg` from parsed config (not resident tower) so async CPU predecode works
+    // even before lazy on-demand `Qwen4VisionTower` loading.
+    let vision_cfg = model.vision_config().cloned();
+    let vision_mode = model.vision_mode();
+    let tokenizer = Qwen4Tokenizer::load(&cfg.model_dir)?;
 
     let warmup_secs =
         model.warmup_serving_shaders(&backend, cfg.kv_mode, mtp.as_ref(), dflash.as_ref())?;
@@ -445,5 +465,15 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&single_dir);
         Ok(())
+    }
+
+    #[test]
+    fn compact_mac_skips_redundant_mtp_only_when_dflash_is_loaded() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert!(should_skip_redundant_mtp(24 * GIB, true, false));
+        assert!(!should_skip_redundant_mtp(24 * GIB, false, false));
+        assert!(!should_skip_redundant_mtp(24 * GIB, true, true));
+        assert!(!should_skip_redundant_mtp(32 * GIB, true, false));
+        assert!(!should_skip_redundant_mtp(64 * GIB, true, false));
     }
 }
