@@ -186,7 +186,7 @@ kernel void oxil_q4_moe_route_pack_256(
     meta_small[128u * 3u] = u_s;
     meta_big[47u * 3u] = u_b;
     indirect_args[0] = 1u; indirect_args[1] = (p.gu_q4_fast != 0u) ? ((p.NI + 7u) / 8u) : ((p.NI + 3u) / 4u); indirect_args[2] = u_s;
-    indirect_args[3] = 1u; indirect_args[4] = (p.NI + 15u) / 16u; indirect_args[5] = u_b;
+    indirect_args[3] = 1u; indirect_args[4] = (p.NI + 7u) / 8u; indirect_args[5] = u_b;
     indirect_args[6] = 1u; indirect_args[7] = (p.dn_q4_fast != 0u && p.NI == 512u) ? ((p.H + 31u) / 32u) : ((p.dn_q4_fast != 0u) ? ((p.H + 7u) / 8u) : ((p.H + 3u) / 4u)); indirect_args[8] = u_s;
     indirect_args[9] = 1u; indirect_args[10] = (p.H + 31u) / 32u; indirect_args[11] = u_b;
   }
@@ -336,7 +336,7 @@ kernel void oxil_q4_moe_route_pack(
     meta_small[128u * 3u] = u_s;
     meta_big[47u * 3u] = u_b;
     indirect_args[0] = 1u; indirect_args[1] = (p.gu_q4_fast != 0u) ? ((p.NI + 7u) / 8u) : ((p.NI + 3u) / 4u); indirect_args[2] = u_s;
-    indirect_args[3] = 1u; indirect_args[4] = (p.NI + 15u) / 16u; indirect_args[5] = u_b;
+    indirect_args[3] = 1u; indirect_args[4] = (p.NI + 7u) / 8u; indirect_args[5] = u_b;
     indirect_args[6] = 1u; indirect_args[7] = (p.dn_q4_fast != 0u && p.NI == 512u) ? ((p.H + 31u) / 32u) : ((p.dn_q4_fast != 0u) ? ((p.H + 7u) / 8u) : ((p.H + 3u) / 4u)); indirect_args[8] = u_s;
     indirect_args[9] = 1u; indirect_args[10] = (p.H + 31u) / 32u; indirect_args[11] = u_b;
   }

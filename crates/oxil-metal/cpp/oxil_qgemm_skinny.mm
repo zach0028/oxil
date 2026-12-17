@@ -81,7 +81,7 @@ bool qgemm_skinny_eligible(
 
 bool dense_router_skinny_eligible(
     std::uint32_t m, std::uint32_t n, std::uint32_t k) noexcept {
-  return m >= 1u && m <= 8u && (n == 256u || n == 257u) && (k % 256u) == 0u;
+  return m >= 1u && m <= 2u && (n == 256u || n == 257u) && (k % 256u) == 0u;
 }
 
 bool qgemm_needs_prescale(
@@ -108,8 +108,7 @@ bool qgemm_needs_prescale(
       && prefix_rows == 0u && dtype_flags == 0u && (k % 256u) == 0u && (w_off % 128u) == 0u) {
     return false;
   }
-  if (!caps.has_metal32_bfloat && n <= 16384u && qgemm_skinny_eligible(m, k, bits, gs)) return false;
-  if (caps.has_metal32_bfloat && n >= 1024u) return false;
+  if (caps.has_metal32_bfloat && n >= 4096u) return false;
   return true;
 }
 

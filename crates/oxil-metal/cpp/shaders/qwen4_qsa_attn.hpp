@@ -7,8 +7,8 @@
 namespace oxil::metal {
 
 // Clean-room direct Metal GQA=8 QSA attention kernels:
-//  - `oxil_q4_qsa_attn_tq4_p1`: 4-block (16-tok) Hadamard TQ4 GQA=8 with 1-cycle simd_shuffle LUT,
-//    4-token block online-softmax, and fused sigmoid output gating when `fused_w > 0`.
+//  - `oxil_q4_qsa_attn_tq4_p1`: Hadamard TQ4 GQA=8 with 1-cycle constant centroid LUT (zero SRAM
+//    bank conflicts!), 1-block parallel 256-thread staging, 4-token block online-softmax, and fused gate.
 //  - `oxil_q4_qsa_attn_dense_gqa8_p1`: Shared-KV GQA=8 BF16/F16 attention with 4-tok block softmax
 //    and fused output gating.
 //  - `oxil_q4_qsa_attn_dense_p1`: Generic BF16/F16 KV GQA attention fallback (any GQA, D<=256).
@@ -37,8 +37,8 @@ struct Q4QsaAttnParams {
 };
 
 // Pass 1 (or single-pass when splits == 1): Hadamard-domain Block-H64 TQ4 GQA=8 attention (D=256, C=4).
-// Stages 4 blocks (16 tokens = 4.3 KB SRAM) cooperatively with all 256 threads, uses 1-cycle
-// simd_shuffle centroid LUT + 4-token block online-softmax + fused output gating when fused_w > 0.
+// 1.1 KB SRAM (1-block `kc`/`vc` staged in parallel by all 256 threads + 1-cycle constant LUT),
+// 4-token block online-softmax, and fused sigmoid output gating when `fused_w > 0`.
 // Grid: {1, NKV, L * splits}, TG: {256, 1, 1}.
 kernel void oxil_q4_qsa_attn_tq4_p1(
     const device OxilActT* q [[buffer(0)]],
@@ -60,7 +60,6 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
   constexpr int NB = 4;
   constexpr int C_TOK = 128;
   constexpr int COMPRESS = 4;
-  constexpr int CHUNK_BLKS = 4;
   constexpr uint U32_PER_BLK = uint(COMPRESS * C_TOK) / 4u;  // 128
   constexpr uint U32_PER_TOK = uint(C_TOK) / 4u;             // 32
 
@@ -73,13 +72,10 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
   const bool has_fork = (p.trunk_len < int(p.L));
   const bool is_alt_q = has_fork && (int(q_idx) >= p.trunk_len);
 
-  // 1-cycle register-file centroid LUT (zero constant-cache divergence!).
-  const float c_lut = (lane < 16u) ? kQ4Tq4Centroids[lane] : 0.0f;
-
-  alignas(16) threadgroup uint8_t kc[CHUNK_BLKS * COMPRESS * C_TOK];
-  alignas(16) threadgroup uint8_t vc[CHUNK_BLKS * COMPRESS * C_TOK];
-  threadgroup half ks[CHUNK_BLKS * COMPRESS * NB];
-  threadgroup half vs[CHUNK_BLKS * COMPRESS * NB];
+  alignas(16) threadgroup uint8_t kc[COMPRESS * C_TOK];
+  alignas(16) threadgroup uint8_t vc[COMPRESS * C_TOK];
+  threadgroup half ks[COMPRESS * NB];
+  threadgroup half vs[COMPRESS * NB];
 
   const device OxilActT* qp = q + (size_t(q_h) * size_t(p.L) + size_t(q_idx)) * size_t(D_FIX);
   float qa[NB], qb[NB], acca[NB], accb[NB];
@@ -107,103 +103,53 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
   const int b_start = (int(sp) * n_iter) / p.splits;
   const int b_end = ((int(sp) + 1) * n_iter) / p.splits;
 
-  for (int bi0 = b_start; bi0 < b_end; bi0 += CHUNK_BLKS) {
-    int blk_ids[CHUNK_BLKS];
-    int n_vblks = 0;
-#pragma unroll
-    for (int k = 0; k < CHUNK_BLKS; ++k) {
-      const int bi = bi0 + k;
-      if (bi < b_end) {
-        const int blk = (p.has_sparse != 0) ? top_blocks[blk_base + size_t(bi)] : bi;
-        if (blk >= 0 && blk < complete_blks) blk_ids[n_vblks++] = blk;
-      }
+  for (int bi = b_start; bi < b_end; ++bi) {
+    const int blk = (p.has_sparse != 0) ? top_blocks[blk_base + size_t(bi)] : bi;
+    if (blk < 0 || blk >= complete_blks) continue;
+    const int base_pos = blk * COMPRESS;
+    if (is_alt_q) {
+      const int fl = p.past_len + p.fork_idx;
+      const int tl = p.past_len + p.trunk_len;
+      if (base_pos > fl && base_pos + 3 < tl) continue;
     }
-    if (n_vblks == 0) continue;
 
-    const uint total_u32 = uint(n_vblks) * U32_PER_BLK;
-    for (uint u = tid; u < total_u32; u += 256u) {
-      const uint bk_i = u >> 7u;
-      const uint u_in = u & 127u;
-      const size_t idx_u32 = size_t(blk_ids[bk_i]) * size_t(U32_PER_BLK) + size_t(u_in);
-      reinterpret_cast<threadgroup uint32_t*>(kc)[u] = reinterpret_cast<const device uint32_t*>(kc_head)[idx_u32];
-      reinterpret_cast<threadgroup uint32_t*>(vc)[u] = reinterpret_cast<const device uint32_t*>(vc_head)[idx_u32];
+    if (tid < U32_PER_BLK) {
+      reinterpret_cast<threadgroup uint32_t*>(kc)[tid] =
+          reinterpret_cast<const device uint32_t*>(kc_head)[size_t(blk) * size_t(U32_PER_BLK) + size_t(tid)];
+    } else {
+      const uint u = tid - U32_PER_BLK;
+      reinterpret_cast<threadgroup uint32_t*>(vc)[u] =
+          reinterpret_cast<const device uint32_t*>(vc_head)[size_t(blk) * size_t(U32_PER_BLK) + size_t(u)];
     }
-    const uint total_s = uint(n_vblks) * uint(COMPRESS * NB);
-    if (tid < total_s) {
-      const uint bk_i = tid >> 4u;
-      const uint s_in = tid & 15u;
-      const size_t idx_s = size_t(blk_ids[bk_i]) * 16u + size_t(s_in);
+    if (tid < uint(COMPRESS * NB)) {
+      const size_t idx_s = size_t(blk) * 16u + size_t(tid);
       ks[tid] = ks_head[idx_s];
       vs[tid] = vs_head[idx_s];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int bk = 0; bk < n_vblks; ++bk) {
-      const int base_pos = blk_ids[bk] * COMPRESS;
-      const uint base_t = uint(bk * COMPRESS);
-      bool v0 = true, v1 = true, v2 = true, v3 = true;
-      if (is_alt_q) {
-        const int fl = p.past_len + p.fork_idx;
-        const int tl = p.past_len + p.trunk_len;
-        v0 = !(base_pos + 0 > fl && base_pos + 0 < tl);
-        v1 = !(base_pos + 1 > fl && base_pos + 1 < tl);
-        v2 = !(base_pos + 2 > fl && base_pos + 2 < tl);
-        v3 = !(base_pos + 3 > fl && base_pos + 3 < tl);
-        if (!v0 && !v1 && !v2 && !v3) continue;
-      }
-      float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    for (int t = 0; t < COMPRESS; ++t) {
+      const int tpos = base_pos + t;
+      if (is_alt_q && tpos > p.past_len + p.fork_idx && tpos < p.past_len + p.trunk_len) continue;
+      float dot = 0.0f;
 #pragma unroll
       for (int b = 0; b < NB; ++b) {
-        const uint col = uint(b) * 32u + lane;
-        const uint8_t bk0 = kc[(base_t + 0u) * uint(C_TOK) + col];
-        const uint8_t bk1 = kc[(base_t + 1u) * uint(C_TOK) + col];
-        const uint8_t bk2 = kc[(base_t + 2u) * uint(C_TOK) + col];
-        const uint8_t bk3 = kc[(base_t + 3u) * uint(C_TOK) + col];
-        const float s0 = float(ks[(base_t + 0u) * uint(NB) + uint(b)]);
-        const float s1 = float(ks[(base_t + 1u) * uint(NB) + uint(b)]);
-        const float s2 = float(ks[(base_t + 2u) * uint(NB) + uint(b)]);
-        const float s3 = float(ks[(base_t + 3u) * uint(NB) + uint(b)]);
-        d0 = fma(qa[b] * simd_shuffle(c_lut, ushort(bk0 & 0x0Fu)) + qb[b] * simd_shuffle(c_lut, ushort(bk0 >> 4)), s0, d0);
-        d1 = fma(qa[b] * simd_shuffle(c_lut, ushort(bk1 & 0x0Fu)) + qb[b] * simd_shuffle(c_lut, ushort(bk1 >> 4)), s1, d1);
-        d2 = fma(qa[b] * simd_shuffle(c_lut, ushort(bk2 & 0x0Fu)) + qb[b] * simd_shuffle(c_lut, ushort(bk2 >> 4)), s2, d2);
-        d3 = fma(qa[b] * simd_shuffle(c_lut, ushort(bk3 & 0x0Fu)) + qb[b] * simd_shuffle(c_lut, ushort(bk3 >> 4)), s3, d3);
+        const uint8_t bk = kc[size_t(t) * size_t(C_TOK) + size_t(b) * 32u + size_t(lane)];
+        const float sk = float(ks[size_t(t) * size_t(NB) + size_t(b)]);
+        dot = fma(fma(qa[b], kQ4Tq4Centroids[bk & 0x0Fu], qb[b] * kQ4Tq4Centroids[bk >> 4]), sk, dot);
       }
-      d0 = v0 ? (simd_sum(d0) * p.scale) : -1e30f;
-      d1 = v1 ? (simd_sum(d1) * p.scale) : -1e30f;
-      d2 = v2 ? (simd_sum(d2) * p.scale) : -1e30f;
-      d3 = v3 ? (simd_sum(d3) * p.scale) : -1e30f;
-
-      const float m4 = metal::max(metal::max(d0, d1), metal::max(d2, d3));
-      const float new_m = metal::max(m, m4);
+      dot = simd_sum(dot) * p.scale;
+      const float new_m = metal::max(m, dot);
       const float alpha = (l == 0.0f) ? 0.0f : metal::fast::exp(m - new_m);
-      const float p0 = v0 ? metal::fast::exp(d0 - new_m) : 0.0f;
-      const float p1 = v1 ? metal::fast::exp(d1 - new_m) : 0.0f;
-      const float p2 = v2 ? metal::fast::exp(d2 - new_m) : 0.0f;
-      const float p3 = v3 ? metal::fast::exp(d3 - new_m) : 0.0f;
-      l = l * alpha + (p0 + p1 + p2 + p3);
+      const float pv = metal::fast::exp(dot - new_m);
+      l = l * alpha + pv;
       m = new_m;
-
 #pragma unroll
       for (int b = 0; b < NB; ++b) {
-        const uint col = uint(b) * 32u + lane;
-        const uint8_t bv0 = vc[(base_t + 0u) * uint(C_TOK) + col];
-        const uint8_t bv1 = vc[(base_t + 1u) * uint(C_TOK) + col];
-        const uint8_t bv2 = vc[(base_t + 2u) * uint(C_TOK) + col];
-        const uint8_t bv3 = vc[(base_t + 3u) * uint(C_TOK) + col];
-        const float ps0 = p0 * float(vs[(base_t + 0u) * uint(NB) + uint(b)]);
-        const float ps1 = p1 * float(vs[(base_t + 1u) * uint(NB) + uint(b)]);
-        const float ps2 = p2 * float(vs[(base_t + 2u) * uint(NB) + uint(b)]);
-        const float ps3 = p3 * float(vs[(base_t + 3u) * uint(NB) + uint(b)]);
-        float va = ps0 * simd_shuffle(c_lut, ushort(bv0 & 0x0Fu));
-        float vb = ps0 * simd_shuffle(c_lut, ushort(bv0 >> 4));
-        va = fma(ps1, simd_shuffle(c_lut, ushort(bv1 & 0x0Fu)), va);
-        vb = fma(ps1, simd_shuffle(c_lut, ushort(bv1 >> 4)), vb);
-        va = fma(ps2, simd_shuffle(c_lut, ushort(bv2 & 0x0Fu)), va);
-        vb = fma(ps2, simd_shuffle(c_lut, ushort(bv2 >> 4)), vb);
-        va = fma(ps3, simd_shuffle(c_lut, ushort(bv3 & 0x0Fu)), va);
-        vb = fma(ps3, simd_shuffle(c_lut, ushort(bv3 >> 4)), vb);
-        acca[b] = fma(acca[b], alpha, va);
-        accb[b] = fma(accb[b], alpha, vb);
+        const uint8_t bv = vc[size_t(t) * size_t(C_TOK) + size_t(b) * 32u + size_t(lane)];
+        const float ps = pv * float(vs[size_t(t) * size_t(NB) + size_t(b)]);
+        acca[b] = fma(acca[b], alpha, ps * kQ4Tq4Centroids[bv & 0x0Fu]);
+        accb[b] = fma(accb[b], alpha, ps * kQ4Tq4Centroids[bv >> 4]);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -212,14 +158,17 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
   if (int(sp) == p.splits - 1) {
     const int tail_start = complete_blks * COMPRESS;
     const int tail_len = q_end - tail_start;
-    for (int t_off = 0; t_off < tail_len; t_off += COMPRESS * CHUNK_BLKS) {
-      const int chunk = metal::min(COMPRESS * CHUNK_BLKS, tail_len - t_off);
+    for (int t_off = 0; t_off < tail_len; t_off += COMPRESS) {
+      const int chunk = metal::min(COMPRESS, tail_len - t_off);
       const int c_start = tail_start + t_off;
       const uint tail_u32 = uint(chunk) * U32_PER_TOK;
-      for (uint u = tid; u < tail_u32; u += 256u) {
-        const size_t pos_u32 = size_t(c_start) * size_t(U32_PER_TOK) + size_t(u);
-        reinterpret_cast<threadgroup uint32_t*>(kc)[u] = reinterpret_cast<const device uint32_t*>(kc_head)[pos_u32];
-        reinterpret_cast<threadgroup uint32_t*>(vc)[u] = reinterpret_cast<const device uint32_t*>(vc_head)[pos_u32];
+      if (tid < tail_u32) {
+        reinterpret_cast<threadgroup uint32_t*>(kc)[tid] =
+            reinterpret_cast<const device uint32_t*>(kc_head)[size_t(c_start) * size_t(U32_PER_TOK) + size_t(tid)];
+      } else if (tid >= U32_PER_BLK && (tid - U32_PER_BLK) < tail_u32) {
+        const uint u = tid - U32_PER_BLK;
+        reinterpret_cast<threadgroup uint32_t*>(vc)[u] =
+            reinterpret_cast<const device uint32_t*>(vc_head)[size_t(c_start) * size_t(U32_PER_TOK) + size_t(u)];
       }
       if (tid < uint(chunk * NB)) {
         const size_t idx_s = size_t(c_start) * size_t(NB) + size_t(tid);
@@ -235,7 +184,7 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
         for (int b = 0; b < NB; ++b) {
           const uint8_t bk = kc[size_t(t) * size_t(C_TOK) + size_t(b) * 32u + size_t(lane)];
           const float sk = float(ks[size_t(t) * size_t(NB) + size_t(b)]);
-          dot = fma(qa[b] * simd_shuffle(c_lut, ushort(bk & 0x0Fu)) + qb[b] * simd_shuffle(c_lut, ushort(bk >> 4)), sk, dot);
+          dot = fma(fma(qa[b], kQ4Tq4Centroids[bk & 0x0Fu], qb[b] * kQ4Tq4Centroids[bk >> 4]), sk, dot);
         }
         dot = simd_sum(dot) * p.scale;
         const float new_m = metal::max(m, dot);
@@ -247,8 +196,8 @@ kernel void oxil_q4_qsa_attn_tq4_p1(
         for (int b = 0; b < NB; ++b) {
           const uint8_t bv = vc[size_t(t) * size_t(C_TOK) + size_t(b) * 32u + size_t(lane)];
           const float ps = pv * float(vs[size_t(t) * size_t(NB) + size_t(b)]);
-          acca[b] = fma(acca[b], alpha, ps * simd_shuffle(c_lut, ushort(bv & 0x0Fu)));
-          accb[b] = fma(accb[b], alpha, ps * simd_shuffle(c_lut, ushort(bv >> 4)));
+          acca[b] = fma(acca[b], alpha, ps * kQ4Tq4Centroids[bv & 0x0Fu]);
+          accb[b] = fma(accb[b], alpha, ps * kQ4Tq4Centroids[bv >> 4]);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);

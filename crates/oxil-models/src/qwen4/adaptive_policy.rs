@@ -206,9 +206,10 @@ impl AdaptivePolicy {
         let s = step_secs.max(1e-6);
         self.mtp_ema_al = 0.85 * self.mtp_ema_al + 0.15 * step_al;
         self.mtp_ema_secs = Some(self.mtp_ema_secs.map_or(s, |prev| 0.85 * prev + 0.15 * s));
-        if self.in_tool_call || saw_tool_open || saw_tool_close {
-            // Reset probe timer inside/across parallel `<tool_call>...</tool_call>\n<tool_call>`
-            // bursts so consecutive tool calls never trigger a spurious mid-burst `DFlash2` probe.
+        if saw_tool_open || saw_tool_close {
+            // Reset probe timer on `<tool_call>` / `</tool_call>` boundaries so short tool calls
+            // and consecutive parallel tool-call bursts stay in MTP, while long `write`/`edit`
+            // code-body tool calls (> `MTP_REPROBE_MIN_INTERVAL` steps) re-probe `DFlash2`!
             self.mtp_steps_since_probe = 0;
         } else {
             self.mtp_steps_since_probe += 1;
@@ -216,8 +217,7 @@ impl AdaptivePolicy {
         if saw_think_close || saw_code_open {
             self.mtp_reprobe_interval = MTP_REPROBE_MIN_INTERVAL;
         }
-        if !self.in_tool_call
-            && !saw_tool_open
+        if !saw_tool_open
             && !saw_tool_close
             && (saw_think_close
                 || saw_code_open
@@ -337,10 +337,15 @@ mod tests {
     fn adaptive_policy_routes_tool_calls_to_mtp_and_reprobes_on_think_close() {
         let mut p = AdaptivePolicy::new(TokenId(TOOL_CALL_OPEN_ID), 18_000, false);
         assert_eq!(p.active, ActiveDrafter::Mtp);
-        for _ in 0..30 {
+        // Short tool-call header (< 24 MTP steps) stays cleanly in MTP.
+        for _ in 0..(MTP_REPROBE_MIN_INTERVAL - 1) {
             assert!(!p.observe_mtp(&[TokenId(100), TokenId(101)], 0.026));
         }
-        // Closing a tool call resets the probe timer so parallel tool calls never flap to DFlash2.
+        // Long `write`/`edit` tool-call body (>= 24 MTP steps) re-probes DFlash2!
+        assert!(p.observe_mtp(&[TokenId(100), TokenId(101)], 0.026));
+        assert_eq!(p.active, ActiveDrafter::DFlash);
+        // Closing a tool call resets the probe timer so parallel short tool calls stay in MTP.
+        p.switch_to_mtp(false);
         assert!(!p.observe_mtp(&[TokenId(TOOL_CALL_CLOSE_ID), TokenId(198)], 0.026));
         assert_eq!(p.active, ActiveDrafter::Mtp);
         assert!(p.observe_mtp(&[TokenId(THINK_CLOSE_ID), TokenId(42)], 0.026));

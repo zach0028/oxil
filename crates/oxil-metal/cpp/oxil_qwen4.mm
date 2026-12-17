@@ -115,6 +115,7 @@ bool oxil_metal_qwen4_selftest() {
           if (!get_q4_hc_fused_pso("oxil_q4_hc_norm_down_l12", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_hc_fused_pso("oxil_q4_hc_up_mix_l12", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_hc_fused_pso("oxil_q4_hc_down_splitk_mma", f16, 4u, 64u, 4u, 64u)) return false;
+          if (!get_q4_hc_fused_pso("oxil_q4_hc_reduce_silu_mma", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_hc_fused_pso("oxil_q4_hc_up_mix_mma", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_gdn_pso("oxil_q4_gdn_prep", f16)) return false;
           if (!get_q4_gdn_pso("oxil_q4_gdn_prep_d128", f16)) return false;

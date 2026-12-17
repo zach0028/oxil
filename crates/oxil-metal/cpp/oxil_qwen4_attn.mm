@@ -299,7 +299,7 @@ void encode_q4_qsa_branch(
   }
 
   const std::uint32_t eff_kv = has_sparse ? (qa.block_topk * qa.compress_ratio) : (lc.kv_offset + L);
-  const std::int32_t splits = (eff_kv >= 512u) ? 8 : 1;
+  const std::int32_t splits = (eff_kv >= 512u) ? 8 : ((eff_kv >= 128u) ? 4 : 1);
   const std::uint32_t fused_w =
       (2u * qa.num_heads + 2u * qa.num_kv_heads) * qa.head_dim + (qa.idx_heads + 1u) * qa.idx_dim;
   Q4QsaAttnParams ap{

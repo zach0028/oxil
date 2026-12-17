@@ -34,7 +34,7 @@ id<MTLComputePipelineState> get_qgemm_pso(
   const bool bf16_mma = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lang_ver = bf16_mma ? 32u : 31u;
   const std::string key = std::string(fn_name) + "_b" + std::to_string(bits) +
-                          "_g" + std::to_string(gs) + (bf16_mma ? "_a19" : "_a17") +
+                          "_g" + std::to_string(gs) + (bf16_mma ? "_a20" : "_a18") +
                           (is_l16 ? "_l16" : "");
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
   if (!pso) {
@@ -107,16 +107,15 @@ void encode_qgemm_impl(
     return;
   }
 
-  // On Apple7/8 (`!has_metal32_bfloat`), zero-prescale skinny QGEMM beats prescale+MMA by 32-52% for N <= 16384.
-  // On Apple9+ (`has_metal32_bfloat`), zero-tgbar BF16 MMA reads raw BF16 directly with zero prescale!
-  if ((variant == 7u || (variant == 0u && !ctx.caps().has_metal32_bfloat && n <= 16384u))
-      && qgemm_skinny_eligible(m, k, bits, gs)) {
+  // Explicit `variant == 7` selects the skinny-M register kernel (bench/test path).
+  // Production `variant == 0` uses hardware `simdgroup_matrix` MMA (`mma_wn4` / `mma_fast`).
+  if (variant == 7u && qgemm_skinny_eligible(m, k, bits, gs)) {
     encode_qgemm_skinny(stream, x, w, s, b, y, params);
     return;
   }
 
   const bool is_l16 = (m > 8u);
-  const bool use_wn4 = (variant == 1u) || (variant == 0u && n >= 1024u);
+  const bool use_wn4 = (variant == 1u) || (variant == 0u && n >= 4096u);
   const bool raw_bf16 = use_wn4 && ctx.caps().has_metal32_bfloat;
   BufRef xm{};
   BufRef xu{};
@@ -144,8 +143,7 @@ void encode_qgemm_impl(
     stream.set_buffer(b, 4);
     stream.set_buffer(y, 5);
     stream.set_bytes(&params, sizeof(params), 6);
-    const std::uint32_t bn_tg = is_l16 ? 16u : 32u;
-    stream.dispatch(MTLSizeMake(1, (n + bn_tg - 1u) / bn_tg, 1), MTLSizeMake(64, 1, 1));
+    stream.dispatch(MTLSizeMake(1, (n + 31u) / 32u, 1), MTLSizeMake(128, 1, 1));
   } else {
     id<MTLComputePipelineState> pso = get_qgemm_pso("oxil_qgemm_mma_fast", bits, gs, is_l16);
     stream.set_pipeline(pso);
@@ -289,6 +287,7 @@ void encode_lm_head_argmax_impl(
       stream.barrier();
     }
 
+    n_tiles = (n + 31u) / 32u;
     id<MTLComputePipelineState> pso1 = get_qgemm_pso("oxil_lm_head_argmax_stage1", bits, gs, is_l16);
     stream.set_pipeline(pso1);
     stream.set_buffer(xm, 0);
@@ -299,8 +298,7 @@ void encode_lm_head_argmax_impl(
     stream.set_buffer(tile_vals, 5);
     stream.set_buffer(tile_ids, 6);
     stream.set_bytes(&params, sizeof(params), 7);
-    const std::uint32_t bn_tg = is_l16 ? 16u : 32u;
-    stream.dispatch(MTLSizeMake(1, (n + bn_tg - 1u) / bn_tg, 1), MTLSizeMake(64, 1, 1));
+    stream.dispatch(MTLSizeMake(1, n_tiles, 1), MTLSizeMake(128, 1, 1));
   }
 
   stream.barrier();

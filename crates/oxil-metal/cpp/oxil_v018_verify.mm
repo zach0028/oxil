@@ -89,11 +89,13 @@ void compile_msl_library(id<MTLDevice> dev, const std::string& src, const char* 
 
 void verify_apple9_apple10_shader_compilation(id<MTLDevice> dev) {
   // Compile EVERY v0.1.8 shader for Apple9 (`use_bf16_hw = true`, MSL 3.2) and Apple10 (Metal 4 NAX)!
-  for (int bits : {3, 4, 5, 8}) {
+  for (int bits : {3, 4, 5, 6, 8}) {
     compile_msl_library(dev, build_qgemm_m3_source(true, bits, 64, false), "qgemm_m3_a9_l8", 32u);
     compile_msl_library(dev, build_qgemm_m3_source(true, bits, 64, true), "qgemm_m3_a9_l16", 32u);
-    compile_msl_library(dev, build_qgemm_skinny_source(true, bits, 64, 4, 64, 2), "skinny_a9_m4", 32u);
-    compile_msl_library(dev, build_qgemm_skinny_source(true, bits, 64, 8, 128, 2), "skinny_a9_m8", 32u);
+    if (bits != 6) {
+      compile_msl_library(dev, build_qgemm_skinny_source(true, bits, 64, 4, 64, 2), "skinny_a9_m4", 32u);
+      compile_msl_library(dev, build_qgemm_skinny_source(true, bits, 64, 8, 128, 2), "skinny_a9_m8", 32u);
+    }
   }
   for (int mc : {1, 4, 8}) {
     compile_msl_library(dev, build_dense_skinny_router_source(true, mc), "router_a9", 32u);
@@ -177,7 +179,9 @@ void verify_fused_hc_h2048_mma(id<MTLDevice> dev) {
     const std::uint64_t b_ds = static_cast<std::uint64_t>(PR) * (K / GS) * 2ULL;
     const std::uint64_t b_uw = static_cast<std::uint64_t>(K) * (R / 2u);
     const std::uint64_t b_us = static_cast<std::uint64_t>(K) * (R / GS) * 2ULL;
-    const std::uint64_t b_pt = 8ULL * L * PR * 4ULL;
+    const std::uint64_t b_pt = 16ULL * L * PR * 4ULL;
+    const std::uint64_t b_am = 8ULL * R * 2ULL;
+    const std::uint64_t b_au = 8ULL * 4ULL;
     auto align256 = [](std::uint64_t x) { return (x + 255ULL) & ~255ULL; };
     std::uint64_t off = 0ULL;
     const auto o_hin = off; off = align256(off + b_hy);
@@ -193,6 +197,8 @@ void verify_fused_hc_h2048_mma(id<MTLDevice> dev) {
     const auto o_hou = off; off = align256(off + b_hy);
     const auto o_hnm = off; off = align256(off + b_hy);
     const auto o_pts = off; off = align256(off + b_pt);
+    const auto o_amm = off; off = align256(off + b_am);
+    const auto o_aus = off; off = align256(off + b_au);
     const auto o_ijo = off; off = align256(off + b_ij);
     const auto o_mix = off; off = align256(off + b_br);
     const auto o_tap = off; off = align256(off + b_br);
@@ -258,17 +264,26 @@ void verify_fused_hc_h2048_mma(id<MTLDevice> dev) {
     stream.set_buffer(arena.shared_ref(o_db, b_ds), 3);
     stream.set_buffer(arena.shared_ref(o_pts, b_pt), 4);
     stream.set_bytes(&fp, sizeof(fp), 5);
-    stream.dispatch(MTLSizeMake(1, (PR + 31u) / 32u, 8), MTLSizeMake(64, 1, 1));
+    stream.dispatch(MTLSizeMake(1, (PR + 31u) / 32u, 16), MTLSizeMake(128, 1, 1));
+    stream.barrier();
+
+    stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_reduce_silu_mma", false, 4u, GS, 4u, GS));
+    stream.set_buffer(arena.shared_ref(o_pts, b_pt), 0);
+    stream.set_buffer(arena.shared_ref(o_amm, b_am), 1);
+    stream.set_buffer(arena.shared_ref(o_aus, b_au), 2);
+    stream.set_buffer(arena.shared_ref(o_ijo, b_ij), 3);
+    stream.set_bytes(&fp, sizeof(fp), 4);
+    stream.dispatch(MTLSizeMake(1, 8, 1), MTLSizeMake(256, 1, 1));
     stream.barrier();
 
     stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_up_mix_mma", false, 4u, GS, 4u, GS));
-    stream.set_buffer(arena.shared_ref(o_pts, b_pt), 0);
-    stream.set_buffer(arena.shared_ref(o_uw, b_uw), 1);
-    stream.set_buffer(arena.shared_ref(o_us, b_us), 2);
-    stream.set_buffer(arena.shared_ref(o_ub, b_us), 3);
-    stream.set_buffer(arena.shared_ref(o_hnm, b_hy), 4);
-    stream.set_buffer(arena.shared_ref(o_hou, b_hy), 5);
-    stream.set_buffer(arena.shared_ref(o_ijo, b_ij), 6);
+    stream.set_buffer(arena.shared_ref(o_amm, b_am), 0);
+    stream.set_buffer(arena.shared_ref(o_aus, b_au), 1);
+    stream.set_buffer(arena.shared_ref(o_uw, b_uw), 2);
+    stream.set_buffer(arena.shared_ref(o_us, b_us), 3);
+    stream.set_buffer(arena.shared_ref(o_ub, b_us), 4);
+    stream.set_buffer(arena.shared_ref(o_hnm, b_hy), 5);
+    stream.set_buffer(arena.shared_ref(o_hou, b_hy), 6);
     stream.set_buffer(arena.shared_ref(o_mix, b_br), 7);
     stream.set_buffer(arena.shared_ref(o_tap, b_br), 8);
     stream.set_bytes(&fp, sizeof(fp), 9);
