@@ -305,6 +305,7 @@ pub(crate) mod raw {
         fn oxil_metal_probe_caps() -> MetalCapsRaw;
         fn oxil_metal_selftest() -> bool;
         fn oxil_metal_qwen4_selftest() -> bool;
+        fn oxil_metal_qwen4_warmup_sparse(act_is_f16: bool);
 
         fn oxil_metal_pin_weight(mtl_buf: u64);
         fn oxil_metal_commit_weights();

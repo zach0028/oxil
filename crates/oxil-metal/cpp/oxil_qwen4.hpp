@@ -66,6 +66,9 @@ void oxil_metal_qwen4_sync();
 // Compiles every direct Qwen4 Metal pipeline (`BF16` and `F16`) to verify shader health.
 bool oxil_metal_qwen4_selftest();
 
+// Pre-compiles sparse QSA selection & attention PSOs for `act_is_f16` and flushes the binary archive.
+void oxil_metal_qwen4_warmup_sparse(bool act_is_f16);
+
 // Verifies Apple9/10 MSL compilation + H=2048 fused HC, NE=256 router/pack, and QSA Top-K paths.
 void oxil_metal_verify_v018_kernels();
 
@@ -117,20 +120,20 @@ struct Qwen4Runtime {
   std::unique_ptr<OxilCommandStream> commit_m3;
   std::unique_ptr<OxilCommandStream> kick_m4;
   std::unique_ptr<OxilCommandStream> body_m4;
+  std::unique_ptr<OxilCommandStream> commit_m4;
   std::uint64_t pinned_embed = 0;
   std::uint64_t pinned_lm = 0;
   std::uint64_t pinned_n_layers = 0;
   std::uint64_t pinned_epoch = 0;
   std::uint64_t next_snap_gen = 1;
   Qwen4LastStepSnap snap;
-#if OXIL_HAS_METAL32_SDK
-  id<MTLResidencySet> transient_res API_AVAILABLE(macos(15.0)) = nil;
-#endif
+  OxilTransientResidency transient_res;
 
   OxilArena& ensure_arena(std::uint64_t private_need, std::uint64_t shared_need);
   OxilCommandStream& ensure_kick(bool prefer_metal4);
   OxilCommandStream& ensure_body(bool prefer_metal4);
   OxilCommandStream& ensure_commit_m3();
+  OxilCommandStream& ensure_commit_m4();
   void wait_commit();
   void ensure_plan_pinned(const Qwen4PlanDesc& plan);
   void attach_transient_residency(
@@ -174,8 +177,10 @@ struct OxilStageProf {
 void oxil_stage_prof_mark(OxilCommandStream& s, OxilProfStage st, int min_mode = 1);
 
 Qwen4Runtime& qwen4_runtime();
-// Queries any in-flight Metal 3 async commit CB event so direct Metal DFlash2 orders strictly after it.
-bool qwen4_pending_commit_event(id<MTLEvent>* ev_out, std::uint64_t* val_out) noexcept;
+// Begins `stream` ordered after any in-flight Qwen4 async commit (M3 via MTLEvent, M4 via deferred shared event).
+void qwen4_begin_after_commit(OxilCommandStream& stream);
+// Enqueues any pending Metal 4 async commit wait on `queue_m4_` right before `stream.commit_and_wait()`.
+void qwen4_wait_before_m4_commit(OxilCommandStream& stream);
 id<MTLComputePipelineState> get_q4_hc_pso(const char* fn, bool act_is_f16);
 id<MTLComputePipelineState> get_q4_hc_fused_pso(
     const char* fn, bool act_is_f16, std::uint32_t bd, std::uint32_t gd,

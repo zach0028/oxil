@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
@@ -34,6 +36,8 @@ class OxilCommandStream {
   void use_residency_set(id<MTLResidencySet> set) API_AVAILABLE(macos(15.0));
   // Adds stream-owned dynamic uniform rings to `set` before committing `set`.
   void add_internal_residency(id<MTLResidencySet> set) const API_AVAILABLE(macos(15.0));
+  // Appends stream-owned uniform ring buffers to `out` for cached residency set tracking.
+  void collect_internal_buffers(std::vector<id<MTLBuffer>>& out) const;
 #endif
 
   void set_pipeline(id<MTLComputePipelineState> pso);
@@ -52,6 +56,14 @@ class OxilCommandStream {
 
   // Returns the pending Metal 3 MTLEvent + value if this stream has an in-flight signaled async CB.
   bool pending_m3_event(id<MTLEvent>* ev_out, std::uint64_t* val_out) const noexcept;
+
+#if OXIL_HAS_METAL4_SDK
+  // Returns the pending Metal 4 MTLSharedEvent + value if this stream has an in-flight async CB.
+  bool pending_m4_event(id<MTLSharedEvent>* ev_out, std::uint64_t* val_out) const noexcept
+      API_AVAILABLE(macos(26.0));
+  // Enqueues a GPU-side wait on `queue_m4_` for a previously signaled Metal 4 shared event.
+  void wait_for_m4_event(id<MTLSharedEvent> ev, std::uint64_t val) API_AVAILABLE(macos(26.0));
+#endif
 
   // Enqueues a Metal 4 GPU-side queue wait so this stream executes strictly after `prev.commit()`.
   void wait_for(const OxilCommandStream& prev);
@@ -91,6 +103,29 @@ class OxilCommandStream {
   std::uint64_t uniform_cursor_ = 0;
   std::uint64_t event_val_ = 0;
   std::uint32_t ring_slot_ = 0;
+#endif
+};
+
+// Two-tier Metal 4 transient residency cache:
+// - `stable_res` caches long-lived session buffers (arena, uniform rings, 40-layer KV/GDN caches)
+//   and skips `removeAllAllocations` + `commit` on consecutive steps when exact `(alloc, gpu_addr)`
+//   keys are unchanged.
+// - `step_res` tracks only the `<= 4` per-step ephemeral output buffers (`logits`, `ple`, `taps`),
+//   rebuilt cheaply (~4 us) with zero ABA / freed-allocation risk.
+class OxilTransientResidency {
+ public:
+  void attach(
+      OxilCommandStream& s0,
+      OxilCommandStream* s1,
+      const std::vector<id<MTLBuffer>>& stable_bufs,
+      const std::vector<id<MTLBuffer>>& step_bufs,
+      const char* label_prefix);
+
+ private:
+#if OXIL_HAS_METAL32_SDK
+  id<MTLResidencySet> stable_res_ API_AVAILABLE(macos(15.0)) = nil;
+  id<MTLResidencySet> step_res_ API_AVAILABLE(macos(15.0)) = nil;
+  std::vector<std::pair<std::uintptr_t, std::uint64_t>> stable_sig_;
 #endif
 };
 

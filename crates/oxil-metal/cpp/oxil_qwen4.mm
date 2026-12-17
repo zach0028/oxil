@@ -158,6 +158,20 @@ bool oxil_metal_qwen4_selftest() {
   }
 }
 
+void oxil_metal_qwen4_warmup_sparse(bool act_is_f16) {
+  @autoreleasepool {
+    (void)get_q4_qsa_select_pso("oxil_q4_qsa_score_blocks", act_is_f16);
+    (void)get_q4_qsa_select_pso("oxil_q4_qsa_score_pages", act_is_f16);
+    (void)get_q4_qsa_select_pso("oxil_q4_qsa_score_cand", act_is_f16);
+    (void)get_q4_qsa_select_pso("oxil_q4_qsa_select_topk", act_is_f16);
+    (void)get_q4_qsa_attn_pso("oxil_q4_qsa_attn_tq4_p1", act_is_f16);
+    (void)get_q4_qsa_attn_pso("oxil_q4_qsa_attn_dense_gqa8_p1", act_is_f16);
+    (void)get_q4_qsa_attn_pso("oxil_q4_qsa_attn_dense_p1", act_is_f16);
+    (void)get_q4_qsa_attn_pso("oxil_q4_qsa_attn_p2", act_is_f16);
+    OxilContext::instance().flush_binary_archive();
+  }
+}
+
 Qwen4StepOut oxil_metal_qwen4_forward_step(
     const Qwen4PlanDesc& plan,
     rust::Slice<const Qwen4LayerCacheDesc> caches,

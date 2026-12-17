@@ -62,8 +62,9 @@ where
         .filter(|c| c.has_presence_penalty())
         .map(|_| HashSet::from([first_token.0]));
 
-    let mut policy = AdaptivePolicy::new_l1_fallback(first_token, is_stochastic);
     let tail_start = committed_tokens.len().saturating_sub(64);
+    let mut policy = AdaptivePolicy::new_l1_fallback(first_token, is_stochastic);
+    policy.seed_prompt_context(&committed_tokens[tail_start..], first_token);
     ring.observe_token_ids(&committed_tokens[tail_start..]);
     ring.observe_token_ids(&[first_token]);
     let mut deferred = DeferredSync::new();

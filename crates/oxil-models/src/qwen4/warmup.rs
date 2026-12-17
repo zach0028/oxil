@@ -164,14 +164,15 @@ impl Qwen4MoeModel {
         mtp: Option<&MtpDraftModel>,
         dflash: Option<&DFlash2DraftModel>,
     ) -> Result<(), ModelError> {
-        if self.resolve_direct_plan(backend)?.is_none() {
+        let Some(plan) = self.resolve_direct_plan(backend)? else {
             // Still resolve DFlash2's plan so `/health` and boot logs accurately report whether
             // DFlash2 itself is direct-metal-ready or declined (e.g. `OXIL_NO_DIRECT_DFLASH=1`).
             if let Some(df) = dflash {
                 let _ = df.resolve_direct_plan(self, backend)?;
             }
             return Ok(());
-        }
+        };
+        let act_is_f16 = plan.act_is_f16;
         let mut dc = self.new_cache_with_kv_mode(kv_mode);
         let (tap_layers, tap_mode, tap_w) = match dflash {
             Some(df) => (
@@ -212,6 +213,9 @@ impl Qwen4MoeModel {
         }
         // Single-token L=1 direct path warmup.
         let _ = self.try_forward_decode_one_direct(backend, TokenId(1), &mut dc, false)?;
+        // Pre-compile sparse QSA selection & attention PSOs (`> 2K` contexts) and persist the
+        // binary archive so the first long-context cold decode never stalls on Metal JIT.
+        oxil_backend::oxil_metal::qwen4_warmup_sparse(act_is_f16);
         if let Some(df) = dflash
             && df.resolve_direct_plan(self, backend)?.is_some()
         {

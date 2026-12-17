@@ -137,6 +137,11 @@ pub fn qwen4_selftest() -> bool {
     ffi::raw::oxil_metal_qwen4_selftest()
 }
 
+/// Pre-compiles sparse QSA selection & attention PSOs for `act_is_f16` and flushes the binary archive.
+pub fn qwen4_warmup_sparse(act_is_f16: bool) {
+    ffi::raw::oxil_metal_qwen4_warmup_sparse(act_is_f16);
+}
+
 /// Registers an externally pinned `MTLBuffer` (or its parent `MTLHeap`) in the weight residency set.
 pub fn pin_weight_buffer(mtl_buf: u64) {
     ffi::raw::oxil_metal_pin_weight(mtl_buf);

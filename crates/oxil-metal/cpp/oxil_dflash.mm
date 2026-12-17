@@ -251,9 +251,7 @@ struct DFlashRuntime {
   std::uint64_t pinned_lm = 0;
   std::uint64_t pinned_norm = 0;
   std::uint64_t pinned_epoch = 0;
-#if OXIL_HAS_METAL32_SDK
-  id<MTLResidencySet> transient_res API_AVAILABLE(macos(15.0)) = nil;
-#endif
+  OxilTransientResidency transient_res;
 
   OxilArena& ensure_arena(std::uint64_t private_need, std::uint64_t shared_need) {
     if (!arena || arena->private_capacity() < private_need ||
@@ -307,44 +305,22 @@ struct DFlashRuntime {
       std::uint64_t ctx_hidden_buf,
       rust::Slice<const std::uint64_t> ring_k_bufs,
       rust::Slice<const std::uint64_t> ring_v_bufs) {
-#if OXIL_HAS_METAL32_SDK
     if (!stream.using_metal4()) return;
-    if (@available(macOS 15.0, *)) {
-      if (!transient_res) {
-        MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
-        desc.label = @"oxil.metal.dflash.transient";
-        desc.initialCapacity = 32;
-        NSError* err = nil;
-        transient_res = [OxilContext::instance().device()
-            newResidencySetWithDescriptor:desc error:&err];
-      }
-      if (!transient_res) throw std::runtime_error("oxil-metal: failed to create DFlash M4 residency set");
-      [transient_res removeAllAllocations];
-      auto add_buf = [&](id<MTLBuffer> buf) {
-        if (!buf) return;
-        id<MTLAllocation> alloc = (buf.heap != nil)
-            ? static_cast<id<MTLAllocation>>(buf.heap)
-            : static_cast<id<MTLAllocation>>(buf);
-        [transient_res addAllocation:alloc];
-      };
-      auto add_raw = [&](std::uint64_t raw) {
-        if (raw == 0) return;
-        add_buf((__bridge id<MTLBuffer>)reinterpret_cast<void*>(raw));
-      };
-      if (arena) {
-        add_buf(arena->private_buf());
-        add_buf(arena->shared_buf());
-      }
-      stream.add_internal_residency(transient_res);
-      add_raw(ctx_hidden_buf);
-      for (std::uint64_t raw : ring_k_bufs) add_raw(raw);
-      for (std::uint64_t raw : ring_v_bufs) add_raw(raw);
-      [transient_res commit];
-      stream.use_residency_set(transient_res);
+    std::vector<id<MTLBuffer>> stable;
+    std::vector<id<MTLBuffer>> step;
+    stable.reserve(ring_k_bufs.size() + ring_v_bufs.size() + 4u);
+    auto push_raw = [](std::vector<id<MTLBuffer>>& dst, std::uint64_t raw) {
+      if (raw != 0ULL) dst.push_back((__bridge id<MTLBuffer>)reinterpret_cast<void*>(raw));
+    };
+    if (arena) {
+      if (arena->private_buf()) stable.push_back(arena->private_buf());
+      if (arena->shared_buf()) stable.push_back(arena->shared_buf());
     }
-#else
-    (void)stream; (void)ctx_hidden_buf; (void)ring_k_bufs; (void)ring_v_bufs;
-#endif
+    stream.collect_internal_buffers(stable);
+    for (std::uint64_t raw : ring_k_bufs) push_raw(stable, raw);
+    for (std::uint64_t raw : ring_v_bufs) push_raw(stable, raw);
+    push_raw(step, ctx_hidden_buf);
+    transient_res.attach(stream, nullptr, stable, step, "oxil.metal.dflash");
   }
 };
 
@@ -499,14 +475,7 @@ DFlashStepOut oxil_metal_dflash_step(
       bool armed = true;
       ~StreamGuard() { if (armed && s) s->abort(); }
     } stream_guard{&stream};
-    id<MTLEvent> commit_ev = nil;
-    std::uint64_t commit_val = 0ULL;
-    if (!stream.using_metal4()) {
-      qwen4_pending_commit_event(&commit_ev, &commit_val);
-    } else {
-      oxil_metal_qwen4_sync();
-    }
-    stream.begin(false, commit_ev, commit_val);
+    qwen4_begin_after_commit(stream);
     rt.attach_transient_residency(stream, n_ctx > 0u ? ctx_hidden_buf : 0ULL, ring_k_bufs, ring_v_bufs);
 
     // 1. Optional Context KV Scatter + Embed block (parallelized across all 5 layers -> 3 barriers total!).
@@ -559,6 +528,7 @@ DFlashStepOut oxil_metal_dflash_step(
     }
 
     if (anchor_id == 0xFFFFFFFFu) {
+      qwen4_wait_before_m4_commit(stream);
       stream.commit_and_wait();
       stream_guard.armed = false;
       return DFlashStepOut{};
@@ -769,6 +739,7 @@ DFlashStepOut oxil_metal_dflash_step(
     stream.set_bytes(&sp, sizeof(sp), 5);
     stream.dispatch(MTLSizeMake(1, pair_tgs, 1), MTLSizeMake(256, 1, 1));
 
+    qwen4_wait_before_m4_commit(stream);
     stream.commit_and_wait();
     stream_guard.armed = false;
 

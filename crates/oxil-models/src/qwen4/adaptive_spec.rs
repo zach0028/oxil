@@ -70,10 +70,11 @@ where
         mtp_state.cache.offset + max_new_tokens.min(4_096) + 16,
     )?;
 
+    let tail_start = committed_tokens.len().saturating_sub(64);
     let mut policy = AdaptivePolicy::new(first_token, committed_tokens.len(), is_stochastic);
+    policy.seed_prompt_context(&committed_tokens[tail_start..], first_token);
     // Seed DFlash2's 64-token vocab-subset mask from the prompt tail + first token so CJK/rare
     // script prompts never drop draft recall on step 1.
-    let tail_start = committed_tokens.len().saturating_sub(64);
     ring.observe_token_ids(&committed_tokens[tail_start..]);
     ring.observe_token_ids(&[first_token]);
     let mut deferred = DeferredSync::new();
