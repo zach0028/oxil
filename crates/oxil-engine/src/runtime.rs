@@ -11,14 +11,14 @@ use std::time::Instant;
 use oxil_backend::{ComputeBackend, MlxBackend};
 use oxil_kv::{DriftGuardConfig, HypicStore, PlannerConfig};
 use oxil_models::{
-    DFlash2DraftModel, DFlashTapMode, KvQuantMode, MediaConfig, ModelConfig, MtpDraftModel,
-    Qwen4LoadOptions, Qwen4MoeModel, Qwen4Tokenizer, ResolvedPleBacking, ResolvedVisionMode,
-    TurnTokenCache, VisionConfig,
+    DFlash2DraftModel, DFlashTapMode, DIRECT_BATCH_MAX_STREAMS, KvQuantMode, MediaConfig,
+    ModelConfig, MtpDraftModel, Qwen4LoadOptions, Qwen4MoeModel, Qwen4Tokenizer,
+    ResolvedPleBacking, ResolvedVisionMode, TurnTokenCache, VisionConfig,
 };
 
 use crate::hot_pool::HotSessionPool;
 use crate::media_cache::MediaCache;
-use crate::memory::{MemoryGuard, physical_memory_bytes};
+use crate::memory::{MemoryGuard, default_max_batch_size, physical_memory_bytes};
 use crate::reclaim::COMPACT_CEILING_IDLE_THRESHOLD_BYTES;
 use crate::telemetry::TelemetrySink;
 use crate::types::{EngineConfig, EngineError, LoadedModelInfo};
@@ -26,7 +26,9 @@ use crate::types::{EngineConfig, EngineError, LoadedModelInfo};
 pub(crate) struct WorkerShared {
     pub(crate) gpu_active_bytes: Arc<AtomicU64>,
     pub(crate) vision_resident: Arc<AtomicBool>,
-    pub(crate) queued_chats: Arc<AtomicUsize>,
+    pub(crate) inflight_chats: Arc<AtomicUsize>,
+    pub(crate) pending_chats: Arc<AtomicUsize>,
+    pub(crate) active_requests: Arc<AtomicUsize>,
     pub(crate) reclaim_pending: Arc<AtomicBool>,
     pub(crate) cached_visual_keys: Arc<Mutex<HashSet<[u8; 32]>>>,
 }
@@ -50,13 +52,17 @@ pub(crate) struct WorkerRuntime {
     pub(crate) max_context_tokens: usize,
     pub(crate) kv_mode: KvQuantMode,
     pub(crate) chunk_tokens: usize,
+    pub(crate) max_batch_size: usize,
+    pub(crate) next_stream_id: u64,
     pub(crate) memory_guard: MemoryGuard,
     pub(crate) vision_mode: Option<ResolvedVisionMode>,
     pub(crate) vision_idle_turns: Option<usize>,
     pub(crate) text_turns_since_vision: usize,
     pub(crate) gpu_active_bytes: Arc<AtomicU64>,
     pub(crate) vision_resident: Arc<AtomicBool>,
-    pub(crate) queued_chats: Arc<AtomicUsize>,
+    pub(crate) inflight_chats: Arc<AtomicUsize>,
+    pub(crate) pending_chats: Arc<AtomicUsize>,
+    pub(crate) active_requests: Arc<AtomicUsize>,
     pub(crate) reclaim_pending: Arc<AtomicBool>,
 }
 
@@ -201,6 +207,20 @@ pub(crate) fn init_runtime(
         (false, _, _) => "libmlx".to_owned(),
     };
 
+    let requested_batch = if cfg.max_batch_size == 0 {
+        default_max_batch_size(phys_ram)
+    } else {
+        cfg.max_batch_size
+    };
+    let max_batch_size = requested_batch.clamp(1, DIRECT_BATCH_MAX_STREAMS);
+    if cfg.max_batch_size > DIRECT_BATCH_MAX_STREAMS {
+        tracing::warn!(
+            requested = cfg.max_batch_size,
+            clamped = max_batch_size,
+            "requested max_batch_size exceeds Direct Metal batch limit; clamped"
+        );
+    }
+
     let info = LoadedModelInfo {
         model_id: model_id.clone(),
         architecture: "qwen4_moe".to_owned(),
@@ -217,6 +237,7 @@ pub(crate) fn init_runtime(
             ResolvedPleBacking::Ram
         },
         decode_backend,
+        max_batch_size,
         load_secs: t0.elapsed().as_secs_f64(),
     };
     let runtime = WorkerRuntime {
@@ -243,13 +264,17 @@ pub(crate) fn init_runtime(
         max_context_tokens,
         kv_mode: cfg.kv_mode,
         chunk_tokens: cfg.chunk_tokens.max(512),
+        max_batch_size,
+        next_stream_id: 1,
         memory_guard: cfg.memory_guard,
         vision_mode,
         vision_idle_turns,
         text_turns_since_vision: 0,
         gpu_active_bytes: shared.gpu_active_bytes,
         vision_resident: shared.vision_resident,
-        queued_chats: shared.queued_chats,
+        inflight_chats: shared.inflight_chats,
+        pending_chats: shared.pending_chats,
+        active_requests: shared.active_requests,
         reclaim_pending: shared.reclaim_pending,
     };
     Ok((runtime, InitResult { info, vision_cfg }))

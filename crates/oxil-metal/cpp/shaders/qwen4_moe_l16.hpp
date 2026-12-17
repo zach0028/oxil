@@ -29,7 +29,7 @@ kernel void oxil_q4_moe_gu_big16(
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint BK = 64u, X_STRIDE = 72u, W_STRIDE = 72u;
   const uint u = tgp.z;
-  if (u >= meta_big16[19u * 3u]) return;
+  if (u >= meta_big16[35u * 3u]) return;
   const uint expert = meta_big16[u * 3u + 0u];
   const bool is_shared = (expert == 0xFFFFFFFFu);
   const uint start = meta_big16[u * 3u + 1u];
@@ -40,7 +40,7 @@ kernel void oxil_q4_moe_gu_big16(
   alignas(16) threadgroup OxilQ4MmaT x_s[2 * 16 * X_STRIDE];
   alignas(16) threadgroup OxilQ4MmaT w_s[4 * 8 * W_STRIDE];
   threadgroup uint tg_toks[16];
-  if (tid < metal::min(count, 16u)) tg_toks[tid] = is_shared ? ((start - 128u) + tid) : slot_info[(start + tid) * 2u];
+  if (tid < metal::min(count, 16u)) tg_toks[tid] = is_shared ? ((start - 256u) + tid) : slot_info[(start + tid) * 2u];
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   threadgroup OxilQ4MmaT* my_ws = w_s + sg * (8u * W_STRIDE);
@@ -163,7 +163,7 @@ kernel void oxil_q4_moe_down_big16(
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint BK = 64u, X_STRIDE = 72u, W_STRIDE = 72u;
   const uint u = tgp.z;
-  if (u >= meta_big16[19u * 3u]) return;
+  if (u >= meta_big16[35u * 3u]) return;
   const uint expert = meta_big16[u * 3u + 0u];
   const bool is_shared = (expert == 0xFFFFFFFFu);
   const uint start = meta_big16[u * 3u + 1u];

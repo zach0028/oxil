@@ -25,7 +25,7 @@ use crate::qwen4::direct_spec_ops::{
     propose_block_with_pending, sync_direct_qwen4, verify_block_direct_or_mlx,
     verify_single_direct_or_mlx,
 };
-use crate::qwen4::mtp_decode::{MtpDecodeStats, build_mtp_stats};
+use crate::qwen4::mtp_decode::{MtpDecodeStats, SpecDecodeOutcome, build_mtp_stats};
 use crate::qwen4::mtp_sampled::{MtpSampleConfig, SplitMixRng};
 use crate::qwen4::prompt_lookup::{MAX_SEED_TOKENS, SuffixLookup};
 use crate::qwen4::spec_calibrator::{StepCosts, VerifyBudget};
@@ -34,7 +34,7 @@ use crate::qwen4::spec_tree_builder::build_adaptive_spec_tree;
 
 /// Streams 100% lossless adaptive `DFlash2` (`L = 8`) <-> `L = 1` autoregressive decoding for
 /// greedy (`sample_cfg = None`) and exact Leviathan stochastic (`Some`) generation.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn decode_adaptive_dflash_l1_streaming<F>(
     model: &Qwen4MoeModel,
     dflash: &DFlash2DraftModel,
@@ -49,6 +49,42 @@ pub fn decode_adaptive_dflash_l1_streaming<F>(
 ) -> Result<MtpDecodeStats, ModelError>
 where
     F: FnMut(TokenId) -> bool,
+{
+    Ok(decode_adaptive_dflash_l1_streaming_yieldable(
+        model,
+        dflash,
+        backend,
+        target_cache,
+        ring,
+        first_token,
+        max_new_tokens,
+        sample_cfg,
+        committed_tokens,
+        on_token,
+        &mut || false,
+    )?
+    .stats)
+}
+
+/// Yieldable variant of [`decode_adaptive_dflash_l1_streaming`] that checks `should_yield()` after
+/// committing each verified block so `B == 1` can promote cleanly into continuous batching.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn decode_adaptive_dflash_l1_streaming_yieldable<F, Y>(
+    model: &Qwen4MoeModel,
+    dflash: &DFlash2DraftModel,
+    backend: &MlxBackend,
+    target_cache: &mut Qwen4Cache,
+    ring: &mut DFlashKvRing,
+    first_token: TokenId,
+    max_new_tokens: usize,
+    sample_cfg: Option<MtpSampleConfig>,
+    committed_tokens: &mut Vec<TokenId>,
+    on_token: &mut F,
+    should_yield: &mut Y,
+) -> Result<SpecDecodeOutcome, ModelError>
+where
+    F: FnMut(TokenId) -> bool,
+    Y: FnMut() -> bool,
 {
     let _commit_sync_guard = DirectCommitSyncGuard;
     let num_props = dflash.config().num_proposals();
@@ -86,6 +122,7 @@ where
     let (mut draft_secs, mut verify_secs, mut commit_secs) = (0.0_f64, 0.0_f64, 0.0_f64);
     let mut uniforms = vec![0.0_f32; num_props];
     let mut step_emitted = Vec::with_capacity(16);
+    let mut yielded = false;
     let t_start = Instant::now();
 
     while produced < max_new_tokens {
@@ -138,6 +175,7 @@ where
             commit_secs += tc.elapsed().as_secs_f64();
             verify_steps += 1;
             produced += 1;
+            cur_tok = next_tok;
             let _ = on_token(next_tok);
             break;
         }
@@ -335,12 +373,25 @@ where
                 }
             }
             let done = stop || produced >= max_new_tokens;
+            let want_yield = !done && should_yield();
             let switched = !done
+                && !want_yield
                 && if used_lookup {
                     policy.observe_lookup(&step_emitted)
                 } else {
                     policy.observe_dflash(&step_emitted, step_t0.elapsed().as_secs_f64())
                 };
+            if want_yield {
+                sync_direct_qwen4()?;
+                pending_taps = None;
+                commit_secs += tc.elapsed().as_secs_f64();
+                verify_steps += 1;
+                proposed_drafts += active_props;
+                accepted_drafts += accepted;
+                cur_tok = verified.bonus_or_fix;
+                yielded = true;
+                break;
+            }
             if done || switched {
                 sync_direct_qwen4()?;
                 deferred.flush_dflash(dflash, backend, ring)?;
@@ -401,8 +452,18 @@ where
                 deferred.dflash_tap_tokens += 1;
             }
             let done = stop || produced >= max_new_tokens;
-            let switched =
-                !done && policy.observe_mtp(&step_emitted, step_t0.elapsed().as_secs_f64());
+            let want_yield = !done && should_yield();
+            let switched = !done
+                && !want_yield
+                && policy.observe_mtp(&step_emitted, step_t0.elapsed().as_secs_f64());
+            if want_yield {
+                sync_direct_qwen4()?;
+                commit_secs += tc.elapsed().as_secs_f64();
+                verify_steps += 1;
+                cur_tok = next_tok;
+                yielded = true;
+                break;
+            }
             if done || switched || deferred.dflash_tap_tokens >= MAX_DEFERRED_DFLASH_TOKENS {
                 deferred.flush_dflash(dflash, backend, ring)?;
             }
@@ -418,27 +479,36 @@ where
         }
     }
 
-    deferred.flush_dflash(dflash, backend, ring)?;
-    flush_pending_taps(
-        dflash,
-        model,
-        backend,
-        ring,
-        pending_taps.take(),
-        tap_width,
-        false,
-    )?;
-    ring.materialize(backend)?;
+    if yielded {
+        sync_direct_qwen4()?;
+    } else {
+        deferred.flush_dflash(dflash, backend, ring)?;
+        flush_pending_taps(
+            dflash,
+            model,
+            backend,
+            ring,
+            pending_taps.take(),
+            tap_width,
+            false,
+        )?;
+        ring.materialize(backend)?;
+    }
     backend.synchronize()?;
-    Ok(build_mtp_stats(
-        num_props,
-        verify_steps,
-        produced,
-        proposed_drafts,
-        accepted_drafts,
-        t_start.elapsed().as_secs_f64(),
-        draft_secs,
-        verify_secs,
-        commit_secs,
-    ))
+    Ok(SpecDecodeOutcome {
+        stats: build_mtp_stats(
+            num_props,
+            verify_steps,
+            produced,
+            proposed_drafts,
+            accepted_drafts,
+            t_start.elapsed().as_secs_f64(),
+            draft_secs,
+            verify_secs,
+            commit_secs,
+        ),
+        next_input_token: cur_tok,
+        yielded,
+        prng_state: prng.as_ref().map(SplitMixRng::state),
+    })
 }

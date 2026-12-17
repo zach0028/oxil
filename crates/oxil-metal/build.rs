@@ -17,6 +17,8 @@ fn main() {
         "cpp/oxil_dflash.mm",
         "cpp/oxil_qwen4.hpp",
         "cpp/oxil_qwen4.mm",
+        "cpp/oxil_qwen4_batch.mm",
+        "cpp/oxil_qwen4_batch_waves.mm",
         "cpp/oxil_qwen4_pso.mm",
         "cpp/oxil_qwen4_encode.mm",
         "cpp/oxil_qwen4_attn.mm",
@@ -58,6 +60,8 @@ fn main() {
         .file("cpp/oxil_qgemm_skinny.mm")
         .file("cpp/oxil_dflash.mm")
         .file("cpp/oxil_qwen4.mm")
+        .file("cpp/oxil_qwen4_batch.mm")
+        .file("cpp/oxil_qwen4_batch_waves.mm")
         .file("cpp/oxil_qwen4_pso.mm")
         .file("cpp/oxil_qwen4_encode.mm")
         .file("cpp/oxil_qwen4_attn.mm")

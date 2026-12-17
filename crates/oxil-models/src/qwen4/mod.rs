@@ -15,6 +15,7 @@ mod dflash_direct;
 mod dflash_layer;
 mod dflash_selector;
 mod dflash_taps;
+mod direct_batch;
 mod direct_inspect;
 mod direct_plan;
 mod direct_spec_ops;
@@ -36,12 +37,14 @@ mod mtp_decode;
 mod mtp_sampled;
 mod multimodal;
 mod oracle;
+mod packed_prefill;
 mod ple;
 mod ple_backing;
 mod ple_config;
 mod prompt_lookup;
 mod qsa_indexer;
 mod serving;
+mod serving_chunked;
 mod spec_calibrator;
 mod spec_tree;
 mod spec_tree_builder;
@@ -67,13 +70,16 @@ use hyper_conn::GatedResidual;
 use moe::SparseMoeLayer;
 use ple::PleLayer;
 
-pub use adaptive_spec::decode_adaptive_dual_streaming;
+pub use adaptive_spec::{decode_adaptive_dual_streaming, decode_adaptive_dual_streaming_yieldable};
 pub use cache::{AttentionLayerCache, GdnLayerCache, LayerCache, Qwen4Cache};
 pub use cache_tq4::KvQuantMode;
 pub use dflash::DFlash2DraftModel;
-pub use dflash_adaptive_l1::decode_adaptive_dflash_l1_streaming;
+pub use dflash_adaptive_l1::{
+    decode_adaptive_dflash_l1_streaming, decode_adaptive_dflash_l1_streaming_yieldable,
+};
 pub use dflash_config::{DFlashConfig, DFlashKvRing, DFlashKvSnap, DFlashTapMode};
 pub use dflash_direct::active_direct_metal_tag;
+pub use direct_batch::{BatchDecodeOut, BatchLogitsMode, DIRECT_BATCH_MAX_STREAMS};
 pub use hot_mtp::{HotMtpSnap, HotMtpState};
 pub use hot_snap::HotSessionSnapshot;
 pub use hypic::{HypicPrefillReport, HypicRecordStats};
@@ -81,7 +87,7 @@ pub use mrope::{
     MropePositions, VisualGrid, build_mrope_positions, compute_interleaved_mrope_cos_sin,
 };
 pub use mtp::MtpDraftModel;
-pub use mtp_decode::MtpDecodeStats;
+pub use mtp_decode::{MtpDecodeStats, SpecDecodeOutcome};
 pub use mtp_sampled::MtpSampleConfig;
 pub use multimodal::VisualSpan;
 pub use oracle::{
@@ -92,6 +98,7 @@ pub use ple_config::{
     PLE_AUTO_MMAP_THRESHOLD_BYTES, PleOffloadMode, Qwen4LoadOptions, ResolvedPleBacking,
 };
 pub use serving::ServingPrefillOutput;
+pub use serving_chunked::{ChunkedPrefillDone, ChunkedPrefillDriver};
 pub use vision::Qwen4VisionTower;
 pub use vision_mode::{
     COMPACT_VISION_IDLE_TURNS, ResolvedVisionMode, VISION_TOWER_EST_BYTES, VisionMode,
@@ -589,3 +596,7 @@ mod direct_verify_tests;
 #[cfg(test)]
 #[path = "direct_dense_moe_tests.rs"]
 mod direct_dense_moe_tests;
+
+#[cfg(test)]
+#[path = "direct_batch_tests.rs"]
+mod direct_batch_tests;

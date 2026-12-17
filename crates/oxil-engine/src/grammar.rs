@@ -8,7 +8,7 @@ use oxil_models::{Qwen4Tokenizer, ReasoningEffort};
 use crate::grammar_schema::JsonSchemaAutomaton;
 use crate::grammar_tool::Qwen4ToolAutomaton;
 use crate::grammar_types::StructuredOutputConstraint;
-use crate::sampler::TokenSampler;
+use crate::sampler::{BatchPrunePlan, TokenSampler};
 use crate::types::EngineError;
 
 const THINK_CLOSE_TAG: &str = "</think>";
@@ -260,7 +260,6 @@ impl ConstrainedDecoder {
 
         // Tier 2: Exact full-vocab scan pruned by O(1) first-byte mask.
         let raw_vals = logits.to_vec_f32()?;
-        let vocab_len = tokenizer.vocab_size();
         let row_len = logits
             .shape()
             .last()
@@ -268,38 +267,60 @@ impl ConstrainedDecoder {
             .unwrap_or(raw_vals.len())
             .min(raw_vals.len());
         let row = &raw_vals[raw_vals.len().saturating_sub(row_len)..];
-        let scan_len = row.len().min(vocab_len);
+        Ok(self.sample_from_full_row(row, sampler, tokenizer))
+    }
 
+    /// Chooses the batch GPU pruning plan for this constrained stream (`Phase A` or `Phase B`).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn batch_prune_plan(
+        &self,
+        sampler: &TokenSampler,
+        vocab_len: usize,
+    ) -> BatchPrunePlan {
+        if self.is_think_phase() {
+            return sampler.batch_prune_plan();
+        }
+        let penalty = sampler.current_penalty();
+        if penalty < 0.0 {
+            return BatchPrunePlan::FullRowFallback;
+        }
+        let greedy = sampler.params().is_greedy();
+        let (cutoff, probe_k) = Self::tier1_params(sampler, vocab_len, greedy, penalty);
+        BatchPrunePlan::GpuPrune {
+            cutoff,
+            top_k: probe_k,
+        }
+    }
+
+    /// Exact Tier 2 full-row constrained sampling used by both single-stream and batch paths.
+    pub(crate) fn sample_from_full_row(
+        &self,
+        row: &[f32],
+        sampler: &mut TokenSampler,
+        tokenizer: &Qwen4Tokenizer,
+    ) -> TokenId {
+        let scan_len = row.len().min(tokenizer.vocab_size());
         let valid = self.collect_valid_candidates_full(tokenizer, &row[..scan_len]);
         if !valid.is_empty() {
-            return Ok(sampler.sample_from_valid_candidates(valid));
+            return sampler.sample_from_valid_candidates(valid);
         }
         // Safety net (unreachable for validated satisfiable schemas): prefer EOS over panicking.
         if let Some(eos) = tokenizer.im_end_id().or_else(|| tokenizer.endoftext_id()) {
-            return Ok(eos);
+            return eos;
         }
-        Ok(sampler.sample_from_slice(&row[..scan_len]))
+        sampler.sample_from_slice(&row[..scan_len])
     }
 
     #[allow(clippy::cast_precision_loss)]
-    fn try_tier1_gpu_sample(
-        &self,
-        backend: &MlxBackend,
-        logits: &Tensor,
-        sampler: &mut TokenSampler,
-        tokenizer: &Qwen4Tokenizer,
+    fn tier1_params(
+        sampler: &TokenSampler,
+        vocab_len: usize,
         greedy: bool,
         penalty: f32,
-    ) -> Result<Option<TokenId>, EngineError> {
-        // Negative presence penalty can boost omitted seen tokens above the raw GPU tail cutoff.
-        if penalty < 0.0 {
-            return Ok(None);
-        }
-        let vocab_len = tokenizer.vocab_size();
+    ) -> (f32, usize) {
         let temp = sampler.params().temperature.max(1e-5);
         let top_k = sampler.params().top_k;
-        // For `top_k == 0`, add `ln(vocab_size)` so total omitted probability mass across the
-        // entire vocabulary stays `< V * exp(-(14 + ln V)) = exp(-14) < 1e-6`.
         let tail_margin = if top_k == 0 {
             (TIER1_TAIL_CUTOFF + (vocab_len.max(1) as f32).ln()) * temp
         } else {
@@ -315,18 +336,41 @@ impl ConstrainedDecoder {
         } else {
             TIER1_SAMPLED_TOPK.max(top_k.saturating_mul(2))
         };
-        let mut pruned = backend.logits_tail_pruned(logits, cutoff, probe_k)?;
-        let Some(row) = pruned.pop() else {
-            return Ok(None);
-        };
+        (cutoff, probe_k)
+    }
+
+    /// Attempts exact zero-bias Tier 1 sampling from a GPU-pruned candidate list.
+    /// Returns `None` when omitted vocabulary mass could affect the exact constrained distribution.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn try_sample_from_pruned_row(
+        &self,
+        row: &[(u32, f32)],
+        cutoff: f32,
+        probe_k: usize,
+        sampler: &mut TokenSampler,
+        tokenizer: &Qwen4Tokenizer,
+    ) -> Option<TokenId> {
         if row.is_empty() {
-            return Ok(None);
+            return None;
         }
+        let penalty = sampler.current_penalty();
+        if penalty < 0.0 {
+            return None;
+        }
+        let greedy = sampler.params().is_greedy();
+        let vocab_len = tokenizer.vocab_size();
+        let temp = sampler.params().temperature.max(1e-5);
+        let top_k = sampler.params().top_k;
+        let tail_margin = if top_k == 0 {
+            (TIER1_TAIL_CUTOFF + (vocab_len.max(1) as f32).ln()) * temp
+        } else {
+            TIER1_TAIL_CUTOFF * temp
+        };
         let mut rmax = f32::NEG_INFINITY;
         let mut min_raw = f32::INFINITY;
         let mut best_valid_adj = f32::NEG_INFINITY;
         let mut valid: Vec<(u32, f32)> = Vec::new();
-        for &(id, v) in &row {
+        for &(id, v) in row {
             if !v.is_finite() {
                 continue;
             }
@@ -345,12 +389,8 @@ impl ConstrainedDecoder {
             }
         }
         if valid.is_empty() || !min_raw.is_finite() || !rmax.is_finite() {
-            return Ok(None);
+            return None;
         }
-        // Proof from `kernels_sampling.cpp`: when `row.len() >= vocab_len` no valid vocab token
-        // was omitted. When `probe_k > 0 && row.len() < probe_k`, the histogram never tightened
-        // above `coarse_thresh = rmax - cutoff`, so EVERY omitted token has raw `< rmax - cutoff`.
-        // Otherwise every omitted token has raw `<= min_raw`.
         let omitted_bound = if row.len() >= vocab_len {
             f32::NEG_INFINITY
         } else if row.len() < probe_k {
@@ -360,9 +400,9 @@ impl ConstrainedDecoder {
         };
         if greedy {
             if best_valid_adj > omitted_bound {
-                return Ok(Some(sampler.sample_from_valid_candidates(valid)));
+                return Some(sampler.sample_from_valid_candidates(valid));
             }
-            return Ok(None);
+            return None;
         }
         if top_k > 0 {
             if valid.len() >= top_k {
@@ -371,19 +411,39 @@ impl ConstrainedDecoder {
                     .map(|&(id, v)| sampler.adjusted_logit(id, v, penalty))
                     .collect();
                 adjs.sort_by(|a, b| b.total_cmp(a));
-                // Strict `>` guarantees no omitted token can enter or tie the top-K set.
                 if adjs[top_k - 1] > omitted_bound {
-                    return Ok(Some(sampler.sample_from_valid_candidates(valid)));
+                    return Some(sampler.sample_from_valid_candidates(valid));
                 }
             } else if omitted_bound == f32::NEG_INFINITY {
-                return Ok(Some(sampler.sample_from_valid_candidates(valid)));
+                return Some(sampler.sample_from_valid_candidates(valid));
             }
-            return Ok(None);
+            return None;
         }
         if best_valid_adj - omitted_bound >= tail_margin {
-            return Ok(Some(sampler.sample_from_valid_candidates(valid)));
+            return Some(sampler.sample_from_valid_candidates(valid));
         }
-        Ok(None)
+        None
+    }
+
+    fn try_tier1_gpu_sample(
+        &self,
+        backend: &MlxBackend,
+        logits: &Tensor,
+        sampler: &mut TokenSampler,
+        tokenizer: &Qwen4Tokenizer,
+        greedy: bool,
+        penalty: f32,
+    ) -> Result<Option<TokenId>, EngineError> {
+        if penalty < 0.0 {
+            return Ok(None);
+        }
+        let (cutoff, probe_k) =
+            Self::tier1_params(sampler, tokenizer.vocab_size(), greedy, penalty);
+        let mut pruned = backend.logits_tail_pruned(logits, cutoff, probe_k)?;
+        let Some(row) = pruned.pop() else {
+            return Ok(None);
+        };
+        Ok(self.try_sample_from_pruned_row(&row, cutoff, probe_k, sampler, tokenizer))
     }
 
     fn collect_valid_candidates_full(

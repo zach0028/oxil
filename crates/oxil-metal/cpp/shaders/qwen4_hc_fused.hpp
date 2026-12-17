@@ -457,6 +457,8 @@ kernel void oxil_q4_hc_down_splitk_mma(
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint BK = 64u, X_STRIDE = 72u, W_STRIDE = 72u, SPLIT_K = 16u;
   constexpr uint BM = OXIL_HC_L16 ? 16u : 8u;
+  const uint m_base = tgp.x * BM;
+  if (m_base >= p.L) return;
   const uint pr = (p.has_inj != 0u) ? 260u : 256u;
   const uint K = 4u * p.H;
   const uint n_chunks = K / BK;
@@ -479,9 +481,10 @@ kernel void oxil_q4_hc_down_splitk_mma(
   threadgroup float x_inv[BM], x_unscale[BM];
   for (uint mr = 0u; mr < (OXIL_HC_L16 ? 2u : 1u); ++mr) {
     const uint r_scan = xr + mr * 8u;
+    const uint gr = m_base + r_scan;
     float mx = 0.0f;
-    if (r_scan < p.L) {
-      const device OxilActT* xp = hc_normed + size_t(r_scan) * size_t(K);
+    if (gr < p.L) {
+      const device OxilActT* xp = hc_normed + size_t(gr) * size_t(K);
       for (uint ch = c_start; ch < c_end; ++ch) {
         const float4 fv = metal::abs(q4_act_ld4(xp + size_t(ch * BK + xc4)));
         mx = metal::max(mx, metal::max(metal::max(fv.x, fv.y), metal::max(fv.z, fv.w)));
@@ -489,8 +492,8 @@ kernel void oxil_q4_hc_down_splitk_mma(
     }
     mx = q4_half_simd_max(mx);
     if ((tid & 15u) == 0u) {
-      x_inv[r_scan] = (r_scan < p.L && mx > 1e-30f) ? (1024.0f / mx) : 0.0f;
-      x_unscale[r_scan] = (r_scan < p.L && mx > 1e-30f) ? (mx / (1024.0f * 64.0f)) : 0.0f;
+      x_inv[r_scan] = (gr < p.L && mx > 1e-30f) ? (1024.0f / mx) : 0.0f;
+      x_unscale[r_scan] = (gr < p.L && mx > 1e-30f) ? (mx / (1024.0f * 64.0f)) : 0.0f;
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -514,10 +517,11 @@ kernel void oxil_q4_hc_down_splitk_mma(
     threadgroup OxilQ4MmaT* cur_xs = x_s + buf * (BM * X_STRIDE);
     for (uint mr = 0u; mr < (OXIL_HC_L16 ? 2u : 1u); ++mr) {
       const uint r_ld = xr + mr * 8u;
+      const uint gr = m_base + r_ld;
       threadgroup vec<OxilQ4MmaT, 4>* xd =
           reinterpret_cast<threadgroup vec<OxilQ4MmaT, 4>*>(cur_xs + r_ld * X_STRIDE + xc4);
-      if (r_ld < p.L) {
-        const float4 fv = q4_act_ld4(hc_normed + size_t(r_ld) * size_t(K) + size_t(k_base + xc4));
+      if (gr < p.L) {
+        const float4 fv = q4_act_ld4(hc_normed + size_t(gr) * size_t(K) + size_t(k_base + xc4));
 #if !OXIL_Q4_BF16_MMA
         xd[0] = half4(fv * x_inv[r_ld]);
 #else
@@ -560,25 +564,25 @@ kernel void oxil_q4_hc_down_splitk_mma(
 #endif
   simdgroup_barrier(mem_flags::mem_threadgroup);
   for (uint e = lane; e < 64u; e += 32u) {
-    const uint r = e >> 3u;
+    const uint r = e >> 3u, gr0 = m_base + r;
     const uint col = row_base + (e & 7u);
-    if (r < p.L && col < pr) {
+    if (gr0 < p.L && col < pr) {
 #if !OXIL_Q4_BF16_MMA
       const float val = sg_out[e] * x_unscale[r];
 #else
       const float val = sg_out[e];
 #endif
-      hc_parts[(size_t(sp) * size_t(p.L) + size_t(r)) * size_t(pr) + size_t(col)] = val;
+      hc_parts[(size_t(sp) * size_t(p.L) + size_t(gr0)) * size_t(pr) + size_t(col)] = val;
     }
 #if OXIL_HC_L16
-    const uint r1 = r + 8u;
-    if (r1 < p.L && col < pr) {
+    const uint r1 = r + 8u, gr1 = m_base + r1;
+    if (gr1 < p.L && col < pr) {
 #if !OXIL_Q4_BF16_MMA
       const float val1 = sg_out[64u + e] * x_unscale[r1];
 #else
       const float val1 = sg_out[64u + e];
 #endif
-      hc_parts[(size_t(sp) * size_t(p.L) + size_t(r1)) * size_t(pr) + size_t(col)] = val1;
+      hc_parts[(size_t(sp) * size_t(p.L) + size_t(gr1)) * size_t(pr) + size_t(col)] = val1;
     }
 #endif
   }
@@ -661,6 +665,9 @@ kernel void oxil_q4_hc_up_mix_mma(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint HC = 4u, R = 256u, W_STRIDE = 72u;
+  constexpr uint BM = OXIL_HC_L16 ? 16u : 8u;
+  const uint m_base = tgp.x * BM;
+  if (m_base >= p.L) return;
   const bool uf16 = (p.u_f16 != 0u);
 
   alignas(16) threadgroup OxilQ4MmaT w_s[2 * 8 * W_STRIDE];
@@ -675,8 +682,8 @@ kernel void oxil_q4_hc_up_mix_mma(
       reinterpret_cast<threadgroup vec<OxilQ4MmaT, 4>*>(my_ws + wr_loc * W_STRIDE + wc16 * 16u);
 
   const uint e0 = lane, e1 = lane + 32u;
-  const uint tk0 = e0 >> 3u, col0 = h_sg + (e0 & 7u);
-  const uint tk1 = e1 >> 3u, col1 = h_sg + (e1 & 7u);
+  const uint tk0 = m_base + (e0 >> 3u), col0 = h_sg + (e0 & 7u);
+  const uint tk1 = m_base + (e1 >> 3u), col1 = h_sg + (e1 & 7u);
 #if OXIL_HC_L16
   const uint tk2 = tk0 + 8u, tk3 = tk1 + 8u;
 #endif
@@ -712,12 +719,12 @@ kernel void oxil_q4_hc_up_mix_mma(
 #pragma unroll
       for (int c = 0; c < 8; ++c) {
         OxilQ4Sgm xm, wm;
-        simdgroup_load(xm, a_mma + size_t(k_base + uint(c) * 8u), size_t(R));
+        simdgroup_load(xm, a_mma + size_t(m_base) * size_t(R) + size_t(k_base + uint(c) * 8u), size_t(R));
         simdgroup_load(wm, my_ws + uint(c) * 8u, W_STRIDE, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(acc, xm, wm, acc);
 #if OXIL_HC_L16
         OxilQ4Sgm xm1;
-        simdgroup_load(xm1, a_mma + size_t(8u * R + k_base + uint(c) * 8u), size_t(R));
+        simdgroup_load(xm1, a_mma + size_t(m_base + 8u) * size_t(R) + size_t(k_base + uint(c) * 8u), size_t(R));
         simdgroup_multiply_accumulate(acc1, xm1, wm, acc1);
 #endif
       }

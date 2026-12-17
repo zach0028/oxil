@@ -60,7 +60,7 @@ inline std::string build_qwen4_hc_ple_source(bool use_bf16_hw, bool act_is_f16) 
   std::string src = build_qwen4_act_preamble(use_bf16_hw, act_is_f16);
   src += R"(
 struct Q4EmbedParams {
-  uint tok_ids[16];
+  uint tok_ids[32];
   uint L;
   uint H;
   uint HC;

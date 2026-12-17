@@ -357,6 +357,42 @@ pub fn qwen4_sync() -> Result<(), MetalError> {
     Ok(ffi::raw::oxil_metal_qwen4_sync()?)
 }
 
+/// Executes a continuous-batching Direct Metal 3/4 `Qwen4-35B-A3B` decode step across `1 <= B <= 16`
+/// independent streams (`caches_flat` has length `B * n_layers`, indexed as `b * n_layers + li`),
+/// committing each stream's GDN/PLE/QSA caches in-place in 2 Early-Kick Command Buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4_forward_batch_step(
+    plan: &Qwen4PlanDesc,
+    stream_ids: &[u64],
+    caches_flat: &[Qwen4LayerCacheDesc],
+    tok_ids: &[u32],
+    ple_emb: Option<(RawBuf, bool)>,
+    logits_out: Option<RawBuf>,
+    compute_argmax: bool,
+    prefer_metal4: bool,
+) -> Result<Qwen4StepOut, MetalError> {
+    let (pe_b, pe_o, pe_f16) = ple_emb.map_or((0, 0, false), |(r, f)| (r.mtl_buf, r.offset, f));
+    let (lg_b, lg_o) = logits_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
+    Ok(ffi::raw::oxil_metal_qwen4_forward_batch_step(
+        plan,
+        stream_ids,
+        caches_flat,
+        tok_ids,
+        pe_b,
+        pe_o,
+        pe_f16,
+        lg_b,
+        lg_o,
+        compute_argmax,
+        prefer_metal4,
+    )?)
+}
+
+/// Releases cached per-stream Metal 4 residency sets once a multi-stream batch drains to `B = 0`.
+pub fn qwen4_clear_batch_residency() {
+    ffi::raw::oxil_metal_qwen4_clear_batch_residency();
+}
+
 /// Benchmarks a pure-Metal affine QGEMM shape `(M, N, K, bits, gs)` in isolation (`zero MLX`).
 /// `variant`: `0` = `sram_f32`/`qmv_l12`, `1` = `mma_wk4`, `2` = fused `lm_head + tile_argmax`.
 #[allow(clippy::too_many_arguments)]

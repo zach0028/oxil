@@ -335,7 +335,7 @@ fn lookup_ram(
     seq_len: usize,
     ple_embed_dim: usize,
 ) -> Result<Tensor, ModelError> {
-    if (1..=16).contains(&seq_len)
+    if (1..=32).contains(&seq_len)
         && let Some(fast) = lookup_ram_small_batch_cpu(
             backend,
             shard_offsets,
@@ -347,7 +347,7 @@ fn lookup_ram(
     {
         return Ok(fast);
     }
-    if (1..=16).contains(&seq_len)
+    if (1..=32).contains(&seq_len)
         && let Some(fast) = lookup_ram_small_batch(
             backend,
             shard_offsets,

@@ -144,6 +144,10 @@ struct Cli {
     /// Default reasoning effort (`off`, `low`, `high`, `xhigh`) when requests omit thinking flags.
     #[arg(long)]
     default_reasoning: Option<String>,
+
+    /// Maximum concurrent streams decoded in a continuous batch (auto-scaled by unified RAM if omitted).
+    #[arg(long)]
+    max_batch_size: Option<usize>,
 }
 
 fn expand_tilde(path: &Path) -> PathBuf {
@@ -635,12 +639,14 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             hot_pool_bytes,
             hot_pool_max_slots,
             hot_pool_max_checkpoints,
+            max_batch_size: cli.max_batch_size.unwrap_or(0),
             memory_guard,
         })?;
         let info_meta = eng.model_info();
         info!(
             model = %info_meta.model_id,
             decode_backend = %info_meta.decode_backend,
+            max_batch_size = info_meta.max_batch_size,
             load_secs = format!("{:.2}", info_meta.load_secs),
             ple_offload = info_meta.ple_backing.as_label(),
             vision_mode = info_meta

@@ -12,15 +12,14 @@ use tokio_util::sync::CancellationToken;
 use crate::sampler::{StopSequenceFilter, ThinkStreamSplitter};
 use crate::types::{FinishReason, GenerationEvent, RequestId};
 
-pub(crate) struct StreamEmitter<'a> {
+pub(crate) struct StreamEmitter {
     req_id: RequestId,
-    tokenizer: &'a Qwen4Tokenizer,
-    tools: &'a [Value],
+    tools: Vec<Value>,
     utf8: Utf8StreamDecoder,
     think: ThinkStreamSplitter,
     stops: StopSequenceFilter,
-    cancel: &'a CancellationToken,
-    tx: &'a mpsc::UnboundedSender<GenerationEvent>,
+    cancel: CancellationToken,
+    tx: mpsc::UnboundedSender<GenerationEvent>,
     in_tool_call: bool,
     tool_utf8: Utf8StreamDecoder,
     tool_buf: String,
@@ -32,19 +31,17 @@ pub(crate) struct StreamEmitter<'a> {
     pub(crate) finish_reason: Option<FinishReason>,
 }
 
-impl<'a> StreamEmitter<'a> {
+impl StreamEmitter {
     pub(crate) fn new(
         req_id: RequestId,
-        tokenizer: &'a Qwen4Tokenizer,
-        tools: &'a [Value],
+        tools: Vec<Value>,
         effort: ReasoningEffort,
         stop_sequences: &[String],
-        cancel: &'a CancellationToken,
-        tx: &'a mpsc::UnboundedSender<GenerationEvent>,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<GenerationEvent>,
     ) -> Self {
         Self {
             req_id,
-            tokenizer,
             tools,
             utf8: Utf8StreamDecoder::new(),
             think: ThinkStreamSplitter::for_effort(effort),
@@ -63,11 +60,11 @@ impl<'a> StreamEmitter<'a> {
         }
     }
 
-    pub(crate) fn push_token(&mut self, tok: TokenId) -> bool {
+    pub(crate) fn push_token(&mut self, tokenizer: &Qwen4Tokenizer, tok: TokenId) -> bool {
         if self.cancel.is_cancelled() {
             return false;
         }
-        if self.tokenizer.is_eos(tok) {
+        if tokenizer.is_eos(tok) {
             self.finish_reason = Some(if self.emitted_tool_calls > 0 {
                 FinishReason::ToolCalls
             } else {
@@ -77,7 +74,7 @@ impl<'a> StreamEmitter<'a> {
         }
         self.completion_tokens += 1;
 
-        if self.tokenizer.tool_call_open_id() == Some(tok) && !self.in_tool_call {
+        if tokenizer.tool_call_open_id() == Some(tok) && !self.in_tool_call {
             let think_closed = !self.think.is_in_think() || self.pending_closes_think();
             if think_closed {
                 self.flush_text_buffers();
@@ -89,12 +86,13 @@ impl<'a> StreamEmitter<'a> {
                 return true;
             }
         }
-        if self.tokenizer.tool_call_close_id() == Some(tok) && self.in_tool_call {
+        if tokenizer.tool_call_close_id() == Some(tok) && self.in_tool_call {
             self.tool_buf.push_str(&self.tool_utf8.finish());
             self.in_tool_call = false;
             let raw = std::mem::take(&mut self.tool_buf);
             let call_id = format!("call_oxil_{}_{}", self.req_id.0, self.emitted_tool_calls);
-            if let Some(parsed) = parse_qwen4_tool_call_body_with_tools(&raw, call_id, self.tools) {
+            if let Some(parsed) = parse_qwen4_tool_call_body_with_tools(&raw, call_id, &self.tools)
+            {
                 self.emitted_tool_calls += 1;
                 self.tool_names.push(parsed.name.clone());
                 let _ = self.tx.send(GenerationEvent::ToolCall(parsed));
@@ -104,12 +102,12 @@ impl<'a> StreamEmitter<'a> {
             return true;
         }
         if self.in_tool_call {
-            let piece = self.tool_utf8.push_bytes(self.tokenizer.token_bytes(tok));
+            let piece = self.tool_utf8.push_bytes(tokenizer.token_bytes(tok));
             self.tool_buf.push_str(&piece);
             return true;
         }
 
-        let text = self.utf8.push_bytes(self.tokenizer.token_bytes(tok));
+        let text = self.utf8.push_bytes(tokenizer.token_bytes(tok));
         if text.is_empty() {
             return true;
         }

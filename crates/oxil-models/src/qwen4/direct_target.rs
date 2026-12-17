@@ -42,7 +42,7 @@ pub(super) struct DirectVerifyOut {
     pub(super) state: DirectVerifyState,
 }
 
-fn alloc_zeros_act(
+pub(super) fn alloc_zeros_act(
     backend: &MlxBackend,
     shape: &[i32],
     act_is_f16: bool,
@@ -465,7 +465,7 @@ impl Qwen4MoeModel {
         Ok(Some(None))
     }
 
-    fn commit_direct_metadata(
+    pub(super) fn commit_direct_metadata(
         &self,
         cache: &mut Qwen4Cache,
         tokens: &[TokenId],

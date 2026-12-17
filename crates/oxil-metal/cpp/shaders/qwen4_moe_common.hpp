@@ -59,10 +59,10 @@ kernel void oxil_q4_moe_route_pack_256(
   const uint total = p.L * p.TOPK;
   const uint rl_stride = p.NE + p.has_packed_sg;
 
-  threadgroup uint raw_exp[128];
-  threadgroup float raw_w[128];
-  threadgroup uint sorted_exp[128];
-  threadgroup uint sorted_orig[128];
+  threadgroup uint raw_exp[256];
+  threadgroup float raw_w[256];
+  threadgroup uint sorted_exp[256];
+  threadgroup uint sorted_orig[256];
 
   for (uint tok = sg; tok < p.L; tok += 8u) {
     const device OxilActT* row = router_logits + size_t(tok) * size_t(rl_stride);
@@ -163,37 +163,46 @@ kernel void oxil_q4_moe_route_pack_256(
     const uint k_slot = orig % p.TOPK;
     slot_info[tid * 2u] = tok;
     slot_info[tid * 2u + 1u] = k_slot;
-    slot_info[256u + tok * p.TOPK + k_slot] = tid;
-    slot_info[384u + tok * p.TOPK + k_slot] = sorted_exp[tid];
+    slot_info[512u + tok * p.TOPK + k_slot] = tid;
+    slot_info[768u + tok * p.TOPK + k_slot] = sorted_exp[tid];
     slot_w[tid] = raw_w[orig];
   }
   if (tid == 0u) {
+    constexpr uint MAX_BIG = OXIL_Q4_BF16_MMA ? 16u : 8u;
     uint u_s = 0u, u_b = 0u, u_b16 = 0u, s = 0u;
     if (p.skip_shared == 0u) {
-      if (p.L <= 2u) {
-        meta_small[0] = 0xFFFFFFFFu; meta_small[1] = 128u; meta_small[2] = p.L; u_s = 1u;
-      } else if (p.L <= 8u) {
-        meta_big[0] = 0xFFFFFFFFu; meta_big[1] = 128u; meta_big[2] = p.L; u_b = 1u;
-      } else {
-        meta_big16[0] = 0xFFFFFFFFu; meta_big16[1] = 128u; meta_big16[2] = p.L; u_b16 = 1u;
+      for (uint off = 0u; off < p.L; ) {
+        const uint c = min(p.L - off, MAX_BIG);
+        if (c <= 2u) {
+          meta_small[u_s * 3u + 0u] = 0xFFFFFFFFu; meta_small[u_s * 3u + 1u] = 256u + off; meta_small[u_s * 3u + 2u] = c; u_s += 1u;
+        } else if (c <= 8u) {
+          meta_big[u_b * 3u + 0u] = 0xFFFFFFFFu; meta_big[u_b * 3u + 1u] = 256u + off; meta_big[u_b * 3u + 2u] = c; u_b += 1u;
+        } else {
+          meta_big16[u_b16 * 3u + 0u] = 0xFFFFFFFFu; meta_big16[u_b16 * 3u + 1u] = 256u + off; meta_big16[u_b16 * 3u + 2u] = c; u_b16 += 1u;
+        }
+        off += c;
       }
     }
     while (s < total) {
       const uint e = sorted_exp[s];
       uint cnt = 1u;
       while (s + cnt < total && sorted_exp[s + cnt] == e) cnt += 1u;
-      if (cnt <= 2u) {
-        meta_small[u_s * 3u + 0u] = e; meta_small[u_s * 3u + 1u] = s; meta_small[u_s * 3u + 2u] = cnt; u_s += 1u;
-      } else if (cnt <= 8u) {
-        meta_big[u_b * 3u + 0u] = e; meta_big[u_b * 3u + 1u] = s; meta_big[u_b * 3u + 2u] = cnt; u_b += 1u;
-      } else {
-        meta_big16[u_b16 * 3u + 0u] = e; meta_big16[u_b16 * 3u + 1u] = s; meta_big16[u_b16 * 3u + 2u] = cnt; u_b16 += 1u;
+      for (uint off = 0u; off < cnt; ) {
+        const uint c = min(cnt - off, MAX_BIG);
+        if (c <= 2u) {
+          meta_small[u_s * 3u + 0u] = e; meta_small[u_s * 3u + 1u] = s + off; meta_small[u_s * 3u + 2u] = c; u_s += 1u;
+        } else if (c <= 8u) {
+          meta_big[u_b * 3u + 0u] = e; meta_big[u_b * 3u + 1u] = s + off; meta_big[u_b * 3u + 2u] = c; u_b += 1u;
+        } else {
+          meta_big16[u_b16 * 3u + 0u] = e; meta_big16[u_b16 * 3u + 1u] = s + off; meta_big16[u_b16 * 3u + 2u] = c; u_b16 += 1u;
+        }
+        off += c;
       }
       s += cnt;
     }
-    meta_small[128u * 3u] = u_s;
-    meta_big[47u * 3u] = u_b;
-    meta_big16[19u * 3u] = u_b16;
+    meta_small[257u * 3u] = u_s;
+    meta_big[95u * 3u] = u_b;
+    meta_big16[35u * 3u] = u_b16;
     indirect_args[0] = 1u; indirect_args[1] = (p.gu_q4_fast != 0u) ? ((p.NI + 7u) / 8u) : ((p.NI + 3u) / 4u); indirect_args[2] = u_s;
     indirect_args[3] = 1u; indirect_args[4] = (p.NI + 15u) / 16u; indirect_args[5] = u_b;
     indirect_args[6] = 1u; indirect_args[7] = (p.dn_q4_fast != 0u && p.NI == 512u) ? ((p.H + 31u) / 32u) : ((p.dn_q4_fast != 0u) ? ((p.H + 7u) / 8u) : ((p.H + 3u) / 4u)); indirect_args[8] = u_s;
@@ -223,10 +232,10 @@ kernel void oxil_q4_moe_route_pack(
   const uint rl_stride = p.NE + p.has_packed_sg;
 
   threadgroup float tg_vals[8 * 512];
-  threadgroup uint raw_exp[128];
-  threadgroup float raw_w[128];
-  threadgroup uint sorted_exp[128];
-  threadgroup uint sorted_orig[128];
+  threadgroup uint raw_exp[256];
+  threadgroup float raw_w[256];
+  threadgroup uint sorted_exp[256];
+  threadgroup uint sorted_orig[256];
 
   for (uint tok = sg; tok < p.L; tok += 8u) {
     const device OxilActT* row = router_logits + size_t(tok) * size_t(rl_stride);
@@ -310,37 +319,46 @@ kernel void oxil_q4_moe_route_pack(
     const uint k_slot = orig % p.TOPK;
     slot_info[tid * 2u] = tok;
     slot_info[tid * 2u + 1u] = k_slot;
-    slot_info[256u + tok * p.TOPK + k_slot] = tid;
-    slot_info[384u + tok * p.TOPK + k_slot] = sorted_exp[tid];
+    slot_info[512u + tok * p.TOPK + k_slot] = tid;
+    slot_info[768u + tok * p.TOPK + k_slot] = sorted_exp[tid];
     slot_w[tid] = raw_w[orig];
   }
   if (tid == 0u) {
+    constexpr uint MAX_BIG = OXIL_Q4_BF16_MMA ? 16u : 8u;
     uint u_s = 0u, u_b = 0u, u_b16 = 0u, s = 0u;
     if (p.skip_shared == 0u) {
-      if (p.L <= 2u) {
-        meta_small[0] = 0xFFFFFFFFu; meta_small[1] = 128u; meta_small[2] = p.L; u_s = 1u;
-      } else if (p.L <= 8u) {
-        meta_big[0] = 0xFFFFFFFFu; meta_big[1] = 128u; meta_big[2] = p.L; u_b = 1u;
-      } else {
-        meta_big16[0] = 0xFFFFFFFFu; meta_big16[1] = 128u; meta_big16[2] = p.L; u_b16 = 1u;
+      for (uint off = 0u; off < p.L; ) {
+        const uint c = min(p.L - off, MAX_BIG);
+        if (c <= 2u) {
+          meta_small[u_s * 3u + 0u] = 0xFFFFFFFFu; meta_small[u_s * 3u + 1u] = 256u + off; meta_small[u_s * 3u + 2u] = c; u_s += 1u;
+        } else if (c <= 8u) {
+          meta_big[u_b * 3u + 0u] = 0xFFFFFFFFu; meta_big[u_b * 3u + 1u] = 256u + off; meta_big[u_b * 3u + 2u] = c; u_b += 1u;
+        } else {
+          meta_big16[u_b16 * 3u + 0u] = 0xFFFFFFFFu; meta_big16[u_b16 * 3u + 1u] = 256u + off; meta_big16[u_b16 * 3u + 2u] = c; u_b16 += 1u;
+        }
+        off += c;
       }
     }
     while (s < total) {
       const uint e = sorted_exp[s];
       uint cnt = 1u;
       while (s + cnt < total && sorted_exp[s + cnt] == e) cnt += 1u;
-      if (cnt <= 2u) {
-        meta_small[u_s * 3u + 0u] = e; meta_small[u_s * 3u + 1u] = s; meta_small[u_s * 3u + 2u] = cnt; u_s += 1u;
-      } else if (cnt <= 8u) {
-        meta_big[u_b * 3u + 0u] = e; meta_big[u_b * 3u + 1u] = s; meta_big[u_b * 3u + 2u] = cnt; u_b += 1u;
-      } else {
-        meta_big16[u_b16 * 3u + 0u] = e; meta_big16[u_b16 * 3u + 1u] = s; meta_big16[u_b16 * 3u + 2u] = cnt; u_b16 += 1u;
+      for (uint off = 0u; off < cnt; ) {
+        const uint c = min(cnt - off, MAX_BIG);
+        if (c <= 2u) {
+          meta_small[u_s * 3u + 0u] = e; meta_small[u_s * 3u + 1u] = s + off; meta_small[u_s * 3u + 2u] = c; u_s += 1u;
+        } else if (c <= 8u) {
+          meta_big[u_b * 3u + 0u] = e; meta_big[u_b * 3u + 1u] = s + off; meta_big[u_b * 3u + 2u] = c; u_b += 1u;
+        } else {
+          meta_big16[u_b16 * 3u + 0u] = e; meta_big16[u_b16 * 3u + 1u] = s + off; meta_big16[u_b16 * 3u + 2u] = c; u_b16 += 1u;
+        }
+        off += c;
       }
       s += cnt;
     }
-    meta_small[128u * 3u] = u_s;
-    meta_big[47u * 3u] = u_b;
-    meta_big16[19u * 3u] = u_b16;
+    meta_small[257u * 3u] = u_s;
+    meta_big[95u * 3u] = u_b;
+    meta_big16[35u * 3u] = u_b16;
     indirect_args[0] = 1u; indirect_args[1] = (p.gu_q4_fast != 0u) ? ((p.NI + 7u) / 8u) : ((p.NI + 3u) / 4u); indirect_args[2] = u_s;
     indirect_args[3] = 1u; indirect_args[4] = (p.NI + 15u) / 16u; indirect_args[5] = u_b;
     indirect_args[6] = 1u; indirect_args[7] = (p.dn_q4_fast != 0u && p.NI == 512u) ? ((p.H + 31u) / 32u) : ((p.dn_q4_fast != 0u) ? ((p.H + 7u) / 8u) : ((p.H + 3u) / 4u)); indirect_args[8] = u_s;
@@ -369,7 +387,7 @@ kernel void oxil_q4_moe_down_big(
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint BK = 64u, X_STRIDE = 72u, W_STRIDE = 72u;
   const uint u = tgp.z;
-  if (u >= meta_big[47u * 3u]) return;
+  if (u >= meta_big[95u * 3u]) return;
   const uint expert = meta_big[u * 3u + 0u];
   const bool is_shared = (expert == 0xFFFFFFFFu);
   const uint start = meta_big[u * 3u + 1u];
@@ -494,13 +512,13 @@ kernel void oxil_q4_moe_combine(
     uint tid [[thread_index_in_threadgroup]]) {
   const uint tok = tgp.y, h = tgp.x * 256u + tid;
   if (tok >= p.L || h >= p.H) return;
-  const device uint* my_slots = slot_info + 256u + tok * p.TOPK;
+  const device uint* my_slots = slot_info + 512u + tok * p.TOPK;
   float acc = 0.0f;
   for (uint k = 0u; k < p.TOPK; ++k) {
     const uint s = my_slots[k];
     acc += act_ld(act_st(act_ld(out_slots[size_t(s) * size_t(p.H) + size_t(h)]) * slot_w[s]));
   }
-  const float sh_v = act_ld(out_slots[size_t(128u + tok) * size_t(p.H) + size_t(h)]);
+  const float sh_v = act_ld(out_slots[size_t(256u + tok) * size_t(p.H) + size_t(h)]);
   const float g = act_ld(sh_gate[tok]);
   const float gate = act_ld(act_st(oxil_sigmoid(g)));
   mlp_out[size_t(tok) * size_t(p.H) + size_t(h)] = act_st(act_ld(act_st(acc)) + act_ld(act_st(gate * sh_v)));

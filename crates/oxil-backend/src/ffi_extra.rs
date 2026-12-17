@@ -196,6 +196,11 @@ pub(crate) mod raw_extra {
             cutoff_delta: f32,
             top_k: i32,
         ) -> Result<Vec<u64>>;
+        fn op_logits_tail_pruned_per_row(
+            logits: &MlxArray,
+            cutoffs: &[f32],
+            top_ks: &[i32],
+        ) -> Result<Vec<u64>>;
 
         fn op_moe_sort_tokens_with_inv(
             x: &MlxArray,

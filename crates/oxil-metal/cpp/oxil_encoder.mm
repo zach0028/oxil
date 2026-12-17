@@ -1,6 +1,7 @@
 #import "oxil_encoder.hpp"
 #import "oxil_arena.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -8,11 +9,12 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 
 namespace oxil::metal {
 
 namespace {
-constexpr std::uint64_t kUniformRingBytes = 256ULL * 1024ULL;
+constexpr std::uint64_t kUniformRingBytes = 1024ULL * 1024ULL;
 constexpr int kMaxM4WaitChunks = 6; // 6 * 5000 ms = 30 s bounded GPU fault guard
 
 bool m4_feedback_enabled() {
@@ -127,6 +129,21 @@ void OxilCommandStream::use_residency_set(id<MTLResidencySet> set) {
   }
   if (@available(macOS 15.0, *)) {
     if (cb_m3_) [cb_m3_ useResidencySet:set];
+  }
+}
+
+void OxilCommandStream::use_residency_sets(const id<MTLResidencySet>* sets, std::size_t count) {
+  if (!sets || count == 0u) return;
+  if (use_m4_) {
+#if OXIL_HAS_METAL4_SDK
+    if (@available(macOS 26.0, *)) {
+      if (cb_m4_) [cb_m4_ useResidencySets:sets count:static_cast<NSUInteger>(count)];
+      return;
+    }
+#endif
+  }
+  if (@available(macOS 15.0, *)) {
+    if (cb_m3_) [cb_m3_ useResidencySets:sets count:static_cast<NSUInteger>(count)];
   }
 }
 
@@ -600,11 +617,172 @@ void OxilTransientResidency::attach(
         }
         s0.use_residency_set(step_res_);
         if (s1) s1->use_residency_set(step_res_);
+      } else if (step_res_ && !step_sig_.empty()) {
+        [step_res_ removeAllAllocations];
+        [step_res_ commit];
+        step_sig_.clear();
       }
+    } else if (step_res_ && !step_sig_.empty()) {
+      [step_res_ removeAllAllocations];
+      [step_res_ commit];
+      step_sig_.clear();
     }
   }
 #else
   (void)s0; (void)s1; (void)stable_bufs; (void)step_bufs; (void)label_prefix;
+#endif
+}
+
+void OxilTransientResidency::clear() {
+#if OXIL_HAS_METAL32_SDK
+  if (@available(macOS 15.0, *)) {
+    if (stable_res_) {
+      [stable_res_ removeAllAllocations];
+      [stable_res_ commit];
+    }
+    if (step_res_) {
+      [step_res_ removeAllAllocations];
+      [step_res_ commit];
+    }
+    stable_sig_.clear();
+    step_sig_.clear();
+  }
+#endif
+}
+
+namespace {
+
+#if OXIL_HAS_METAL32_SDK
+API_AVAILABLE(macos(15.0))
+bool sync_residency_set(
+    id<MTLResidencySet> __strong& res_set,
+    std::vector<std::pair<std::uintptr_t, std::uint64_t>>& cached_sig,
+    const std::vector<id<MTLBuffer>>& bufs,
+    const std::vector<std::pair<std::uintptr_t, std::uint64_t>>* skip_sig,
+    NSString* label,
+    NSUInteger min_cap) {
+  std::vector<std::pair<std::uintptr_t, std::uint64_t>> cur_sig;
+  std::vector<id<MTLAllocation>> allocs;
+  cur_sig.reserve(bufs.size());
+  allocs.reserve(bufs.size());
+  std::unordered_set<std::uintptr_t> seen;
+  seen.reserve(bufs.size() * 2u + 8u);
+  for (id<MTLBuffer> buf : bufs) {
+    if (!buf) continue;
+    id<MTLAllocation> alloc = (buf.heap != nil)
+        ? static_cast<id<MTLAllocation>>(buf.heap)
+        : static_cast<id<MTLAllocation>>(buf);
+    const std::uintptr_t ptr = reinterpret_cast<std::uintptr_t>((__bridge const void*)alloc);
+    if (!seen.insert(ptr).second) continue;
+    const std::uint64_t tag = (buf.heap != nil)
+        ? static_cast<std::uint64_t>(buf.heap.size)
+        : static_cast<std::uint64_t>(buf.gpuAddress);
+    const std::pair<std::uintptr_t, std::uint64_t> key{ptr, tag};
+    if (skip_sig) {
+      bool skipped = false;
+      for (const auto& sk : *skip_sig) {
+        if (sk == key) { skipped = true; break; }
+      }
+      if (skipped) continue;
+    }
+    cur_sig.push_back(key);
+    allocs.push_back(alloc);
+  }
+  if (cur_sig.empty()) {
+    if (res_set && !cached_sig.empty()) {
+      [res_set removeAllAllocations];
+      [res_set commit];
+      cached_sig.clear();
+    }
+    return false;
+  }
+  if (!res_set || cur_sig != cached_sig) {
+    if (!res_set) {
+      MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
+      desc.label = label;
+      desc.initialCapacity = std::max<NSUInteger>(static_cast<NSUInteger>(cur_sig.size()), min_cap);
+      NSError* err = nil;
+      res_set = [OxilContext::instance().device() newResidencySetWithDescriptor:desc error:&err];
+    }
+    if (!res_set) {
+      throw std::runtime_error("oxil-metal: failed to create Metal 4 batch residency set");
+    }
+    [res_set removeAllAllocations];
+    for (id<MTLAllocation> alloc : allocs) {
+      [res_set addAllocation:alloc];
+    }
+    [res_set commit];
+    cached_sig = std::move(cur_sig);
+  }
+  return true;
+}
+#endif
+
+}  // namespace
+
+void OxilBatchResidency::attach(
+    OxilCommandStream& s0,
+    OxilCommandStream* s1,
+    const std::vector<id<MTLBuffer>>& engine_bufs,
+    const std::uint64_t* stream_ids,
+    const std::vector<std::vector<id<MTLBuffer>>>& per_stream_bufs,
+    const std::vector<id<MTLBuffer>>& step_bufs,
+    const char* label_prefix) {
+#if OXIL_HAS_METAL32_SDK
+  if (!s0.using_metal4()) return;
+  if (@available(macOS 15.0, *)) {
+    const std::size_t B = per_stream_bufs.size();
+    std::vector<id<MTLBuffer>> bucket_bufs[kResBuckets];
+    for (std::size_t b = 0; b < B; ++b) {
+      auto& dst = bucket_bufs[stream_ids[b] & (kResBuckets - 1u)];
+      const auto& src = per_stream_bufs[b];
+      dst.insert(dst.end(), src.begin(), src.end());
+    }
+
+    std::vector<id<MTLResidencySet>> sets;
+    sets.reserve(kResBuckets + 2u);
+    if (sync_residency_set(
+            engine_res_, engine_sig_, engine_bufs, nullptr,
+            [NSString stringWithFormat:@"%s.engine", label_prefix], 16u)) {
+      sets.push_back(engine_res_);
+    }
+    for (std::size_t k = 0; k < kResBuckets; ++k) {
+      auto& entry = bucket_res_[k];
+      if (sync_residency_set(
+              entry.set, entry.sig, bucket_bufs[k], &engine_sig_,
+              [NSString stringWithFormat:@"%s.b%zu", label_prefix, k], 128u)) {
+        sets.push_back(entry.set);
+      }
+    }
+    if (sync_residency_set(
+            step_res_, step_sig_, step_bufs, &engine_sig_,
+            [NSString stringWithFormat:@"%s.step", label_prefix], 16u)) {
+      sets.push_back(step_res_);
+    }
+    if (!sets.empty()) {
+      s0.use_residency_sets(sets.data(), sets.size());
+      if (s1) s1->use_residency_sets(sets.data(), sets.size());
+    }
+  }
+#else
+  (void)s0; (void)s1; (void)engine_bufs; (void)stream_ids;
+  (void)per_stream_bufs; (void)step_bufs; (void)label_prefix;
+#endif
+}
+
+void OxilBatchResidency::clear() {
+#if OXIL_HAS_METAL32_SDK
+  if (@available(macOS 15.0, *)) {
+    auto clear_one = [](id<MTLResidencySet> s, auto& sig) {
+      if (s) { [s removeAllAllocations]; [s commit]; }
+      sig.clear();
+    };
+    clear_one(engine_res_, engine_sig_);
+    for (std::size_t k = 0; k < kResBuckets; ++k) {
+      clear_one(bucket_res_[k].set, bucket_res_[k].sig);
+    }
+    clear_one(step_res_, step_sig_);
+  }
 #endif
 }
 

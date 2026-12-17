@@ -60,6 +60,27 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
 // Drains any pending async Metal 3 commit CB before MLX reads target caches or taps.
 void oxil_metal_qwen4_sync();
 
+// Direct 2-CB Early-Kick continuous-batching Qwen4 decode step (`1 <= B <= 16`, in-place commit).
+// `caches_flat` has length `B * n_layers` indexed as `caches_flat[b * n_layers + li]`.
+Qwen4StepOut oxil_metal_qwen4_forward_batch_step(
+    const Qwen4PlanDesc& plan,
+    rust::Slice<const std::uint64_t> stream_ids,
+    rust::Slice<const Qwen4LayerCacheDesc> caches_flat,
+    rust::Slice<const std::uint32_t> tok_ids,
+    std::uint64_t ple_emb_buf,
+    std::uint64_t ple_emb_off,
+    bool ple_emb_is_f16,
+    std::uint64_t logits_out_buf,
+    std::uint64_t logits_out_off,
+    bool compute_argmax,
+    bool prefer_metal4);
+
+// Releases cached per-stream Metal 4 residency sets (call when batch drains to B=0).
+void oxil_metal_qwen4_clear_batch_residency();
+
+// Releases both single-stream and batched Metal 4 residency caches (called on model unload).
+void oxil_metal_qwen4_clear_all_residency();
+
 // Compiles every direct Qwen4 Metal pipeline (`BF16` and `F16`) to verify shader health.
 bool oxil_metal_qwen4_selftest();
 
@@ -139,6 +160,7 @@ struct Qwen4Runtime {
   std::uint64_t next_snap_gen = 1;
   Qwen4LastStepSnap snap;
   OxilTransientResidency transient_res;
+  OxilBatchResidency batch_res;
 
   OxilArena& ensure_arena(std::uint64_t private_need, std::uint64_t shared_need);
   OxilCommandStream& ensure_kick(bool prefer_metal4);
@@ -186,6 +208,64 @@ struct OxilStageProf {
 };
 
 void oxil_stage_prof_mark(OxilCommandStream& s, OxilProfStage st, int min_mode = 1);
+int oxil_stage_prof_mode() noexcept;
+void oxil_stage_prof_set(OxilStageProf* prof) noexcept;
+void oxil_stage_prof_dump(const OxilStageProf& prof, std::uint32_t L, int mode);
+
+constexpr std::uint32_t kMaxBatchStreams = 32u;
+
+struct BatchSharedBufs {
+  BufRef gdn_fused;
+  BufRef gdn_k;
+  BufRef gdn_v;
+  BufRef gdn_g;
+  BufRef gdn_beta;
+  BufRef qsa_raw_k_idx;
+};
+
+struct Qwen4QsaDesc;
+std::uint64_t qsa_stream_score_bytes(const Qwen4QsaDesc& qa, const Qwen4LayerCacheDesc& lc) noexcept;
+
+void encode_q4_ple_block_batch(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const Qwen4PlanDesc& plan,
+    const Qwen4LayerDesc& ly,
+    rust::Slice<const Qwen4LayerCacheDesc> caches_flat,
+    std::uint32_t B,
+    std::uint32_t n_layers,
+    std::uint32_t li,
+    const Qwen4ScratchRefs& sc,
+    BufRef& cur_hyper,
+    BufRef& alt_hyper,
+    bool& has_pending,
+    std::uint64_t ple_emb_buf,
+    std::uint64_t ple_emb_off,
+    bool ple_emb_is_f16);
+
+void encode_q4_gdn_branch_batch(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const Qwen4PlanDesc& plan,
+    const Qwen4LayerDesc& ly,
+    rust::Slice<const Qwen4LayerCacheDesc> caches_flat,
+    std::uint32_t B,
+    std::uint32_t n_layers,
+    std::uint32_t li,
+    const BatchSharedBufs& sb,
+    const Qwen4ScratchRefs& sc);
+
+void encode_q4_qsa_branch_batch(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const Qwen4PlanDesc& plan,
+    const Qwen4LayerDesc& ly,
+    rust::Slice<const Qwen4LayerCacheDesc> caches_flat,
+    std::uint32_t B,
+    std::uint32_t n_layers,
+    std::uint32_t li,
+    const BatchSharedBufs& sb,
+    const Qwen4ScratchRefs& sc);
 
 Qwen4Runtime& qwen4_runtime();
 // Begins `stream` ordered after any in-flight Qwen4 async commit (M3 via MTLEvent, M4 via deferred shared event).
@@ -332,6 +412,24 @@ void encode_q4_moe_block(
     const Qwen4LayerDesc& ly,
     const Qwen4ScratchRefs& sc,
     std::uint32_t L);
+
+void encode_q4_embed_tokens(
+    OxilCommandStream& stream,
+    const Qwen4PlanDesc& plan,
+    const std::uint32_t* tok_ids,
+    std::uint32_t L,
+    const BufRef& hyper_out);
+
+void encode_q4_lm_head_and_argmax(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const Qwen4PlanDesc& plan,
+    const Qwen4ScratchRefs& sc,
+    std::uint32_t L,
+    std::uint64_t logits_out_buf,
+    std::uint64_t logits_out_off,
+    const BufRef& argmax_shared,
+    bool compute_argmax);
 
 #endif
 

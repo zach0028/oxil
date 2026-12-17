@@ -700,12 +700,15 @@ name = "oxil-bench"
 version = "0.1.8"
 dependencies = [
  "clap",
+ "libc",
  "oxil-backend",
  "oxil-engine",
  "oxil-kv",
  "oxil-models",
  "serde",
  "serde_json",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

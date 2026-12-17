@@ -177,10 +177,15 @@ void verify_coup2_apple9_apple10_compile(id<MTLDevice> dev) {
     }
   }
   compile_and_check_fns(
-      dev, kQgemmM4NaxSource, "qgemm_m4_nax_all6", 40u,
-      {"oxil_qgemm_q4_nax_m4", "oxil_qgemm_q4_nax_m4_l16",
-       "oxil_qgemm_q4_f16_nax_m4", "oxil_qgemm_q4_f16_nax_m4_l16",
-       "oxil_dense_bf16_nax_m4", "oxil_dense_f16_nax_m4"});
+      dev, kQgemmM4NaxSource, "qgemm_m4_nax_all22", 40u,
+      {"oxil_qgemm_q4_nax_m4", "oxil_qgemm_q4_nax_m4_l16", "oxil_qgemm_q4_nax_m4_l32",
+       "oxil_qgemm_q4_f16_nax_m4", "oxil_qgemm_q4_f16_nax_m4_l16", "oxil_qgemm_q4_f16_nax_m4_l32",
+       "oxil_qgemm_q6_nax_m4", "oxil_qgemm_q6_nax_m4_l16", "oxil_qgemm_q6_nax_m4_l32",
+       "oxil_qgemm_q6_f16_nax_m4", "oxil_qgemm_q6_f16_nax_m4_l16", "oxil_qgemm_q6_f16_nax_m4_l32",
+       "oxil_qgemm_q8_nax_m4", "oxil_qgemm_q8_nax_m4_l16", "oxil_qgemm_q8_nax_m4_l32",
+       "oxil_qgemm_q8_f16_nax_m4", "oxil_qgemm_q8_f16_nax_m4_l16", "oxil_qgemm_q8_f16_nax_m4_l32",
+       "oxil_dense_bf16_nax_m4", "oxil_dense_bf16_nax_m4_l32",
+       "oxil_dense_f16_nax_m4", "oxil_dense_f16_nax_m4_l32"});
 }
 
 void verify_hc_fused_l16_parity(id<MTLDevice> dev) {
@@ -188,19 +193,23 @@ void verify_hc_fused_l16_parity(id<MTLDevice> dev) {
   struct Q4HcNormP { std::uint32_t L, H, HC, ng, hp, eu; float eps; std::uint32_t cap; };
   struct Q4HcFusedP { std::uint32_t L, H, ng, hp, eu, hi, df, uf; std::int32_t ts; std::uint32_t tt, tm; float eps; };
   for (std::uint32_t bits : {4u, 6u}) {
-    for (std::uint32_t L : {12u, 16u}) {
-      OxilArena arena(dev, 64ULL << 10, 16ULL << 20);
+    for (std::uint32_t L : {12u, 16u, 24u, 32u}) {
+      const bool use_l16 = (L == 12u || L == 16u);
+      const std::uint32_t bm = use_l16 ? 16u : 8u;
+      const std::uint32_t m_tiles = (L + bm - 1u) / bm;
+      const std::uint32_t l_pad = m_tiles * bm;
+      OxilArena arena(dev, 64ULL << 10, 24ULL << 20);
       OxilCommandStream stream(false);
       SharedBump shb;
       const std::uint64_t b_hy = std::uint64_t(L) * K * 2u, b_nm = std::uint64_t(K) * 2u;
       const std::uint64_t b_dw = std::uint64_t(PR) * (K * bits / 8u), b_ds = std::uint64_t(PR) * (K / GS) * 2u;
       const std::uint64_t b_uw = std::uint64_t(K) * (R * bits / 8u), b_us = std::uint64_t(K) * (R / GS) * 2u;
-      const std::uint64_t b_parts = 16ULL * 16ULL * PR * 4ULL;
+      const std::uint64_t b_parts = 16ULL * 32ULL * PR * 4ULL;
       const auto o_hin = shb.alloc(b_hy), o_hout = shb.alloc(b_hy), o_hnm = shb.alloc(b_hy);
       const auto o_nw = shb.alloc(b_nm), o_dw = shb.alloc(b_dw), o_ds = shb.alloc(b_ds);
       const auto o_db = shb.alloc(b_ds), o_uw = shb.alloc(b_uw), o_us = shb.alloc(b_us);
       const auto o_ub = shb.alloc(b_us), o_parts = shb.alloc(b_parts);
-      const auto o_xmma = shb.alloc(16ULL * 1024ULL * 2u), o_xun = shb.alloc(64u);
+      const auto o_xmma = shb.alloc(32ULL * 1024ULL * 2u), o_xun = shb.alloc(128u);
       const auto o_ij = shb.alloc(std::uint64_t(L) * HC * 2u);
       const auto o_mx = shb.alloc(std::uint64_t(L) * H * 2u);
       const auto o_tap = shb.alloc(std::uint64_t(L) * H * 2u), o_or = shb.alloc(64u);
@@ -220,29 +229,29 @@ void verify_hc_fused_l16_parity(id<MTLDevice> dev) {
       stream.set_buffer(arena.shared_ref(o_or, 64u), 6); stream.set_bytes(&np, sizeof(np), 7);
       stream.dispatch(MTLSizeMake(1, L * HC, 1), MTLSizeMake(256, 1, 1)); stream.barrier();
 
-      stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_down_splitk_mma", false, bits, GS, bits, GS, true));
+      stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_down_splitk_mma", false, bits, GS, bits, GS, use_l16));
       stream.set_buffer(arena.shared_ref(o_hnm, b_hy), 0); stream.set_buffer(arena.shared_ref(o_dw, b_dw), 1);
       stream.set_buffer(arena.shared_ref(o_ds, b_ds), 2); stream.set_buffer(arena.shared_ref(o_db, b_ds), 3);
       stream.set_buffer(arena.shared_ref(o_parts, b_parts), 4); stream.set_bytes(&fp, sizeof(fp), 5);
-      stream.dispatch(MTLSizeMake(1u, 9u, 16u), MTLSizeMake(128, 1, 1)); stream.barrier();
+      stream.dispatch(MTLSizeMake(m_tiles, 9u, 16u), MTLSizeMake(128, 1, 1)); stream.barrier();
 
       stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_reduce_silu_mma", false, bits, GS, bits, GS, false));
       stream.set_buffer(arena.shared_ref(o_parts, b_parts), 0);
-      stream.set_buffer(arena.shared_ref(o_xmma, 16ULL * 1024ULL * 2u), 1);
-      stream.set_buffer(arena.shared_ref(o_xun, 64u), 2);
+      stream.set_buffer(arena.shared_ref(o_xmma, 32ULL * 1024ULL * 2u), 1);
+      stream.set_buffer(arena.shared_ref(o_xun, 128u), 2);
       stream.set_buffer(arena.shared_ref(o_ij, std::uint64_t(L) * HC * 2u), 3);
       stream.set_bytes(&fp, sizeof(fp), 4);
-      stream.dispatch(MTLSizeMake(1u, 16u, 1u), MTLSizeMake(256, 1, 1)); stream.barrier();
+      stream.dispatch(MTLSizeMake(1u, l_pad, 1u), MTLSizeMake(256, 1, 1)); stream.barrier();
 
-      stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_up_mix_mma", false, bits, GS, bits, GS, true));
-      stream.set_buffer(arena.shared_ref(o_xmma, 16ULL * 1024ULL * 2u), 0);
-      stream.set_buffer(arena.shared_ref(o_xun, 64u), 1); stream.set_buffer(arena.shared_ref(o_uw, b_uw), 2);
+      stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_up_mix_mma", false, bits, GS, bits, GS, use_l16));
+      stream.set_buffer(arena.shared_ref(o_xmma, 32ULL * 1024ULL * 2u), 0);
+      stream.set_buffer(arena.shared_ref(o_xun, 128u), 1); stream.set_buffer(arena.shared_ref(o_uw, b_uw), 2);
       stream.set_buffer(arena.shared_ref(o_us, b_us), 3); stream.set_buffer(arena.shared_ref(o_ub, b_us), 4);
       stream.set_buffer(arena.shared_ref(o_hnm, b_hy), 5); stream.set_buffer(arena.shared_ref(o_hout, b_hy), 6);
       stream.set_buffer(arena.shared_ref(o_mx, std::uint64_t(L) * H * 2u), 7);
       stream.set_buffer(arena.shared_ref(o_tap, std::uint64_t(L) * H * 2u), 8);
       stream.set_bytes(&fp, sizeof(fp), 9);
-      stream.dispatch(MTLSizeMake(1u, H / 16u, 1u), MTLSizeMake(64, 1, 1));
+      stream.dispatch(MTLSizeMake(m_tiles, H / 16u, 1u), MTLSizeMake(64, 1, 1));
       stream.commit_and_wait();
 
       const auto* hnm = static_cast<const std::uint16_t*>(arena.shared_ptr(o_hnm));
@@ -297,14 +306,14 @@ void verify_moe_3bucket_l16_parity(id<MTLDevice> dev) {
     const std::uint64_t b_gus = std::uint64_t(2u * NI) * (H * bits / 8u), b_guss = std::uint64_t(2u * NI) * (H / GS) * 2u;
     const std::uint64_t b_dnr = std::uint64_t(E) * H * (NI * bits / 8u), b_dnrs = std::uint64_t(E) * H * (NI / GS) * 2u;
     const std::uint64_t b_dns = std::uint64_t(H) * (NI * bits / 8u), b_dnss = std::uint64_t(H) * (NI / GS) * 2u;
-    const std::uint64_t b_act = 144ULL * NI * 2u, b_sl = 144ULL * H * 2u;
+    const std::uint64_t b_act = 288ULL * NI * 2u, b_sl = 288ULL * H * 2u;
 
-    const auto o_x = shb.alloc(b_x), o_xmma = shb.alloc(b_x), o_xun = shb.alloc(64u);
+    const auto o_x = shb.alloc(b_x), o_xmma = shb.alloc(b_x), o_xun = shb.alloc(128u);
     const auto o_gur = shb.alloc(b_gur), o_gurs = shb.alloc(b_gurs), o_gurb = shb.alloc(b_gurs);
     const auto o_gus = shb.alloc(b_gus), o_guss = shb.alloc(b_guss), o_gusb = shb.alloc(b_guss);
     const auto o_dnr = shb.alloc(b_dnr), o_dnrs = shb.alloc(b_dnrs), o_dnrb = shb.alloc(b_dnrs);
     const auto o_dns = shb.alloc(b_dns), o_dnss = shb.alloc(b_dnss), o_dnsb = shb.alloc(b_dnss);
-    const auto o_si = shb.alloc(1024u), o_mb = shb.alloc(640u), o_mb16 = shb.alloc(256u);
+    const auto o_si = shb.alloc(4096u), o_mb = shb.alloc(96u * 3u * 4u), o_mb16 = shb.alloc(36u * 3u * 4u);
     const auto o_act = shb.alloc(b_act), o_sl = shb.alloc(b_sl);
 
     VerifyRng19 rng;
@@ -318,27 +327,27 @@ void verify_moe_3bucket_l16_parity(id<MTLDevice> dev) {
     for (std::uint32_t i = 0; i < 5u; ++i) { si[i * 2u] = i * 3u; si[i * 2u + 1u] = 0u; }
     for (std::uint32_t i = 0; i < 12u; ++i) { si[(5u + i) * 2u] = (i + 2u) % L; si[(5u + i) * 2u + 1u] = 1u; }
     auto* mb = static_cast<std::uint32_t*>(arena.shared_ptr(o_mb));
-    mb[0] = 2u; mb[1] = 0u; mb[2] = 5u; mb[47u * 3u] = 1u;
+    mb[0] = 2u; mb[1] = 0u; mb[2] = 5u; mb[95u * 3u] = 1u;
     auto* mb16 = static_cast<std::uint32_t*>(arena.shared_ptr(o_mb16));
-    mb16[0] = 5u; mb16[1] = 5u; mb16[2] = 12u; mb16[3] = 0xFFFFFFFFu; mb16[4] = 128u; mb16[5] = 16u; mb16[19u * 3u] = 2u;
+    mb16[0] = 5u; mb16[1] = 5u; mb16[2] = 12u; mb16[3] = 0xFFFFFFFFu; mb16[4] = 256u; mb16[5] = 16u; mb16[35u * 3u] = 2u;
 
     const bool bf16_hw = OxilContext::instance().caps().has_metal32_bfloat;
     Q4MoeP mp{L, H, NI, E, TOPK, 0u, 0u, 0u, 1u, 0u, 0u, 0u};
     stream.begin();
     if (!bf16_hw) {
       encode_prescale_x(stream, arena.shared_ref(o_x, b_x), arena.shared_ref(o_xmma, b_x),
-                        arena.shared_ref(o_xun, 64u), L, H, false);
+                        arena.shared_ref(o_xun, 128u), L, H, false);
       stream.barrier();
     }
     const BufRef x_src = bf16_hw ? arena.shared_ref(o_x, b_x) : arena.shared_ref(o_xmma, b_x);
-    const BufRef x_un = bf16_hw ? arena.shared_ref(o_x, b_x) : arena.shared_ref(o_xun, 64u);
+    const BufRef x_un = bf16_hw ? arena.shared_ref(o_x, b_x) : arena.shared_ref(o_xun, 128u);
     auto enc_gu = [&](const char* fn, std::uint64_t om, std::uint64_t bm, std::uint32_t gz) {
       stream.set_pipeline(get_q4_moe_pso(fn, false, bits, GS, bits, GS));
       stream.set_buffer(x_src, 0); stream.set_buffer(x_un, 1);
       stream.set_buffer(arena.shared_ref(o_gur, b_gur), 2); stream.set_buffer(arena.shared_ref(o_gurs, b_gurs), 3);
       stream.set_buffer(arena.shared_ref(o_gurb, b_gurs), 4); stream.set_buffer(arena.shared_ref(o_gus, b_gus), 5);
       stream.set_buffer(arena.shared_ref(o_guss, b_guss), 6); stream.set_buffer(arena.shared_ref(o_gusb, b_guss), 7);
-      stream.set_buffer(arena.shared_ref(o_si, 1024u), 8); stream.set_buffer(arena.shared_ref(om, bm), 9);
+      stream.set_buffer(arena.shared_ref(o_si, 4096u), 8); stream.set_buffer(arena.shared_ref(om, bm), 9);
       stream.set_buffer(arena.shared_ref(o_act, b_act), 10); stream.set_bytes(&mp, sizeof(mp), 11);
       stream.dispatch(MTLSizeMake(1, (NI + 15u) / 16u, gz), MTLSizeMake(128, 1, 1));
     };
@@ -351,11 +360,11 @@ void verify_moe_3bucket_l16_parity(id<MTLDevice> dev) {
       stream.set_buffer(arena.shared_ref(o_sl, b_sl), 8); stream.set_bytes(&mp, sizeof(mp), 9);
       stream.dispatch(MTLSizeMake(1, (H + 31u) / 32u, gz), MTLSizeMake(128, 1, 1));
     };
-    enc_gu("oxil_q4_moe_gu_big", o_mb, 640u, 1u);
-    enc_gu("oxil_q4_moe_gu_big16", o_mb16, 256u, 2u);
+    enc_gu("oxil_q4_moe_gu_big", o_mb, 96u * 3u * 4u, 1u);
+    enc_gu("oxil_q4_moe_gu_big16", o_mb16, 36u * 3u * 4u, 2u);
     stream.barrier();
-    enc_dn("oxil_q4_moe_down_big", o_mb, 640u, 1u);
-    enc_dn("oxil_q4_moe_down_big16", o_mb16, 256u, 2u);
+    enc_dn("oxil_q4_moe_down_big", o_mb, 96u * 3u * 4u, 1u);
+    enc_dn("oxil_q4_moe_down_big16", o_mb16, 36u * 3u * 4u, 2u);
     stream.commit_and_wait();
 
     const auto* xp = static_cast<const std::uint16_t*>(arena.shared_ptr(o_x));
@@ -376,7 +385,7 @@ void verify_moe_3bucket_l16_parity(id<MTLDevice> dev) {
 
     double d_gu = 0.0, r_gu = 0.0, d_dn = 0.0, r_dn = 0.0;
     struct GC { std::uint32_t exp, start, cnt; };
-    for (auto gc : std::array<GC, 3>{{{2u, 0u, 5u}, {5u, 5u, 12u}, {0xFFFFFFFFu, 128u, 16u}}}) {
+    for (auto gc : std::array<GC, 3>{{{2u, 0u, 5u}, {5u, 5u, 12u}, {0xFFFFFFFFu, 256u, 16u}}}) {
       const bool sh = (gc.exp == 0xFFFFFFFFu);
       for (std::uint32_t m = 0; m < gc.cnt; ++m) {
         const std::uint32_t slot = gc.start + m, tk = sh ? m : si[slot * 2u];
@@ -617,7 +626,7 @@ void verify_qsa_score_blocks_l16_and_select_stress(id<MTLDevice> dev) {
 
 void verify_qgemm_uint4_unroll_and_dense_l16(id<MTLDevice> dev) {
   struct QCase { std::uint32_t m, n, k, gs; };
-  for (const auto& qc : std::vector<QCase>{{8u,2048u,2048u,64u},{12u,2048u,256u,32u},{16u,2048u,256u,128u},{16u,256u,64u,64u}}) {
+  for (const auto& qc : std::vector<QCase>{{8u,2048u,2048u,64u},{12u,2048u,256u,32u},{16u,2048u,256u,128u},{24u,2048u,256u,64u},{32u,2048u,256u,64u},{32u,256u,64u,64u}}) {
     OxilArena arena(dev, 8ULL << 20, 8ULL << 20);
     OxilCommandStream stream(false);
     SharedBump shb;
@@ -665,7 +674,7 @@ void verify_qgemm_uint4_unroll_and_dense_l16(id<MTLDevice> dev) {
       throw std::runtime_error("Coup2 QGEMM uint4 parity failed");
     }
   }
-  for (std::uint32_t m : {8u, 12u, 16u}) {
+  for (std::uint32_t m : {8u, 12u, 16u, 24u, 32u}) {
     for (std::uint32_t n : {257u, 2048u}) {
       constexpr std::uint32_t K = 256u;
       OxilArena arena(dev, 4ULL << 20, 4ULL << 20);

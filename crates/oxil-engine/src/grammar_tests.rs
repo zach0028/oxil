@@ -629,19 +629,18 @@ fn audit_regressions_large_enum_surrogates_specials_and_emitter_think_guard() ->
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut em = StreamEmitter::new(
         RequestId(1),
-        &tok,
-        &[],
+        Vec::new(),
         ReasoningEffort::High,
         &[],
-        &cancel,
-        &tx,
+        cancel,
+        tx,
     );
-    assert!(em.push_token(open_id));
-    assert!(em.push_token(think_close));
+    assert!(em.push_token(&tok, open_id));
+    assert!(em.push_token(&tok, think_close));
     for id in tok.encode_segment("{\"ok\":true}", false) {
-        assert!(em.push_token(id));
+        assert!(em.push_token(&tok, id));
     }
-    assert!(!em.push_token(eos));
+    assert!(!em.push_token(&tok, eos));
     em.flush();
     let (mut content, mut reasoning) = (String::new(), String::new());
     while let Ok(ev) = rx.try_recv() {

@@ -246,7 +246,7 @@ void encode_q4_hc_block(
     std::uint32_t total_taps,
     std::uint32_t tap_mode,
     std::uint32_t capture_slot) {
-  const bool can_fuse = (L <= 16u && HC == 4u && H == 2048u && hc.hc_lowrank == 256u
+  const bool can_fuse = (L <= 32u && HC == 4u && H == 2048u && hc.hc_lowrank == 256u
       && hc.down_proj.size() == 1 && hc.down_proj[0].kind == 1u && hc.up_proj.kind == 1u
       && hc.down_proj[0].bits > 0u && hc.up_proj.bits > 0u
       && capture_slot == 0xFFFFFFFFu);
@@ -295,8 +295,13 @@ void encode_q4_hc_block(
       return;
     }
 
-    // L = 3..16: Split-K=16 down_proj + reduce_silu + 2.3KB-SRAM 0-TG-barrier up_mix!
-    const bool is_l16 = (L > 8u);
+    // L = 3..32: Split-K=16 down_proj + reduce_silu + 2.3KB-SRAM 0-TG-barrier up_mix!
+    // Apple9/10+ uses BM=16 (2-acc); Apple7/8 stays BM=8 (1-acc + tgp.x tiling) to avoid register spill!
+    const bool bf16_hw = OxilContext::instance().caps().has_metal32_bfloat;
+    const bool is_l16 = (L > 8u) && bf16_hw;
+    const std::uint32_t hc_bm = is_l16 ? 16u : 8u;
+    const std::uint32_t m_tiles = (L + hc_bm - 1u) / hc_bm;
+    const std::uint32_t l_pad = m_tiles * hc_bm;
     Q4HcNormParams np{L, H, HC, hc.norm_groups, pending_branch ? 1u : 0u, emit_updated ? 1u : 0u, eps, capture_slot};
     stream.set_pipeline(get_q4_hc_pso("oxil_q4_hc_inject_norm", act_f16));
     stream.set_buffer(hyper_in, 0); stream.set_buffer(pending_branch ? *pending_branch : hyper_in, 1);
@@ -313,13 +318,13 @@ void encode_q4_hc_block(
     stream.set_buffer(BufRef{dp0.w_buf, dp0.w_off, 0}, 1); stream.set_buffer(BufRef{dp0.s_buf, dp0.s_off, 0}, 2);
     stream.set_buffer(BufRef{dp0.b_buf, dp0.b_off, 0}, 3); stream.set_buffer(sc.hc_parts, 4);
     stream.set_bytes(&fp, sizeof(fp), 5);
-    stream.dispatch(MTLSizeMake(1, (pr + 31u) / 32u, 16), MTLSizeMake(128, 1, 1));
+    stream.dispatch(MTLSizeMake(m_tiles, (pr + 31u) / 32u, 16), MTLSizeMake(128, 1, 1));
     stream.barrier();
 
     stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_reduce_silu_mma", act_f16, bd, gd, bu, gu, false));
     stream.set_buffer(sc.hc_parts, 0); stream.set_buffer(sc.x_mma, 1);
     stream.set_buffer(sc.x_unscale, 2); stream.set_buffer(inj_out, 3); stream.set_bytes(&fp, sizeof(fp), 4);
-    stream.dispatch(MTLSizeMake(1, is_l16 ? 16u : 8u, 1), MTLSizeMake(256, 1, 1));
+    stream.dispatch(MTLSizeMake(1, l_pad, 1), MTLSizeMake(256, 1, 1));
     stream.barrier();
 
     stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_up_mix_mma", act_f16, bd, gd, bu, gu, is_l16));
@@ -328,7 +333,7 @@ void encode_q4_hc_block(
     stream.set_buffer(BufRef{up0.b_buf, up0.b_off, 0}, 4); stream.set_buffer(sc.hc_normed, 5);
     stream.set_buffer(emit_updated ? hyper_out : hyper_in, 6); stream.set_buffer(sc.mixed_in, 7);
     stream.set_buffer(sc.taps_out, 8); stream.set_bytes(&fp, sizeof(fp), 9);
-    stream.dispatch(MTLSizeMake(1, H / 16u, 1), MTLSizeMake(64, 1, 1));
+    stream.dispatch(MTLSizeMake(m_tiles, H / 16u, 1), MTLSizeMake(64, 1, 1));
     stream.barrier();
     return;
   }
@@ -569,7 +574,7 @@ void encode_q4_moe_block(
     stream.set_bytes(&mp, sizeof(mp), 11);
     stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 12ULL, 12}, MTLSizeMake(128, 1, 1));
   }
-  if (L > 8u) {
+  if (L > 8u && bf16_hw) {
     stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_gu_big16", f16, br, gr, bs, gs));
     stream.set_buffer(bf16_hw ? sc.mixed_in : sc.x_mma, 0);
     stream.set_buffer(bf16_hw ? sc.mixed_in : sc.x_unscale, 1);
@@ -645,7 +650,7 @@ void encode_q4_moe_block(
     stream.set_bytes(&mp, sizeof(mp), 9);
     stream.dispatch_indirect(BufRef{sc.moe_indirect.mtl_buf, sc.moe_indirect.offset + 36ULL, 12}, MTLSizeMake(128, 1, 1));
   }
-  if (L > 8u) {
+  if (L > 8u && bf16_hw) {
     stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_down_big16", f16, dbr, dgr, dbs, dgs));
     stream.set_buffer(sc.moe_act, 0);
     stream.set_buffer(rt_dn_w, 1);
@@ -677,7 +682,7 @@ void encode_q4_moe_block(
     stream.barrier();
     const BufRef sh_slot_dst{
         sc.moe_slots.mtl_buf,
-        sc.moe_slots.offset + 128ULL * static_cast<std::uint64_t>(H) * 2ULL,
+        sc.moe_slots.offset + 256ULL * static_cast<std::uint64_t>(H) * 2ULL,
         static_cast<std::uint64_t>(L) * static_cast<std::uint64_t>(H) * 2ULL};
     encode_q4_linear(
         stream, arena, m.sh_down, sc.fitq_moe_sh_act, sh_slot_dst, L, sc, f16, f16, false);

@@ -1,6 +1,7 @@
 //! Darwin `phys_footprint` tracking and memory-pressure admission control.
 
 use oxil_backend::ByteBudget;
+use oxil_models::KvQuantMode;
 
 use crate::EngineError;
 
@@ -58,6 +59,21 @@ impl MemoryGuard {
     #[must_use]
     pub const fn ceiling(&self) -> ByteBudget {
         self.config.ceiling
+    }
+
+    /// Returns the soft watermark threshold in bytes (`u64::MAX` when ceiling is disabled).
+    #[must_use]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn soft_ceiling_bytes(&self) -> u64 {
+        let c = self.config.ceiling.as_bytes();
+        if c == 0 {
+            return u64::MAX;
+        }
+        ((c as f64) * self.config.soft_threshold).round().max(0.0) as u64
     }
 
     /// Returns the configured `Retry-After` hint in seconds for HTTP 503 responses.
@@ -239,6 +255,45 @@ pub fn default_hot_checkpoints(physical_bytes: u64) -> usize {
     } else {
         4
     }
+}
+
+/// Computes the default maximum continuous-batching stream concurrency scaled by unified RAM tier.
+#[must_use]
+pub fn default_max_batch_size(physical_bytes: u64) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if physical_bytes == 0 {
+        return 16;
+    }
+    if physical_bytes <= 28 * GIB {
+        4
+    } else if physical_bytes <= 40 * GIB {
+        8
+    } else if physical_bytes <= 56 * GIB {
+        12
+    } else if physical_bytes <= 80 * GIB {
+        16
+    } else if physical_bytes <= 160 * GIB {
+        24
+    } else {
+        32
+    }
+}
+
+/// Conservative GPU/RAM footprint estimate for admitting one additional continuous-batch stream
+/// (`~72 MiB` fixed 30-layer GDN/PLE recurrent state + per-token 10-layer QSA KV + indexer).
+#[must_use]
+pub fn est_stream_cache_bytes(
+    prompt_tokens: usize,
+    max_tokens: usize,
+    kv_mode: KvQuantMode,
+) -> u64 {
+    const FIXED_RECURRENT_BYTES: u64 = 72 * 1024 * 1024;
+    let bytes_per_tok: u64 = match kv_mode {
+        KvQuantMode::TurboQuant4 => 7_168,
+        KvQuantMode::Bf16 => 22_528,
+    };
+    let reserved = (prompt_tokens.saturating_add(max_tokens.min(1_024))) as u64;
+    FIXED_RECURRENT_BYTES.saturating_add(reserved.saturating_mul(bytes_per_tok))
 }
 
 #[cfg(test)]

@@ -34,6 +34,8 @@ class OxilCommandStream {
 #if OXIL_HAS_METAL32_SDK
   // Attaches a transient residency set to the active command buffer (required for dynamic buffers on Metal 4).
   void use_residency_set(id<MTLResidencySet> set) API_AVAILABLE(macos(15.0));
+  // Attaches multiple residency sets in a single API call (`count > 0`).
+  void use_residency_sets(const id<MTLResidencySet>* sets, std::size_t count) API_AVAILABLE(macos(15.0));
   // Adds stream-owned dynamic uniform rings to `set` before committing `set`.
   void add_internal_residency(id<MTLResidencySet> set) const API_AVAILABLE(macos(15.0));
   // Appends stream-owned uniform ring buffers to `out` for cached residency set tracking.
@@ -122,12 +124,46 @@ class OxilTransientResidency {
       const std::vector<id<MTLBuffer>>& stable_bufs,
       const std::vector<id<MTLBuffer>>& step_bufs,
       const char* label_prefix);
+  void clear();
 
  private:
 #if OXIL_HAS_METAL32_SDK
   id<MTLResidencySet> stable_res_ API_AVAILABLE(macos(15.0)) = nil;
   id<MTLResidencySet> step_res_ API_AVAILABLE(macos(15.0)) = nil;
   std::vector<std::pair<std::uintptr_t, std::uint64_t>> stable_sig_;
+  std::vector<std::pair<std::uintptr_t, std::uint64_t>> step_sig_;
+#endif
+};
+
+// Three-tier Metal 4 continuous-batching residency cache (`[engine_res, stream_res[id_b], step_res]`):
+// - `engine_res_` holds arena + uniform rings (rebuilt only on arena resize).
+// - `bucket_res_[stream_id & 7]` shards live streams into <= 8 residency sets so Metal 4's
+//   hard limit of 32 residency sets per command buffer is never exceeded (even at B = 32..64),
+//   while joins/exits only rebuild 1 of 8 buckets.
+// - `step_res_` holds ephemeral per-step output buffers (`ple_emb`, `logits`).
+class OxilBatchResidency {
+ public:
+  void attach(
+      OxilCommandStream& s0,
+      OxilCommandStream* s1,
+      const std::vector<id<MTLBuffer>>& engine_bufs,
+      const std::uint64_t* stream_ids,
+      const std::vector<std::vector<id<MTLBuffer>>>& per_stream_bufs,
+      const std::vector<id<MTLBuffer>>& step_bufs,
+      const char* label_prefix);
+  void clear();
+
+ private:
+#if OXIL_HAS_METAL32_SDK
+  static constexpr std::size_t kResBuckets = 8u;
+  struct StreamEntry {
+    id<MTLResidencySet> set API_AVAILABLE(macos(15.0)) = nil;
+    std::vector<std::pair<std::uintptr_t, std::uint64_t>> sig;
+  };
+  id<MTLResidencySet> engine_res_ API_AVAILABLE(macos(15.0)) = nil;
+  std::vector<std::pair<std::uintptr_t, std::uint64_t>> engine_sig_;
+  StreamEntry bucket_res_[kResBuckets];
+  id<MTLResidencySet> step_res_ API_AVAILABLE(macos(15.0)) = nil;
   std::vector<std::pair<std::uintptr_t, std::uint64_t>> step_sig_;
 #endif
 };

@@ -28,10 +28,13 @@ kernel void oxil_lm_head_argmax_stage1(
   constexpr uint BK = 64u;
   constexpr uint X_STRIDE = 72u;
   constexpr uint W_STRIDE = 72u;
+  constexpr uint BM_TILE = OXIL_L16 ? 16u : 8u;
+  const uint m_base = tgp.x * BM_TILE;
+  if (m_base >= p.M) return;
   const uint tid = sg * 32u + lane;
-  const uint m_lo = min(8u, p.M);
+  const uint m_lo = min(8u, p.M - m_base);
 #if OXIL_L16
-  const uint m_hi = (p.M > 8u) ? min(8u, p.M - 8u) : 0u;
+  const uint m_hi = (p.M > m_base + 8u) ? min(8u, p.M - (m_base + 8u)) : 0u;
   alignas(16) threadgroup OxilMmaT x_s[2 * 16 * X_STRIDE];
 #else
   alignas(16) threadgroup OxilMmaT x_s[2 * 8 * X_STRIDE];
@@ -93,31 +96,31 @@ kernel void oxil_lm_head_argmax_stage1(
         threadgroup vec<OxilMmaT, 4>* xd =
             reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(cur_xs + xr * X_STRIDE + xc4);
 #if OXIL_USE_BF16_HW
-        if (xr < p.M) {
+        if (m_base + xr < p.M) {
           const ushort4 xv = reinterpret_cast<const device ushort4*>(
-              x_raw + size_t(xr) * size_t(p.K) + size_t(k_cur + xc4))[0];
+              x_raw + size_t(m_base + xr) * size_t(p.K) + size_t(k_cur + xc4))[0];
           xd[0] = x_f16 ? bfloat4(as_type<half4>(xv)) : as_type<bfloat4>(xv);
         } else {
           xd[0] = bfloat4(0.0bf);
         }
 #else
         xd[0] = reinterpret_cast<const device half4*>(
-            x_in + size_t(xr) * size_t(p.K) + size_t(k_cur + xc4))[0];
+            x_in + size_t(m_base + xr) * size_t(p.K) + size_t(k_cur + xc4))[0];
 #endif
 #if OXIL_L16
         threadgroup vec<OxilMmaT, 4>* xd1 =
             reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(cur_xs + (8u + xr) * X_STRIDE + xc4);
 #if OXIL_USE_BF16_HW
-        if (8u + xr < p.M) {
+        if (m_base + 8u + xr < p.M) {
           const ushort4 xv1 = reinterpret_cast<const device ushort4*>(
-              x_raw + size_t(8u + xr) * size_t(p.K) + size_t(k_cur + xc4))[0];
+              x_raw + size_t(m_base + 8u + xr) * size_t(p.K) + size_t(k_cur + xc4))[0];
           xd1[0] = x_f16 ? bfloat4(as_type<half4>(xv1)) : as_type<bfloat4>(xv1);
         } else {
           xd1[0] = bfloat4(0.0bf);
         }
 #else
         xd1[0] = reinterpret_cast<const device half4*>(
-            x_in + size_t(8u + xr) * size_t(p.K) + size_t(k_cur + xc4))[0];
+            x_in + size_t(m_base + 8u + xr) * size_t(p.K) + size_t(k_cur + xc4))[0];
 #endif
 #endif
         if (ok) {
@@ -156,31 +159,31 @@ kernel void oxil_lm_head_argmax_stage1(
     threadgroup vec<OxilMmaT, 4>* xd =
         reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(cur_xs + xr * X_STRIDE + xc4);
 #if OXIL_USE_BF16_HW
-    if (xr < p.M) {
+    if (m_base + xr < p.M) {
       const ushort4 xv = reinterpret_cast<const device ushort4*>(
-          x_raw + size_t(xr) * size_t(p.K) + size_t(k_base + xc4))[0];
+          x_raw + size_t(m_base + xr) * size_t(p.K) + size_t(k_base + xc4))[0];
       xd[0] = x_f16 ? bfloat4(as_type<half4>(xv)) : as_type<bfloat4>(xv);
     } else {
       xd[0] = bfloat4(0.0bf);
     }
 #else
     xd[0] = reinterpret_cast<const device half4*>(
-        x_in + size_t(xr) * size_t(p.K) + size_t(k_base + xc4))[0];
+        x_in + size_t(m_base + xr) * size_t(p.K) + size_t(k_base + xc4))[0];
 #endif
 #if OXIL_L16
     threadgroup vec<OxilMmaT, 4>* xd1 =
         reinterpret_cast<threadgroup vec<OxilMmaT, 4>*>(cur_xs + (8u + xr) * X_STRIDE + xc4);
 #if OXIL_USE_BF16_HW
-    if (8u + xr < p.M) {
+    if (m_base + 8u + xr < p.M) {
       const ushort4 xv1 = reinterpret_cast<const device ushort4*>(
-          x_raw + size_t(8u + xr) * size_t(p.K) + size_t(k_base + xc4))[0];
+          x_raw + size_t(m_base + 8u + xr) * size_t(p.K) + size_t(k_base + xc4))[0];
       xd1[0] = x_f16 ? bfloat4(as_type<half4>(xv1)) : as_type<bfloat4>(xv1);
     } else {
       xd1[0] = bfloat4(0.0bf);
     }
 #else
     xd1[0] = reinterpret_cast<const device half4*>(
-        x_in + size_t(8u + xr) * size_t(p.K) + size_t(k_base + xc4))[0];
+        x_in + size_t(m_base + 8u + xr) * size_t(p.K) + size_t(k_base + xc4))[0];
 #endif
 #endif
     if (ok) {
@@ -222,10 +225,11 @@ kernel void oxil_lm_head_argmax_stage1(
   for (uint it = 0u; it < 2u; ++it) {
     const uint tok = sg + it * 4u;
     if (tok < m_lo) {
+      const uint gtok0 = m_base + tok;
 #if OXIL_USE_BF16_HW
       float v = (col < p.N) ? out_s[tok * 32u + lane] : -FLT_MAX;
 #else
-      float v = (col < p.N) ? (out_s[tok * 32u + lane] * x_unscale[tok]) : -FLT_MAX;
+      float v = (col < p.N) ? (out_s[tok * 32u + lane] * x_unscale[gtok0]) : -FLT_MAX;
 #endif
       uint id = (col < p.N) ? col : 0xFFFFFFFFu;
       for (ushort d = 16; d >= 1; d >>= 1) {
@@ -234,13 +238,13 @@ kernel void oxil_lm_head_argmax_stage1(
         if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
       }
       if (lane == 0u) {
-        tile_vals[size_t(tok) * size_t(n_tiles) + size_t(tgp.y)] = v;
-        tile_ids[size_t(tok) * size_t(n_tiles) + size_t(tgp.y)] = id;
+        tile_vals[size_t(gtok0) * size_t(n_tiles) + size_t(tgp.y)] = v;
+        tile_ids[size_t(gtok0) * size_t(n_tiles) + size_t(tgp.y)] = id;
       }
     }
 #if OXIL_L16
     if (tok < m_hi) {
-      const uint gtok = 8u + tok;
+      const uint gtok = m_base + 8u + tok;
 #if OXIL_USE_BF16_HW
       float v = (col < p.N) ? out_s[256u + tok * 32u + lane] : -FLT_MAX;
 #else

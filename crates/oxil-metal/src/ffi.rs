@@ -372,6 +372,23 @@ pub(crate) mod raw {
         fn oxil_metal_qwen4_sync() -> Result<()>;
 
         #[allow(clippy::too_many_arguments)]
+        fn oxil_metal_qwen4_forward_batch_step(
+            plan: &Qwen4PlanDesc,
+            stream_ids: &[u64],
+            caches_flat: &[Qwen4LayerCacheDesc],
+            tok_ids: &[u32],
+            ple_emb_buf: u64,
+            ple_emb_off: u64,
+            ple_emb_is_f16: bool,
+            logits_out_buf: u64,
+            logits_out_off: u64,
+            compute_argmax: bool,
+            prefer_metal4: bool,
+        ) -> Result<Qwen4StepOut>;
+
+        fn oxil_metal_qwen4_clear_batch_residency();
+
+        #[allow(clippy::too_many_arguments)]
         fn oxil_metal_qgemm_raw(
             x_buf: u64,
             x_off: u64,

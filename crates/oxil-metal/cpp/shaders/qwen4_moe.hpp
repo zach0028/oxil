@@ -37,7 +37,7 @@ kernel void oxil_q4_moe_gu_small(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   const uint u = tgp.z;
-  if (u >= meta_small[128u * 3u]) return;
+  if (u >= meta_small[257u * 3u]) return;
   const uint expert = meta_small[u * 3u + 0u];
   const uint start = meta_small[u * 3u + 1u];
   const uint count = meta_small[u * 3u + 2u];
@@ -46,8 +46,8 @@ kernel void oxil_q4_moe_gu_small(
   const size_t e_row = is_shared ? 0u : (size_t(expert) * size_t(2u * p.NI));
   const device uint8_t* w_base = is_shared ? sh_w : rt_w;
   const device ushort* s_base = is_shared ? sh_s : rt_s, *b_base = is_shared ? sh_b : rt_b;
-  const uint tok0 = is_shared ? 0u : slot_info[start * 2u];
-  const uint tok1 = is_shared ? 1u : ((count == 2u) ? slot_info[(start + 1u) * 2u] : tok0);
+  const uint tok0 = is_shared ? (start - 256u) : slot_info[start * 2u];
+  const uint tok1 = (count == 2u) ? (is_shared ? (start - 256u + 1u) : slot_info[(start + 1u) * 2u]) : tok0;
   const device OxilActT* x0 = x + size_t(tok0) * size_t(p.H), *x1 = x + size_t(tok1) * size_t(p.H);
 
   // Dual-row (gate+up paired!) quarter-SIMD across ALL 2/3/4/6/8-bit: 8 rows/TG, 2x X reuse, 0 stack!
@@ -245,7 +245,7 @@ kernel void oxil_q4_moe_gu_big(
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint BK = 64u, X_STRIDE = 72u, W_STRIDE = 72u;
   const uint u = tgp.z;
-  if (u >= meta_big[47u * 3u]) return;
+  if (u >= meta_big[95u * 3u]) return;
   const uint expert = meta_big[u * 3u + 0u];
   const bool is_shared = (expert == 0xFFFFFFFFu);
   const uint start = meta_big[u * 3u + 1u];
@@ -256,7 +256,7 @@ kernel void oxil_q4_moe_gu_big(
   alignas(16) threadgroup OxilQ4MmaT x_s[2 * 8 * X_STRIDE];
   alignas(16) threadgroup OxilQ4MmaT w_s[4 * 8 * W_STRIDE];
   threadgroup uint tg_toks[8];
-  if (tid < metal::min(count, 8u)) tg_toks[tid] = is_shared ? ((start - 128u) + tid) : slot_info[(start + tid) * 2u];
+  if (tid < metal::min(count, 8u)) tg_toks[tid] = is_shared ? ((start - 256u) + tid) : slot_info[(start + tid) * 2u];
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   threadgroup OxilQ4MmaT* my_ws = w_s + sg * (8u * W_STRIDE);
@@ -377,8 +377,8 @@ kernel void oxil_q4_moe_down_combine_l1(
   if (r0 >= p.H || sg > p.TOPK) return;
   const bool is_shared = (sg == p.TOPK);
   const bool wf16 = (is_shared ? p.sh_f16 : p.rt_f16) != 0u;
-  const uint s_idx = is_shared ? 128u : slot_info[256u + sg];
-  const uint expert = is_shared ? 0u : slot_info[384u + sg];
+  const uint s_idx = is_shared ? 256u : slot_info[512u + sg];
+  const uint expert = is_shared ? 0u : slot_info[768u + sg];
   const device OxilActT* a0 = act + size_t(s_idx) * size_t(p.NI);
   const size_t e_row = is_shared ? 0u : (size_t(expert) * size_t(p.H));
   const device uint8_t* w_base = is_shared ? sh_w : rt_w;
@@ -524,7 +524,7 @@ kernel void oxil_q4_moe_down_small(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   const uint u = tgp.z;
-  if (u >= meta_small[128u * 3u]) return;
+  if (u >= meta_small[257u * 3u]) return;
   const uint expert = meta_small[u * 3u + 0u];
   const uint start = meta_small[u * 3u + 1u];
   const uint count = meta_small[u * 3u + 2u];

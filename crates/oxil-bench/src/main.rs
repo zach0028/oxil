@@ -1,5 +1,6 @@
 //! CLI benchmark runner for `oxil`.
 
+mod batch_bench;
 mod dflash_compare;
 mod hypic_bench;
 mod metrics;
@@ -10,6 +11,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use batch_bench::{BatchBenchOpts, run_batch_bench};
 use clap::{Parser, Subcommand};
 use hypic_bench::{HypicBenchOpts, run_hypic_bench};
 use metrics::{LatencySummary, QualityGate, SmokeBenchReport};
@@ -150,6 +152,45 @@ enum Command {
         #[arg(long, default_value_t = false)]
         skip_exact_cold: bool,
     },
+    /// Benchmarks continuous multi-stream batching throughput across concurrency tiers (`1,4,8,16,32`).
+    Batch {
+        /// Path to the local `qwen4_moe` checkpoint directory.
+        #[arg(long)]
+        model_dir: PathBuf,
+        /// Optional `DFlash2` companion draft checkpoint directory (active on `B == 1` & demotion).
+        #[arg(long)]
+        dflash_dir: Option<PathBuf>,
+        /// Comma-separated concurrency levels to benchmark (e.g. `1,4,8,16`).
+        #[arg(long, default_value = "1,4,8,16")]
+        concurrency: String,
+        /// Approximate prompt tokens per stream.
+        #[arg(long, default_value_t = 128)]
+        prompt_tokens: usize,
+        /// Maximum completion tokens per stream.
+        #[arg(long, default_value_t = 128)]
+        gen_tokens: usize,
+        /// Live KV cache quantization mode (`tq4` or `bf16`).
+        #[arg(long, default_value = "tq4")]
+        kv_quant: String,
+        /// PLE n-gram table storage (`auto`, `ram`, or `mmap`).
+        #[arg(long, default_value = "auto")]
+        ple_offload: String,
+        /// Sampling temperature (`0.0` = greedy).
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        /// Share a common `prompt_tokens`-token system prefix across all concurrent streams (swarm mode).
+        #[arg(long, default_value_t = false)]
+        shared_prefix: bool,
+        /// Explicit `--max-batch-size` override (`0` = max requested concurrency).
+        #[arg(long, default_value_t = 0)]
+        max_batch_size: usize,
+        /// Disable bundled `Lightning MTP` head.
+        #[arg(long, default_value_t = false)]
+        no_mtp: bool,
+        /// Skip initial untimed solo warmup pass.
+        #[arg(long, default_value_t = false)]
+        no_warmup: bool,
+    },
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -258,6 +299,47 @@ fn main() -> Result<(), Box<dyn Error>> {
                     skip_exact_cold,
                 },
             )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Some(Command::Batch {
+            model_dir,
+            dflash_dir,
+            concurrency,
+            prompt_tokens,
+            gen_tokens,
+            kv_quant,
+            ple_offload,
+            temperature,
+            shared_prefix,
+            max_batch_size,
+            no_mtp,
+            no_warmup,
+        }) => {
+            let kv_mode = parse_kv_mode(&kv_quant)?;
+            let ple_mode = PleOffloadMode::from_label(&ple_offload).ok_or_else(|| {
+                format!(
+                    "unsupported --ple-offload '{ple_offload}' (expected 'auto', 'ram', or 'mmap')"
+                )
+            })?;
+            let concurrencies: Vec<usize> = concurrency
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().parse::<usize>())
+                .collect::<Result<Vec<_>, _>>()?;
+            let report = run_batch_bench(&BatchBenchOpts {
+                model_dir,
+                dflash_dir,
+                concurrencies,
+                prompt_tokens,
+                gen_tokens,
+                kv_mode,
+                ple_offload: ple_mode,
+                temperature,
+                shared_prefix,
+                max_batch_size,
+                no_mtp,
+                warmup: !no_warmup,
+            })?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         None => run_smoke(cli.dim, cli.iters)?,
