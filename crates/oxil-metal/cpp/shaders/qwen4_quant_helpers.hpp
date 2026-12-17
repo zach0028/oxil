@@ -41,6 +41,16 @@ inline float4 q4_tg_ld4(const threadgroup OxilActT* p) {
   return float4(act_ld(p[0]), act_ld(p[1]), act_ld(p[2]), act_ld(p[3]));
 }
 
+inline float4 q4_w16_ld4(const device uint8_t* p, bool wf16) {
+  const ushort4 u = ((const device ushort4*)p)[0];
+  if (wf16) return float4(as_type<half4>(u));
+#if OXIL_Q4_BF16_MMA
+  return float4(as_type<bfloat4>(u));
+#else
+  return as_type<float4>(uint4(u) << 16u);
+#endif
+}
+
 template <int BITS>
 inline float q4_pack_xt16(float4 v0, float4 v1, float4 v2, float4 v3, thread float* xt) {
   const float4 sv = v0 + v1 + v2 + v3;
@@ -84,7 +94,14 @@ inline float q4_load_tg_xt16(const threadgroup OxilActT* p, thread float* xt) {
 }
 
 template <int BITS>
-inline float q4_qdot16(const device uint8_t* p, const thread float* xt, float sc, float bi, float sx) {
+inline float q4_qdot16(
+    const device uint8_t* p, const thread float* xt, float sc, float bi, float sx, bool wf16 = false) {
+  if constexpr (BITS == 0) {
+    return (dot(float4(xt[0], xt[1], xt[2], xt[3]), q4_w16_ld4(p, wf16))
+          + dot(float4(xt[4], xt[5], xt[6], xt[7]), q4_w16_ld4(p + 8u, wf16)))
+         + (dot(float4(xt[8], xt[9], xt[10], xt[11]), q4_w16_ld4(p + 16u, wf16))
+          + dot(float4(xt[12], xt[13], xt[14], xt[15]), q4_w16_ld4(p + 24u, wf16)));
+  }
   if (BITS == 4) {
     const uint2 wv = ((const device uint2*)p)[0];
     const uint32_t wl = wv.x, wh = wv.y;
@@ -158,7 +175,24 @@ inline float q4_qdot16(const device uint8_t* p, const thread float* xt, float sc
 
 template <int BITS>
 inline void q4_dequant16_sram(
-    const device uint8_t* p, float sf_raw, float bf_raw, threadgroup vec<OxilQ4MmaT, 4>* dst) {
+    const device uint8_t* p, float sf_raw, float bf_raw, threadgroup vec<OxilQ4MmaT, 4>* dst,
+    bool wf16 = false) {
+  if constexpr (BITS == 0) {
+    const device ushort4* wp = (const device ushort4*)p;
+#if OXIL_Q4_BF16_MMA
+#pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+      dst[j] = wf16 ? bfloat4(as_type<half4>(wp[j])) : as_type<bfloat4>(wp[j]);
+    }
+#else
+#pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+      const float4 fv = wf16 ? float4(as_type<half4>(wp[j])) : as_type<float4>(uint4(wp[j]) << 16u);
+      dst[j] = half4(fv * 64.0f);
+    }
+#endif
+    return;
+  }
 #if !OXIL_Q4_BF16_MMA
   const half sc = half(sf_raw * 64.0f);
   const half bi = half(bf_raw * 64.0f);

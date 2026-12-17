@@ -153,6 +153,12 @@ bool oxil_metal_qwen4_selftest() {
           if (!get_q4_moe_pso("oxil_q4_moe_down_big16", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_moe_pso("oxil_q4_moe_down_combine_l1", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_moe_pso("oxil_q4_moe_combine", f16, 4u, 64u, 4u, 64u)) return false;
+          if (!get_q4_moe_pso("oxil_q4_moe_gu_small", f16, 0u, 64u, 4u, 64u)) return false;
+          if (!get_q4_moe_pso("oxil_q4_moe_gu_big", f16, 0u, 64u, 4u, 64u)) return false;
+          if (!get_q4_moe_pso("oxil_q4_moe_gu_big16", f16, 0u, 64u, 4u, 64u)) return false;
+          if (!get_q4_moe_pso("oxil_q4_moe_down_small", f16, 0u, 64u, 4u, 64u)) return false;
+          if (!get_q4_moe_pso("oxil_q4_moe_down_big", f16, 0u, 64u, 4u, 64u)) return false;
+          if (!get_q4_moe_pso("oxil_q4_moe_down_big16", f16, 0u, 64u, 4u, 64u)) return false;
         }
         if (!oxil_metal_fitq_selftest()) return false;
         OxilContext::instance().flush_binary_archive();
@@ -306,7 +312,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     std::uint32_t max_ni = 512u, max_sh_ni = 512u, max_topk = 8u;
     std::uint32_t max_nq = 16u, max_hd = 256u, max_k = HC * H;
     std::uint32_t n_gdn = 0u;
-    bool has_fitq = false, has_fitq_moe = false;
+    bool has_fitq = false, has_fitq_moe = false, has_sep_shared = false;
     std::uint64_t max_fitq_partial = 0ULL;
     auto scan_lin = [&](const DFlashLinearDesc& l) {
       max_k = std::max(max_k, l.in_features);
@@ -354,8 +360,9 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
           max_k = std::max(max_k, parts_out(ly.ple.kv_proj));
         }
       }
+      const std::uint32_t sh_ni = ly.moe.sh_gate_up.out_features / 2u;
       max_ni = std::max(max_ni, ly.moe.intermediate_size);
-      max_sh_ni = std::max(max_sh_ni, ly.moe.sh_gate_up.out_features / 2u);
+      max_sh_ni = std::max(max_sh_ni, sh_ni);
       max_topk = std::max(max_topk, ly.moe.top_k);
       scan_lin(ly.moe.router);
       if (!ly.moe.has_packed_sg) scan_lin(ly.moe.sh_gate);
@@ -364,6 +371,11 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       if (ly.moe.rt_gate_up.kind == 2u || ly.moe.rt_down.kind == 2u) {
         has_fitq = true;
         has_fitq_moe = true;
+      } else if (ly.moe.rt_gate_up.kind != 1u || ly.moe.rt_down.kind != 1u ||
+                 ly.moe.sh_gate_up.kind != 1u || ly.moe.sh_down.kind != 1u ||
+                 ly.moe.sh_gate_up.bits == 0u || ly.moe.sh_down.bits == 0u ||
+                 sh_ni != ly.moe.intermediate_size) {
+        has_sep_shared = true;
       }
       if (ly.is_full_attn) {
         if (ly.qsa.idx_heads > 8u || ly.qsa.idx_dim != 128u || ly.qsa.compress_ratio != 4u ||
@@ -415,7 +427,9 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     const std::uint64_t fitq_moe_bytes = has_fitq_moe
         ? (max_p * max_ni * 2ULL + max_p * H * 4ULL
            + static_cast<std::uint64_t>(L) * (3ULL * max_sh_ni + H) * 2ULL + 65536ULL)
-        : 0ULL;
+        : (has_sep_shared
+               ? (static_cast<std::uint64_t>(L) * 3ULL * max_sh_ni * 2ULL + 4096ULL)
+               : 0ULL);
     const std::uint64_t lm_tile_bytes =
         static_cast<std::uint64_t>(L) * static_cast<std::uint64_t>((V + 15u) / 16u) * 8ULL;
     const std::uint64_t priv_need =
@@ -496,6 +510,9 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       sc.fitq_moe_sh_act = arena.alloc_scratch(static_cast<std::uint64_t>(L) * max_sh_ni * 2ULL);
       sc.fitq_moe_sh_out = arena.alloc_scratch(static_cast<std::uint64_t>(L) * H * 2ULL);
       sc.fitq_moe_sh_gate = arena.alloc_scratch(static_cast<std::uint64_t>(L) * 4ULL);
+    } else if (has_sep_shared) {
+      sc.fitq_moe_sh_gu = arena.alloc_scratch(static_cast<std::uint64_t>(L) * 2ULL * max_sh_ni * 2ULL);
+      sc.fitq_moe_sh_act = arena.alloc_scratch(static_cast<std::uint64_t>(L) * max_sh_ni * 2ULL);
     }
 
     rt.snap.gen = 0ULL;

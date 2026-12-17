@@ -150,6 +150,15 @@ void verify_coup2_apple9_apple10_compile(id<MTLDevice> dev) {
           {"oxil_q4_moe_route_pack_256", "oxil_q4_moe_gu_big", "oxil_q4_moe_down_big",
            "oxil_q4_moe_gu_big16", "oxil_q4_moe_down_big16"});
     }
+    for (bool bf16_hw : {false, true}) {
+      compile_and_check_fns(
+          dev, build_qwen4_moe_source(bf16_hw, f16, 0, 64, 4, 64),
+          bf16_hw ? "moe_dense_a9" : "moe_dense_a7", bf16_hw ? 32u : 31u,
+          {"oxil_q4_moe_route_pack_256", "oxil_q4_moe_route_pack",
+           "oxil_q4_moe_gu_small", "oxil_q4_moe_gu_big", "oxil_q4_moe_gu_big16",
+           "oxil_q4_moe_down_combine_l1", "oxil_q4_moe_down_small",
+           "oxil_q4_moe_down_big", "oxil_q4_moe_down_big16", "oxil_q4_moe_combine"});
+    }
     compile_and_check_fns(
         dev, build_qwen4_gdn_source(true, f16), "gdn_v019_a9", 32u,
         {"oxil_q4_gdn_prep_d128", "oxil_q4_gdn_verify_l8", "oxil_q4_gdn_verify_l16_lin",

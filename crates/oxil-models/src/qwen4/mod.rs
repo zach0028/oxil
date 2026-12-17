@@ -585,3 +585,7 @@ mod oracle_tests;
 #[cfg(test)]
 #[path = "direct_verify_tests.rs"]
 mod direct_verify_tests;
+
+#[cfg(test)]
+#[path = "direct_dense_moe_tests.rs"]
+mod direct_dense_moe_tests;

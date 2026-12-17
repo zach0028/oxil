@@ -30,7 +30,7 @@ struct Q4MoeParams {
   uint norm_topk_prob;
   uint gu_q4_fast;
   uint dn_q4_fast;
-  uint pad2;
+  uint skip_shared;
 };
 
 inline OxilActT q4_moe_swiglu_val(float g_s, float u_s) {
@@ -169,12 +169,14 @@ kernel void oxil_q4_moe_route_pack_256(
   }
   if (tid == 0u) {
     uint u_s = 0u, u_b = 0u, u_b16 = 0u, s = 0u;
-    if (p.L <= 2u) {
-      meta_small[0] = 0xFFFFFFFFu; meta_small[1] = 128u; meta_small[2] = p.L; u_s = 1u;
-    } else if (p.L <= 8u) {
-      meta_big[0] = 0xFFFFFFFFu; meta_big[1] = 128u; meta_big[2] = p.L; u_b = 1u;
-    } else {
-      meta_big16[0] = 0xFFFFFFFFu; meta_big16[1] = 128u; meta_big16[2] = p.L; u_b16 = 1u;
+    if (p.skip_shared == 0u) {
+      if (p.L <= 2u) {
+        meta_small[0] = 0xFFFFFFFFu; meta_small[1] = 128u; meta_small[2] = p.L; u_s = 1u;
+      } else if (p.L <= 8u) {
+        meta_big[0] = 0xFFFFFFFFu; meta_big[1] = 128u; meta_big[2] = p.L; u_b = 1u;
+      } else {
+        meta_big16[0] = 0xFFFFFFFFu; meta_big16[1] = 128u; meta_big16[2] = p.L; u_b16 = 1u;
+      }
     }
     while (s < total) {
       const uint e = sorted_exp[s];
@@ -314,12 +316,14 @@ kernel void oxil_q4_moe_route_pack(
   }
   if (tid == 0u) {
     uint u_s = 0u, u_b = 0u, u_b16 = 0u, s = 0u;
-    if (p.L <= 2u) {
-      meta_small[0] = 0xFFFFFFFFu; meta_small[1] = 128u; meta_small[2] = p.L; u_s = 1u;
-    } else if (p.L <= 8u) {
-      meta_big[0] = 0xFFFFFFFFu; meta_big[1] = 128u; meta_big[2] = p.L; u_b = 1u;
-    } else {
-      meta_big16[0] = 0xFFFFFFFFu; meta_big16[1] = 128u; meta_big16[2] = p.L; u_b16 = 1u;
+    if (p.skip_shared == 0u) {
+      if (p.L <= 2u) {
+        meta_small[0] = 0xFFFFFFFFu; meta_small[1] = 128u; meta_small[2] = p.L; u_s = 1u;
+      } else if (p.L <= 8u) {
+        meta_big[0] = 0xFFFFFFFFu; meta_big[1] = 128u; meta_big[2] = p.L; u_b = 1u;
+      } else {
+        meta_big16[0] = 0xFFFFFFFFu; meta_big16[1] = 128u; meta_big16[2] = p.L; u_b16 = 1u;
+      }
     }
     while (s < total) {
       const uint e = sorted_exp[s];
@@ -434,11 +438,16 @@ kernel void oxil_q4_moe_down_big(
             sh_w + row * rb + size_t(k0) * size_t(OXIL_BITS_S) / 8u,
             w16_ld(sh_s[row * ng + size_t(g)], wf16), w16_ld(sh_b[row * ng + size_t(g)], wf16), wd);
       } else {
+#if OXIL_BITS_R == 0
+        q4_dequant16_sram<0>(
+            rt_w + (row * size_t(p.NI) + size_t(k0)) * 2u, 0.0f, 0.0f, wd, wf16);
+#else
         const size_t rb = size_t(p.NI) * size_t(OXIL_BITS_R) / 8u, ng = size_t(p.NI / uint(OXIL_GS_R));
         const uint g = k0 / uint(OXIL_GS_R);
         q4_dequant16_sram<OXIL_BITS_R>(
             rt_w + row * rb + size_t(k0) * size_t(OXIL_BITS_R) / 8u,
             w16_ld(rt_s[row * ng + size_t(g)], wf16), w16_ld(rt_b[row * ng + size_t(g)], wf16), wd);
+#endif
       }
     } else {
       wd[0] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f)); wd[1] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f));

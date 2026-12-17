@@ -92,12 +92,18 @@ kernel void oxil_q4_moe_gu_big16(
             w16_ld(sh_s[row_in_mat * ng + size_t(g)], wf16),
             w16_ld(sh_b[row_in_mat * ng + size_t(g)], wf16), wd);
       } else {
+#if OXIL_BITS_R == 0
+        q4_dequant16_sram<0>(
+            rt_w + (row_in_mat * size_t(p.H) + size_t(k_base + wc16 * 16u)) * 2u,
+            0.0f, 0.0f, wd, wf16);
+#else
         const size_t rb = size_t(p.H) * size_t(OXIL_BITS_R) / 8u, ng = size_t(p.H / uint(OXIL_GS_R));
         const uint g = (k_base + wc16 * 16u) / uint(OXIL_GS_R);
         q4_dequant16_sram<OXIL_BITS_R>(
             rt_w + row_in_mat * rb + size_t(k_base + wc16 * 16u) * size_t(OXIL_BITS_R) / 8u,
             w16_ld(rt_s[row_in_mat * ng + size_t(g)], wf16),
             w16_ld(rt_b[row_in_mat * ng + size_t(g)], wf16), wd);
+#endif
       }
     } else {
       wd[0] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f)); wd[1] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f));
@@ -231,11 +237,16 @@ kernel void oxil_q4_moe_down_big16(
             sh_w + row * rb + size_t(k0) * size_t(OXIL_BITS_S) / 8u,
             w16_ld(sh_s[row * ng + size_t(g)], wf16), w16_ld(sh_b[row * ng + size_t(g)], wf16), wd);
       } else {
+#if OXIL_BITS_R == 0
+        q4_dequant16_sram<0>(
+            rt_w + (row * size_t(p.NI) + size_t(k0)) * 2u, 0.0f, 0.0f, wd, wf16);
+#else
         const size_t rb = size_t(p.NI) * size_t(OXIL_BITS_R) / 8u, ng = size_t(p.NI / uint(OXIL_GS_R));
         const uint g = k0 / uint(OXIL_GS_R);
         q4_dequant16_sram<OXIL_BITS_R>(
             rt_w + row * rb + size_t(k0) * size_t(OXIL_BITS_R) / 8u,
             w16_ld(rt_s[row * ng + size_t(g)], wf16), w16_ld(rt_b[row * ng + size_t(g)], wf16), wd);
+#endif
       }
     } else {
       wd[0] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f)); wd[1] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f));

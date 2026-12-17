@@ -125,24 +125,6 @@ id<MTLComputePipelineState> get_fitq_qmv_pso(
   return pso;
 }
 
-id<MTLComputePipelineState> get_fitq_aux_pso(const char* fn, bool out_is_f16) {
-  const std::uint64_t h = hash_fitq_tag(fn, out_is_f16 ? 0x731ULL : 0x730ULL);
-  thread_local std::unordered_map<std::uint64_t, id<MTLComputePipelineState>> tl_cache;
-  auto it = tl_cache.find(h);
-  if (it != tl_cache.end()) return it->second;
-  auto& ctx = OxilContext::instance();
-  const bool bf16 = ctx.caps().has_metal32_bfloat;
-  const std::uint32_t lv = bf16 ? 32u : 31u;
-  const std::string key = std::string("q4faux_") + fn + (out_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
-  id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
-  if (!pso) {
-    std::string src = build_qwen4_fitq_aux_source(bf16, out_is_f16);
-    pso = ctx.get_pipeline(key, src.c_str(), fn, lv);
-  }
-  tl_cache.emplace(h, pso);
-  return pso;
-}
-
 id<MTLComputePipelineState> get_fitq_moe_route_pso(const char* fn, bool act_is_f16) {
   const std::uint64_t h = hash_fitq_tag(fn, act_is_f16 ? 0x741ULL : 0x740ULL);
   thread_local std::unordered_map<std::uint64_t, id<MTLComputePipelineState>> tl_cache;
@@ -216,6 +198,24 @@ void validate_fitq_dims(
 }
 
 }  // namespace
+
+id<MTLComputePipelineState> get_fitq_aux_pso(const char* fn, bool out_is_f16) {
+  const std::uint64_t h = hash_fitq_tag(fn, out_is_f16 ? 0x731ULL : 0x730ULL);
+  thread_local std::unordered_map<std::uint64_t, id<MTLComputePipelineState>> tl_cache;
+  auto it = tl_cache.find(h);
+  if (it != tl_cache.end()) return it->second;
+  auto& ctx = OxilContext::instance();
+  const bool bf16 = ctx.caps().has_metal32_bfloat;
+  const std::uint32_t lv = bf16 ? 32u : 31u;
+  const std::string key = std::string("q4faux_") + fn + (out_is_f16 ? "_f16" : (bf16 ? "_bf9" : "_bf7"));
+  id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
+  if (!pso) {
+    std::string src = build_qwen4_fitq_aux_source(bf16, out_is_f16);
+    pso = ctx.get_pipeline(key, src.c_str(), fn, lv);
+  }
+  tl_cache.emplace(h, pso);
+  return pso;
+}
 
 std::uint32_t fitq_trellis_split_k(std::uint32_t n_rows, std::uint32_t k_cols) {
   const std::uint32_t n_tr = n_rows / 16u;

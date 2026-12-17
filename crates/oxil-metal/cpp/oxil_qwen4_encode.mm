@@ -97,7 +97,7 @@ struct Q4MoeParams {
   std::uint32_t norm_topk_prob;
   std::uint32_t gu_q4_fast;
   std::uint32_t dn_q4_fast;
-  std::uint32_t pad2;
+  std::uint32_t skip_shared;
 };
 
 }  // namespace
@@ -495,17 +495,33 @@ void encode_q4_moe_block(
   }
   stream.barrier();
 
+  const std::uint32_t sh_ni = m.sh_gate_up.out_features / 2u;
+  const bool separate_shared =
+      (m.rt_gate_up.kind != 1u || m.rt_down.kind != 1u) ||
+      (m.sh_gate_up.kind != 1u || m.sh_down.kind != 1u) ||
+      (m.sh_gate_up.bits == 0u || m.sh_down.bits == 0u) ||
+      (sh_ni != m.intermediate_size);
   const std::uint32_t br = m.rt_gate_up.bits, gr = m.rt_gate_up.group_size;
-  const std::uint32_t bs = m.sh_gate_up.bits, gs = m.sh_gate_up.group_size;
+  const std::uint32_t bs = separate_shared ? 4u : m.sh_gate_up.bits;
+  const std::uint32_t gs = separate_shared ? 64u : m.sh_gate_up.group_size;
   const std::uint32_t dbr = m.rt_down.bits, dgr = m.rt_down.group_size;
-  const std::uint32_t dbs = m.sh_down.bits, dgs = m.sh_down.group_size;
-  auto fast_bits = [](std::uint32_t b) noexcept { return b == 2u || b == 3u || b == 4u || b == 6u || b == 8u; };
+  const std::uint32_t dbs = separate_shared ? 4u : m.sh_down.bits;
+  const std::uint32_t dgs = separate_shared ? 64u : m.sh_down.group_size;
+  auto fast_bits = [](std::uint32_t b) noexcept {
+    return b == 0u || b == 2u || b == 3u || b == 4u || b == 6u || b == 8u;
+  };
   const std::uint32_t gu_q4 = (fast_bits(br) && fast_bits(bs) && (H & 255u) == 0u) ? 1u : 0u;
   const std::uint32_t dn_q4 = (fast_bits(dbr) && fast_bits(dbs) && (m.intermediate_size & 511u) == 0u) ? 1u : 0u;
   Q4MoeParams mp{
       L, H, m.intermediate_size, m.num_experts, m.top_k, m.has_packed_sg ? 1u : 0u,
       m.rt_gate_up.is_f16 ? 1u : 0u, m.sh_gate_up.is_f16 ? 1u : 0u,
-      m.norm_topk_prob ? 1u : 0u, gu_q4, dn_q4, 0u};
+      m.norm_topk_prob ? 1u : 0u, gu_q4, dn_q4, separate_shared ? 1u : 0u};
+  const BufRef rt_gu_w{m.rt_gate_up.w_buf, m.rt_gate_up.w_off, 0};
+  const BufRef rt_gu_s = (br > 0u) ? BufRef{m.rt_gate_up.s_buf, m.rt_gate_up.s_off, 0} : rt_gu_w;
+  const BufRef rt_gu_b = (br > 0u) ? BufRef{m.rt_gate_up.b_buf, m.rt_gate_up.b_off, 0} : rt_gu_w;
+  const BufRef sh_gu_w = separate_shared ? rt_gu_w : BufRef{m.sh_gate_up.w_buf, m.sh_gate_up.w_off, 0};
+  const BufRef sh_gu_s = separate_shared ? rt_gu_w : BufRef{m.sh_gate_up.s_buf, m.sh_gate_up.s_off, 0};
+  const BufRef sh_gu_b = separate_shared ? rt_gu_w : BufRef{m.sh_gate_up.b_buf, m.sh_gate_up.b_off, 0};
   const char* route_fn = (m.num_experts <= 256u) ? "oxil_q4_moe_route_pack_256" : "oxil_q4_moe_route_pack";
   stream.set_pipeline(get_q4_moe_pso(route_fn, f16, br, gr, bs, gs));
   stream.set_buffer(sc.moe_rlogits, 0);
@@ -524,12 +540,12 @@ void encode_q4_moe_block(
 
   stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_gu_small", f16, br, gr, bs, gs));
   stream.set_buffer(sc.mixed_in, 0);
-  stream.set_buffer(BufRef{m.rt_gate_up.w_buf, m.rt_gate_up.w_off, 0}, 1);
-  stream.set_buffer(BufRef{m.rt_gate_up.s_buf, m.rt_gate_up.s_off, 0}, 2);
-  stream.set_buffer(BufRef{m.rt_gate_up.b_buf, m.rt_gate_up.b_off, 0}, 3);
-  stream.set_buffer(BufRef{m.sh_gate_up.w_buf, m.sh_gate_up.w_off, 0}, 4);
-  stream.set_buffer(BufRef{m.sh_gate_up.s_buf, m.sh_gate_up.s_off, 0}, 5);
-  stream.set_buffer(BufRef{m.sh_gate_up.b_buf, m.sh_gate_up.b_off, 0}, 6);
+  stream.set_buffer(rt_gu_w, 1);
+  stream.set_buffer(rt_gu_s, 2);
+  stream.set_buffer(rt_gu_b, 3);
+  stream.set_buffer(sh_gu_w, 4);
+  stream.set_buffer(sh_gu_s, 5);
+  stream.set_buffer(sh_gu_b, 6);
   stream.set_buffer(sc.moe_slot_info, 7);
   stream.set_buffer(sc.moe_meta_s, 8);
   stream.set_buffer(sc.moe_act, 9);
@@ -541,12 +557,12 @@ void encode_q4_moe_block(
     stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_gu_big", f16, br, gr, bs, gs));
     stream.set_buffer(bf16_hw ? sc.mixed_in : sc.x_mma, 0);
     stream.set_buffer(bf16_hw ? sc.mixed_in : sc.x_unscale, 1);
-    stream.set_buffer(BufRef{m.rt_gate_up.w_buf, m.rt_gate_up.w_off, 0}, 2);
-    stream.set_buffer(BufRef{m.rt_gate_up.s_buf, m.rt_gate_up.s_off, 0}, 3);
-    stream.set_buffer(BufRef{m.rt_gate_up.b_buf, m.rt_gate_up.b_off, 0}, 4);
-    stream.set_buffer(BufRef{m.sh_gate_up.w_buf, m.sh_gate_up.w_off, 0}, 5);
-    stream.set_buffer(BufRef{m.sh_gate_up.s_buf, m.sh_gate_up.s_off, 0}, 6);
-    stream.set_buffer(BufRef{m.sh_gate_up.b_buf, m.sh_gate_up.b_off, 0}, 7);
+    stream.set_buffer(rt_gu_w, 2);
+    stream.set_buffer(rt_gu_s, 3);
+    stream.set_buffer(rt_gu_b, 4);
+    stream.set_buffer(sh_gu_w, 5);
+    stream.set_buffer(sh_gu_s, 6);
+    stream.set_buffer(sh_gu_b, 7);
     stream.set_buffer(sc.moe_slot_info, 8);
     stream.set_buffer(sc.moe_meta_b, 9);
     stream.set_buffer(sc.moe_act, 10);
@@ -557,12 +573,12 @@ void encode_q4_moe_block(
     stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_gu_big16", f16, br, gr, bs, gs));
     stream.set_buffer(bf16_hw ? sc.mixed_in : sc.x_mma, 0);
     stream.set_buffer(bf16_hw ? sc.mixed_in : sc.x_unscale, 1);
-    stream.set_buffer(BufRef{m.rt_gate_up.w_buf, m.rt_gate_up.w_off, 0}, 2);
-    stream.set_buffer(BufRef{m.rt_gate_up.s_buf, m.rt_gate_up.s_off, 0}, 3);
-    stream.set_buffer(BufRef{m.rt_gate_up.b_buf, m.rt_gate_up.b_off, 0}, 4);
-    stream.set_buffer(BufRef{m.sh_gate_up.w_buf, m.sh_gate_up.w_off, 0}, 5);
-    stream.set_buffer(BufRef{m.sh_gate_up.s_buf, m.sh_gate_up.s_off, 0}, 6);
-    stream.set_buffer(BufRef{m.sh_gate_up.b_buf, m.sh_gate_up.b_off, 0}, 7);
+    stream.set_buffer(rt_gu_w, 2);
+    stream.set_buffer(rt_gu_s, 3);
+    stream.set_buffer(rt_gu_b, 4);
+    stream.set_buffer(sh_gu_w, 5);
+    stream.set_buffer(sh_gu_s, 6);
+    stream.set_buffer(sh_gu_b, 7);
     stream.set_buffer(sc.moe_slot_info, 8);
     stream.set_buffer(sc.moe_meta_b16, 9);
     stream.set_buffer(sc.moe_act, 10);
@@ -574,15 +590,21 @@ void encode_q4_moe_block(
 
   mp.rt_f16 = m.rt_down.is_f16 ? 1u : 0u;
   mp.sh_f16 = m.sh_down.is_f16 ? 1u : 0u;
-  if (L == 1u && m.top_k >= 1u && m.top_k <= 8u) {
+  const BufRef rt_dn_w{m.rt_down.w_buf, m.rt_down.w_off, 0};
+  const BufRef rt_dn_s = (dbr > 0u) ? BufRef{m.rt_down.s_buf, m.rt_down.s_off, 0} : rt_dn_w;
+  const BufRef rt_dn_b = (dbr > 0u) ? BufRef{m.rt_down.b_buf, m.rt_down.b_off, 0} : rt_dn_w;
+  const BufRef sh_dn_w = separate_shared ? rt_dn_w : BufRef{m.sh_down.w_buf, m.sh_down.w_off, 0};
+  const BufRef sh_dn_s = separate_shared ? rt_dn_w : BufRef{m.sh_down.s_buf, m.sh_down.s_off, 0};
+  const BufRef sh_dn_b = separate_shared ? rt_dn_w : BufRef{m.sh_down.b_buf, m.sh_down.b_off, 0};
+  if (!separate_shared && L == 1u && m.top_k >= 1u && m.top_k <= 8u) {
     stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_down_combine_l1", f16, dbr, dgr, dbs, dgs));
     stream.set_buffer(sc.moe_act, 0);
-    stream.set_buffer(BufRef{m.rt_down.w_buf, m.rt_down.w_off, 0}, 1);
-    stream.set_buffer(BufRef{m.rt_down.s_buf, m.rt_down.s_off, 0}, 2);
-    stream.set_buffer(BufRef{m.rt_down.b_buf, m.rt_down.b_off, 0}, 3);
-    stream.set_buffer(BufRef{m.sh_down.w_buf, m.sh_down.w_off, 0}, 4);
-    stream.set_buffer(BufRef{m.sh_down.s_buf, m.sh_down.s_off, 0}, 5);
-    stream.set_buffer(BufRef{m.sh_down.b_buf, m.sh_down.b_off, 0}, 6);
+    stream.set_buffer(rt_dn_w, 1);
+    stream.set_buffer(rt_dn_s, 2);
+    stream.set_buffer(rt_dn_b, 3);
+    stream.set_buffer(sh_dn_w, 4);
+    stream.set_buffer(sh_dn_s, 5);
+    stream.set_buffer(sh_dn_b, 6);
     stream.set_buffer(sc.moe_slot_info, 7);
     stream.set_buffer(sc.moe_slot_w, 8);
     stream.set_buffer(sc.moe_sh_out, 9);
@@ -597,12 +619,12 @@ void encode_q4_moe_block(
 
   stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_down_small", f16, dbr, dgr, dbs, dgs));
   stream.set_buffer(sc.moe_act, 0);
-  stream.set_buffer(BufRef{m.rt_down.w_buf, m.rt_down.w_off, 0}, 1);
-  stream.set_buffer(BufRef{m.rt_down.s_buf, m.rt_down.s_off, 0}, 2);
-  stream.set_buffer(BufRef{m.rt_down.b_buf, m.rt_down.b_off, 0}, 3);
-  stream.set_buffer(BufRef{m.sh_down.w_buf, m.sh_down.w_off, 0}, 4);
-  stream.set_buffer(BufRef{m.sh_down.s_buf, m.sh_down.s_off, 0}, 5);
-  stream.set_buffer(BufRef{m.sh_down.b_buf, m.sh_down.b_off, 0}, 6);
+  stream.set_buffer(rt_dn_w, 1);
+  stream.set_buffer(rt_dn_s, 2);
+  stream.set_buffer(rt_dn_b, 3);
+  stream.set_buffer(sh_dn_w, 4);
+  stream.set_buffer(sh_dn_s, 5);
+  stream.set_buffer(sh_dn_b, 6);
   stream.set_buffer(sc.moe_meta_s, 7);
   stream.set_buffer(sc.moe_slots, 8);
   stream.set_bytes(&mp, sizeof(mp), 9);
@@ -612,12 +634,12 @@ void encode_q4_moe_block(
   if (L >= 3u) {
     stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_down_big", f16, dbr, dgr, dbs, dgs));
     stream.set_buffer(sc.moe_act, 0);
-    stream.set_buffer(BufRef{m.rt_down.w_buf, m.rt_down.w_off, 0}, 1);
-    stream.set_buffer(BufRef{m.rt_down.s_buf, m.rt_down.s_off, 0}, 2);
-    stream.set_buffer(BufRef{m.rt_down.b_buf, m.rt_down.b_off, 0}, 3);
-    stream.set_buffer(BufRef{m.sh_down.w_buf, m.sh_down.w_off, 0}, 4);
-    stream.set_buffer(BufRef{m.sh_down.s_buf, m.sh_down.s_off, 0}, 5);
-    stream.set_buffer(BufRef{m.sh_down.b_buf, m.sh_down.b_off, 0}, 6);
+    stream.set_buffer(rt_dn_w, 1);
+    stream.set_buffer(rt_dn_s, 2);
+    stream.set_buffer(rt_dn_b, 3);
+    stream.set_buffer(sh_dn_w, 4);
+    stream.set_buffer(sh_dn_s, 5);
+    stream.set_buffer(sh_dn_b, 6);
     stream.set_buffer(sc.moe_meta_b, 7);
     stream.set_buffer(sc.moe_slots, 8);
     stream.set_bytes(&mp, sizeof(mp), 9);
@@ -626,12 +648,12 @@ void encode_q4_moe_block(
   if (L > 8u) {
     stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_down_big16", f16, dbr, dgr, dbs, dgs));
     stream.set_buffer(sc.moe_act, 0);
-    stream.set_buffer(BufRef{m.rt_down.w_buf, m.rt_down.w_off, 0}, 1);
-    stream.set_buffer(BufRef{m.rt_down.s_buf, m.rt_down.s_off, 0}, 2);
-    stream.set_buffer(BufRef{m.rt_down.b_buf, m.rt_down.b_off, 0}, 3);
-    stream.set_buffer(BufRef{m.sh_down.w_buf, m.sh_down.w_off, 0}, 4);
-    stream.set_buffer(BufRef{m.sh_down.s_buf, m.sh_down.s_off, 0}, 5);
-    stream.set_buffer(BufRef{m.sh_down.b_buf, m.sh_down.b_off, 0}, 6);
+    stream.set_buffer(rt_dn_w, 1);
+    stream.set_buffer(rt_dn_s, 2);
+    stream.set_buffer(rt_dn_b, 3);
+    stream.set_buffer(sh_dn_w, 4);
+    stream.set_buffer(sh_dn_s, 5);
+    stream.set_buffer(sh_dn_b, 6);
     stream.set_buffer(sc.moe_meta_b16, 7);
     stream.set_buffer(sc.moe_slots, 8);
     stream.set_bytes(&mp, sizeof(mp), 9);
@@ -639,6 +661,28 @@ void encode_q4_moe_block(
   }
   stream.barrier();
   oxil_stage_prof_mark(stream, kProfMoeDnB);
+
+  if (separate_shared) {
+    // Runs any shared_expert format (`Dense BF16/F16`, `Affine`, `Trellis`, `Plain8`) or arbitrary
+    // `sh_ni != NI` directly into `sc.moe_slots[128..128+L]` consumed by `oxil_q4_moe_combine`.
+    encode_q4_linear(
+        stream, arena, m.sh_gate_up, sc.mixed_in, sc.fitq_moe_sh_gu, L, sc,
+        f16, f16, prescale_moe && (m.sh_gate_up.kind <= 1u));
+    stream.barrier();
+    stream.set_pipeline(get_fitq_aux_pso("oxil_q4_fitq_swiglu_split", f16));
+    stream.set_buffer(sc.fitq_moe_sh_gu, 0);
+    stream.set_buffer(sc.fitq_moe_sh_act, 1);
+    stream.set_bytes(&sh_ni, sizeof(sh_ni), 2);
+    stream.dispatch(MTLSizeMake((sh_ni + 255u) / 256u, L, 1), MTLSizeMake(256, 1, 1));
+    stream.barrier();
+    const BufRef sh_slot_dst{
+        sc.moe_slots.mtl_buf,
+        sc.moe_slots.offset + 128ULL * static_cast<std::uint64_t>(H) * 2ULL,
+        static_cast<std::uint64_t>(L) * static_cast<std::uint64_t>(H) * 2ULL};
+    encode_q4_linear(
+        stream, arena, m.sh_down, sc.fitq_moe_sh_act, sh_slot_dst, L, sc, f16, f16, false);
+    stream.barrier();
+  }
 
   stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_combine", f16, dbr, dgr, dbs, dgs));
   stream.set_buffer(sc.moe_slots, 0);

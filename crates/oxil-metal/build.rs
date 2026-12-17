@@ -39,6 +39,7 @@ fn main() {
         "cpp/shaders/qwen4_qsa_select.hpp",
         "cpp/shaders/qwen4_qsa_attn.hpp",
         "cpp/shaders/qwen4_moe_common.hpp",
+        "cpp/shaders/qwen4_moe_fast.hpp",
         "cpp/shaders/qwen4_moe_l16.hpp",
         "cpp/shaders/qwen4_moe.hpp",
         "cpp/shaders/qwen4_fitq_common.hpp",
