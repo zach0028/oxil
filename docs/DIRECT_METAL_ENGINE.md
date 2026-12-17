@@ -1,17 +1,24 @@
-# Writing a Direct Metal 3/4 Decode Engine Behind libmlx for 1M-Context Qwen4 MoE
+# Why I Put a Direct Metal 3/4 Decode Engine Behind libmlx for 1M-Context Local Coding Agents
 
 Repository: https://github.com/zach0028/oxil
 
-OXIL is a Rust inference server for Apple Silicon built around the 40-layer Qwen4 35B-A3B MoE architecture (30 Gated DeltaNet layers, 10 Query-Sparse Attention layers, 256 experts top-8 + shared).
-For v0.1.8, we kept prefill, vision, and 1M-token KV/SSD cache management on `libmlx`, and wrote a standalone Metal 3/4 decode engine (`crates/oxil-metal`) that operates zero-copy on the same `MTLBuffer` allocations.
-This note documents the hybrid boundary, the 18-stage M1 Max profiling trace that cut an `L=8` speculative verify step from `51.79 ms` to `34.65 ms`, the numerical checks we ran across 2..8-bit affine and trellis weights, and the current limits.
+OXIL is an Apache-2.0 Rust inference server I built for Apple Silicon, focused on running 40-layer Qwen4 35B-A3B MoE coding agents at 500K to 1M tokens on the Mac already sitting on your desk.
+In v0.1.8, prefill, vision, and 1M-token KV/NVMe storage stay on `libmlx`, while the entire decode loop moves onto a standalone zero-copy Metal 3/4 engine (`crates/oxil-metal`).
+This is what happened when I stopped trusting microbenchmarks, profiled all 18 stages on a 2021 M1 Max, and learned what Apple Silicon actually wants at long context.
 
-## 1. Why a Hybrid Architecture Instead of Replacing MLX
+## The 2K-Token Demo Trap
 
-Pure custom Metal engines beat `libmlx` on small-batch decode (`L = 1..16`) because they can fuse layer boundaries, keep intermediate activations in threadgroup memory or registers, and pack an entire 40-layer step into 1-2 command buffers with zero graph-building overhead.
-On the other hand, chunked prefill up to 1,048,576 tokens, mid-context HYPIC cache stitching, vision encoding, and NVMe SSD checkpoint hydration already ran stably on `libmlx` with exact needle recall.
+Most local LLM benchmarks are measured on a 2K-token prompt with a fresh session. They look great in a screenshot, then fall apart the minute a real coding agent opens 200 files, runs a test suite, edits a file halfway through the transcript, and restarts after a crash.
 
-Rewriting prefill from scratch before shipping would have risked regressions at 500K-1M tokens for little immediate gain on M1-M4. Splitting the engine along the prefill/decode seam let us keep 1M-context stability intact while eliminating `libmlx` dispatch overhead from the decode loop:
+On a 2021 M1 Max 64 GB, or on a 24 GB / 32 GB MacBook, unified memory is still badly underused. Either the engine OOMs into swap past 64K tokens, or restarting a 500K-token session forces a 17-minute cold prefill. I built OXIL because I wanted local coding agents (`OpenCode`, `Claude Code`, `Aider`, `VS Code`) to hold an entire codebase in context, survive restarts in seconds from NVMe SSD, cost zero API dollars, and still feel fast when writing code.
+
+The hard part is that mega-context memory discipline and raw decode speed pull in opposite directions. Keeping 1M tokens alive in 41.4 GiB of RAM required TurboQuant 4-bit KV (`TQ4`), `pread` `mmap` offload for per-layer embeddings (`PLE`), and a HYPIC NVMe prefix/mid-edit store. Once that worked, `libmlx` became my decode ceiling: every speculative verify step paid graph construction, dispatch overhead, and un-fused layer boundaries across 40 layers.
+
+## Keeping libmlx Where It Wins, Replacing It Where It Hurts
+
+The tempting move was to rip out `libmlx` completely and rewrite the whole stack in Metal. I refused to do it.
+
+Chunked prefill up to 1,048,576 tokens, mid-context HYPIC stitching, lazy vision encoding, and NVMe hydration were already rock-solid on `libmlx` with 2/2 needle recall at 1M. Throwing away that stability for a rewrite before shipping v0.1.8 would have been pure ego. Instead, I split the server cleanly at the prefill/decode seam and slid a custom Metal 3/4 decode engine directly behind the exact same `MTLBuffer` pointers:
 
 ```text
 +-----------------------------------------------------------------------------+
@@ -36,20 +43,15 @@ Rewriting prefill from scratch before shipping would have risked regressions at 
 +-----------------------------------------------------------------------------+
 ```
 
-### Making the MLX / Direct Metal Boundary Safe
+Sharing live memory between two Metal submitters (`libmlx` and my own `MTLCommandQueue` / Metal 4 queue) is unforgiving. Every handoff into `oxil_metal_qwen4_verify_step` explicitly synchronizes pending `libmlx` work on live KV and Gated DeltaNet (`GDN`) buffers, enforces copy-on-write uniqueness before any in-place mutation, and tracks speculative `PendingTaps` with a LIFO drop guard so cancelled requests never leave dangling buffers.
 
-Sharing live buffers between two Metal submitters (`libmlx` and our own `MTLCommandQueue` / Metal 4 queue) introduces two subtle failure modes:
+Inside decode (`oxil_qwen4.mm`), each 40-layer forward splits across two command buffers (`kick_end = 4`). Layers `0..3` commit immediately (`kick = 3.67 ms`) so the GPU is already crunching while the CPU encodes layers `4..39` and `lm_head` into `body` (`30.97 ms`), ordered via `MTLEvent`. All temporary activations live inside a pre-allocated bump arena (`OxilArena`), allocating zero `MTLBuffer`s per token.
 
-1. **In-flight hazards**: before entering `oxil_metal_qwen4_verify_step`, Rust synchronizes any pending `libmlx` evaluation on the live KV/GDN buffers and attaches transient `MTLResidencySet` entries on Metal 4.
-2. **Copy-on-write aliasing**: MLX arrays can share underlying storage until mutated. Every cache buffer mutated in-place by `oxil-metal` (KV append, GDN recurrent state, speculative commit) goes through a CoW uniqueness guard, and speculative `PendingTaps` use an explicit LIFO drop guard so cancelled requests never leave dangling Metal buffers.
+## My Microbenchmarks Lied: Chasing 51.79 ms Down to 34.65 ms
 
-Within decode itself, `crates/oxil-metal/cpp/oxil_qwen4.mm` splits each 40-layer verify forward into two command buffers (`kick_end = 4`): layers `0..3` are encoded and committed immediately (`kick = 3.67 ms`) so the GPU starts executing while the CPU encodes layers `4..39` and `lm_head` into `body` (`30.97 ms`), synchronized on the GPU via `MTLEvent`. All temporary activations live in a pre-allocated bump arena (`OxilArena`), so decode allocates zero `MTLBuffer`s per token.
+When my first big decode kernel rewrite finally passed the 40-layer KL oracle on `Swift-Qwen4-35B-A3B-MLX-4bit` (`kv=tq4`, `ple=mmap`, `L=8` DFlash2 verify), I expected an instant jump. Instead, the `L=8` step regressed to `51.79 ms`, and `22.3K` context crawled at `18.4 tok/s`.
 
-## 2. What Per-Stage Profiling Taught Us on M1 Max (64 GB)
-
-After rewriting the decode kernels, our first full-model run on `Swift-Qwen4-35B-A3B-MLX-4bit` (`kv=tq4`, `ple=mmap`, `L=8` DFlash2 verify) regressed to `51.79 ms` per step and `18.4 tok/s` at `22.3K` context. Guessing from microbenchmarks was misleading, so we added an 18-stage GPU timer (`[oxil-prof]`) directly inside `oxil_qwen4.mm`.
-
-The trace isolated five distinct bottlenecks on Apple7 (M1 Max, 32 GPU cores, 400 GB/s):
+Isolated kernel microbenchmarks had lied to me. In isolation, extra accumulators and aggressive Split-K looked great on L2-warm tensors; inside a real 40-layer pass, they blew up register pressure and throttled occupancy. So I wired an 18-stage GPU profiler (`[oxil-prof]`) straight into `oxil_qwen4.mm` and stopped guessing. Five culprits jumped off the screen:
 
 ```text
 +-----------------------------------+------------------+------------------+------------------+
@@ -64,10 +66,10 @@ The trace isolated five distinct bottlenecks on Apple7 (M1 Max, 32 GPU cores, 40
 +-----------------------------------+------------------+------------------+------------------+
 ```
 
-Here is the full 18-stage breakdown on M1 Max at `L=8` (`SPLIT(m=2)` sums to `37.79-38.19 ms` because inserting timing splits adds ~3 ms of inter-CB overhead; unsplit 2-CB runs in `34.65 ms`):
+Here is the resulting 18-stage trace on M1 Max at `L=8` (`SPLIT(m=2)` sums to `37.79-38.19 ms` because timing splits add ~3 ms of inter-CB sync; unsplit 2-CB runs in `34.65 ms`):
 
 ```text
-Stage          ms   Share   Notes
+Stage          ms   Share   What runs here
 embed        0.02    0.1%   token lookup
 ple          0.15    0.4%   per-layer embedding (pread mmap or RAM)
 hc_attn      3.11    8.1%   register-resident H=2048 inject_norm + HC mix
@@ -88,37 +90,28 @@ final_hc     0.07    0.2%   final residual collapse + RMSNorm
 lm_head      2.13    5.6%   full 248,320-vocab logits (1.36 ms fused Q4 greedy argmax)
 ```
 
-Three non-obvious lessons came directly out of that trace:
+Three lessons stuck with me after that week of profiling:
 
-- **Register pressure beats theoretical reuse on Apple7.** Using two `simdgroup_matrix` accumulators in Hyper-Connections and over-splitting `QGEMM` (`sk4_`) spilled registers and stalled occupancy. Reverting to 1-accumulator MMA and removing threadgroup barriers inside `qwen4_gdn.hpp` recovered `>11 ms` per step.
-- **TQ4 attention stalls on scalar LUT loads at 22K+.** Moving TQ4 dequantization to 4-block cooperative threadgroup staging, `simd_shuffle` centroid LUT lookups, 16-block SRAM-cached QSA scoring, and a 512-element register-shuffle bitonic Top-K with deterministic 32-bit tie-breaking cut `22.3K` attention cost by `95%`.
-- **Fused greedy `lm_head` argmax avoids materializing 248K x 8 logits.** On M1 Max, `qgemm_m3_argmax.hpp` completes `Q4 L=8` in `1.36 ms` (`128.6 GB/s`), `Q4 L=1` in `576.6 us` (`304.1 GB/s`), and `Q3 L=1` in `612.5 us` (`222.8 GB/s`).
+- **Register pressure beats clever reuse on Apple7.** Two `simdgroup_matrix` accumulators in Hyper-Connections and over-split `QGEMM` (`sk4_`) spilled registers and stalled the whole pass. Going back to 1-accumulator MMA and removing threadgroup barriers in `qwen4_gdn.hpp` gave back more than `11 ms` per step.
+- **TQ4 attention died on scalar LUT reads at 22K+.** Switching to 4-block cooperative threadgroup staging, `simd_shuffle` centroid LUT lookups, 16-block SRAM-cached QSA scoring, and a 512-element register-shuffle bitonic Top-K (with deterministic 32-bit tie-breaking) cut `22.3K` attention time by `95%`.
+- **Never materialize 248,320 x 8 logits when you only want argmax.** Fusing greedy argmax into `qgemm_m3_argmax.hpp` brought `lm_head` `Q4 L=8` down to `1.36 ms` (`128.6 GB/s`), `Q4 L=1` to `576.6 us` (`304.1 GB/s`), and `Q3 L=1` to `612.5 us` (`222.8 GB/s`).
 
-## 3. Weight Formats, Hardware Tiers, and Lossless Verification
+## Making 24 GB Macs First-Class (and Four Days of Community Reality Checks)
 
-Early v0.1.8 prototypes only accelerated 4-bit affine MLX packs and fell back to `libmlx` on 3-bit/6-bit mixed packs (`oQ4e-mtp`, `oQ6e`) and trellis checkpoints (`FITQ v1.0`, `oQh v2`). In `8fc4596`, Direct Metal covers all formats natively:
+When early users started testing OXIL over the past four days, they immediately ran into things I had not tested on my 64 GB M1 Max. People on 24 GB and 32 GB machines were running 2.5-bit / 3-bit / 6-bit mixed packs (`oQ4e-mtp`, `oQ6e`) and trellis checkpoints (`FITQ v1.0`, `oQh v2`), which initially fell back to `libmlx`. Others hit sampling hysteresis drops at `temp=1.0`, or dropped to `L=1` when passing `presence_penalty` with `temp=0`.
 
-- **Affine 2 / 3 / 4 / 5 / 6 / 8-bit**: `qwen4_quant_dot32.hpp` provides zero-stack-array pre-scaled 16- and 32-element coalesced dot helpers across every bit-width, including mixed `(routed, shared)` MoE layers (`Q3+Q8`, `Q6+Q8`). Vectorized SRAM unpack uses `0x64006400u` `half2` bias-free integer-to-float conversion on Apple7/8 (avoiding FP16 subnormal loss) and `0x43004300u` `bfloat2` on Apple9+.
-- **FITQ v1.0 & oQh v2 trellis (`t2..t6` + `plain8`)**: `oxil_qwen4_fitq.mm` dispatches `l_tile = min(m, 4)` across all trellis codes `t2..t6`, halving weight DRAM reads at `L=8` for `oQ4h` and `FITQ-4.00bpw` while remaining 0-ULP bit-exact against our CPU/MLX reference (`oQh` oracle `KL = 3.96e-6`, `62/62` top-1 match).
-- **Multi-generation GPU tiers (`oxil_context.mm`)**:
-  - `apple7-8-metal3.1` (M1/M2): MSL 3.1 FP16 `simdgroup_matrix` + FP32 accumulation.
-  - `apple9-metal3.2-bfloat` (M3/M4): native MSL 3.2 `bfloat` path, verified with live cross-target MSL 3.2 compilation tests across `2/3/4/5/6/8`-bit and FITQ codes `3..6`.
-  - `apple10-metal4-nax` (M5+): Metal 4 command queue, residency sets, and probe-compiled `mpp::tensor_ops::matmul2d` NAX kernels (`qgemm_m4_nax.hpp`) with clean fallback to Metal 3 if unavailable.
-  - Binary pipeline caches (`~/Library/Caches/oxil/oxil_metal_v018r7_*.metallib`, 21 MB) are auto-pruned on boot so stale versions never accumulate on disk.
-- **Lossless speculative decoding (`DFlash2` + `MTP` + `SAM`)**:
-  - Both `DFlash2` (`L=8`) and `SuffixLookup` (`SAM`, 131,072-token window, `L=8` on `8..11`-token matches, `L=16` on `>=12`-token verbatim matches) use exact Leviathan verification in greedy and stochastic (`temp > 0`) modes.
-  - Greedy requests with `presence_penalty != 0` stay fully speculative via exact point-mass penalized argmax in `SparseDist` (instead of dropping to `L=1`).
-  - `AdaptivePolicy` isolates `SAM` misses from `DFlash2`'s EMA window, keeps `DFlash2` active inside long `<tool_call>` code payloads, and backs off (`12 -> 24 -> 48`) on high-entropy fenced blocks.
+So before tagging v0.1.8, I closed every one of those gaps in Direct Metal (`8fc4596`):
 
-All GPU kernels are validated against FP64 CPU references across `{2, 3, 4, 6, 8}` bits (`oxil_v018_verify.mm`) plus a 40-layer KL divergence oracle (`5/5` top-5 overlap at `256` and `22.3K` TQ4 on `Swift-4bit` and `oQ4e-mtp`).
+- **All affine bit-widths (`2/3/4/5/6/8`-bit)** now hit native coalesced dot/MMA kernels (`qwen4_quant_dot32.hpp`), including mixed `(routed, shared)` MoE layers, using exact `0x64006400u` `half2` unpack on Apple7/8 (zero FP16 subnormal loss) and `0x43004300u` `bfloat2` on Apple9+.
+- **Native `FITQ v1.0` & `oQh v2` trellis (`t2..t6` + `plain8`)**: `oxil_qwen4_fitq.mm` uses `l_tile = min(m, 4)` across all trellis codes, halving weight DRAM reads at `L=8` at `0-ULP` parity (`oQh` oracle `KL = 3.96e-6`, `62/62` top-1).
+- **Multi-gen Metal tiers (`oxil_context.mm`)**: `apple7-8-metal3.1` (M1/M2), `apple9-metal3.2-bfloat` (M3/M4, verified via live cross-target MSL 3.2 compilation), and `apple10-metal4-nax` (M5+ Metal 4 queues, residency sets, and probe-compiled `matmul2d` NAX kernels with clean Metal 3 fallback). Stale `.metallib` caches in `~/Library/Caches/oxil/` are auto-pruned on boot.
+- **Exact speculative decoding (`DFlash2` + `MTP` + `SAM`)**: `SuffixLookup` (`SAM`, 131,072-token window, `L=16` on `>=12`-token verbatim matches) uses exact Leviathan verification in greedy and stochastic modes, is isolated from `DFlash2`'s EMA window, stays active inside long `<tool_call>` code edits, backs off (`12 -> 24 -> 48`) on random fenced blocks, and keeps `temp=0` + `presence_penalty != 0` speculative via exact point-mass penalized argmax in `SparseDist`.
 
-## 4. Measured Numbers (M1 Max 64 GB, Swift-Qwen4-35B-A3B-MLX-4bit)
-
-All figures below were measured on an M1 Max 64 GB (`400 GB/s`, `kv=tq4`, `DFlash2`, `PLE mmap` unless noted). We separate raw engine peak from full HTTP server benchmarks so there is no ambiguity:
+Those first four days of community tests already showed the memory thesis holds across real machines: **`18.8 GiB`** peak RAM after vision + `65.8K` context on an M5 Pro, **`16.3 GB`** RAM at `100K` context on a base 24 GB M5, and on my own 2021 M1 Max 64 GB:
 
 ```text
 +--------------------------------------------------+---------------------+------------------------+
-| Benchmark (M1 Max 64 GB, Swift-4bit, TQ4)        | Measured            | Reference / Notes      |
+| Measured on 2021 M1 Max 64 GB (Swift-4bit, TQ4)  | v0.1.8              | Reference / Notes      |
 +--------------------------------------------------+---------------------+------------------------+
 | Cold Short Request TTFT (oxil bench)             | 124.0 ms            | vs 911.4 ms in v0.1.6  |
 | Coding Greedy 450 tok (oxil bench, server)       | 92.2 tok/s          | vs 76.6 tok/s (+20%)   |
@@ -130,15 +123,23 @@ All figures below were measured on an M1 Max 64 GB (`400 GB/s`, `kv=tq4`, `DFlas
 +--------------------------------------------------+---------------------+------------------------+
 ```
 
-## 5. Honest Current Limits
+Every Direct Metal kernel is verified against FP64 CPU references across `{2, 3, 4, 6, 8}` bits (`oxil_v018_verify.mm`) plus a 40-layer KL oracle (`5/5` top-5 overlap at `256` and `22.3K` TQ4 on `Swift-4bit` and `oQ4e-mtp`).
 
-- **Single-sequence serving (`c = 1`)**: requests are currently queued sequentially. Continuous batching (`B > 1`) for multi-agent swarms is not implemented yet and is next on the roadmap.
-- **Qwen4-specialized decode**: `oxil-metal` targets the Qwen4 hybrid GDN + QSA MoE architecture (affine and FITQ/oQh trellis). It is not a general-purpose runtime for arbitrary HuggingFace architectures.
-- **Prefill remains on `libmlx`**: on base M5 (10 GPU cores), `libmlx` prefill trails dedicated Metal 4 NAX prefill kernels. We deliberately kept prefill on `libmlx` in v0.1.8 to avoid risking 1M-context stability without physical M5 hardware to verify live prefill numerics.
-- **`L=16` is suffix-only for now**: target verification handles `L <= 16`, but `DFlash2` still drafts `L = 8` blocks; `L = 16` only activates when `SAM` finds a `>= 12`-token verbatim match in the 128K window.
-- **M3/M4/M5 hardware testing**: Apple9 (`bfloat`) and Apple10 (`Metal 4 NAX`) kernels pass cross-target compilation and parity tests, but all full-model timings in this post were measured on our local M1 Max (`Apple7`).
+## Honest Current Limits
 
-## 6. Try It
+- **Single-sequence serving (`c = 1`)**: concurrent requests queue sequentially today. Continuous batching (`B > 1`) for multi-agent swarms is next on the roadmap.
+- **Qwen4-specialized decode**: `oxil-metal` is hand-tuned for the Qwen4 hybrid GDN + QSA MoE family (affine and FITQ/oQh trellis). It is not a general runtime for arbitrary HuggingFace models yet.
+- **Prefill stays on `libmlx`**: on a base M5 (10 GPU cores), `libmlx` prefill trails a dedicated Metal 4 NAX prefill kernel. I left prefill on `libmlx` in v0.1.8 rather than ship unverified 1M prefill numerics without physical M5 hardware in front of me.
+- **`L=16` is suffix-only for now**: target verification handles `L <= 16`, but `DFlash2` drafts `L = 8` blocks; `L = 16` triggers only when `SAM` hits a `>= 12`-token verbatim match.
+- **M3/M4/M5 validation**: Apple9 (`bfloat`) and Apple10 (`Metal 4 NAX`) kernels pass cross-target shader compilation and CPU-reference parity tests, while all full-model 35B timings above were measured on my local M1 Max (`Apple7`).
+
+## Five Days In, Plenty Left on the Table
+
+OXIL is five days old and licensed under Apache-2.0. Getting a 2021 laptop to run 1M-context coding agents with 278 ms warm TTFT and sub-35 ms `L=8` MoE decode is encouraging, and there is still a huge amount of performance left inside Apple Silicon (continuous batching, full `L=16` drafting, Metal 4 NAX prefill on M5+).
+
+If you have an M2, M3, M4, M5, or Ultra Mac, try to break the engine, post your `oxil bench --markdown` card in Discussions, or open a PR. The fastest way to make local inference honest is real hardware and ruthless bug reports.
+
+## Try It
 
 ```bash
 brew install zach0028/oxil/oxil
@@ -146,4 +147,4 @@ oxil models pull swift-qwen4
 oxil start
 ```
 
-`oxil models pull swift-qwen4` automatically bundles the companion `DFlash2` draft checkpoint (~790 MB). On 24 GB Macs, use `oxil models pull qwen4-oq2.5e` (or opt-in trellis `qwen4-oq2.5h` / `qwen4-oq3h`). Run `oxil bench --markdown` after startup to check your local numbers and hardware preflight.
+`oxil models pull swift-qwen4` auto-bundles `DFlash2` (~790 MB). On 24 GB Macs, pull `qwen4-oq2.5e` (or opt-in trellis `qwen4-oq2.5h` / `qwen4-oq3h`). Run `oxil bench --markdown` once started to inspect your local hardware preflight and numbers.
