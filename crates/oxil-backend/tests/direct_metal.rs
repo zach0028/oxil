@@ -21,20 +21,23 @@ fn direct_metal_capabilities_and_selftest() -> Result<(), BackendError> {
     let caps = backend.gpu_capabilities();
     println!("Direct Metal caps: {}", caps.summary_line());
 
+    let is_paravirtual = caps.device_name.contains("Paravirtual");
     assert_ne!(caps.device_name, "");
-    assert!(
-        caps.apple_gpu_family >= 7,
-        "expected Apple7+ GPU family, got {}",
-        caps.apple_gpu_family
-    );
-    assert!(caps.gpu_core_count > 0, "expected positive GPU core count");
+    if !is_paravirtual {
+        assert!(
+            caps.apple_gpu_family >= 7,
+            "expected Apple7+ GPU family, got {}",
+            caps.apple_gpu_family
+        );
+        assert!(caps.gpu_core_count > 0, "expected positive GPU core count");
+    }
     assert!(caps.physical_memory_bytes > 0);
     assert!(caps.recommended_working_set_bytes > 0);
     assert!(
         backend.direct_metal_selftest(),
         "Direct Metal selftest failed (device/queue/pipelines)"
     );
-    if caps.macos_version.0 >= 15 {
+    if caps.macos_version.0 >= 15 && !is_paravirtual {
         assert!(
             caps.has_detached_residency,
             "expected detached MTLResidencySet active on macOS 15+"
