@@ -147,9 +147,15 @@ pub fn pin_weight_buffer(mtl_buf: u64) {
     ffi::raw::oxil_metal_pin_weight(mtl_buf);
 }
 
-/// Commits pending weight residency allocations and requests GPU residency.
+/// Commits pending weight residency allocations.
 pub fn commit_weight_residency() {
     ffi::raw::oxil_metal_commit_weights();
+}
+
+/// Clears transient Metal 4 residency sets (`Qwen4` + `DFlash2`) after draining any pending GPU
+/// commit, without touching pinned weight shards. Call before dropping or recycling `libmlx` KV.
+pub fn clear_transient_residency() {
+    ffi::raw::oxil_metal_clear_transient_residency();
 }
 
 /// Clears all allocations from the weight residency set.

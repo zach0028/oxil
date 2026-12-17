@@ -32,6 +32,15 @@ void oxil_metal_qwen4_clear_batch_residency() {
   }
 }
 
+void oxil_metal_qwen4_clear_transient_residency() {
+  @autoreleasepool {
+    auto& rt = qwen4_runtime();
+    std::lock_guard<std::mutex> lock(rt.mu);
+    rt.wait_commit();
+    rt.transient_res.clear();
+  }
+}
+
 void oxil_metal_qwen4_clear_all_residency() {
   @autoreleasepool {
     auto& rt = qwen4_runtime();
@@ -473,6 +482,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_batch_step(
       kick_stream.wait_and_check_committed();
     }
     stream_guard.armed = false;
+    rt.batch_res.clear_step();
     if (prof_split) {
       stage_prof.ms[kProfLmHead] += body_stream.last_gpu_ms();
       stage_prof.calls[kProfLmHead] += 1u;

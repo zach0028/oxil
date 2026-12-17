@@ -122,6 +122,10 @@ OxilArena& Qwen4Runtime::ensure_arena(std::uint64_t private_need, std::uint64_t 
     const std::uint64_t alloc_p =
         ((std::max(private_need, cur_p * 2ULL) + (4ULL << 20) - 1ULL) & ~((4ULL << 20) - 1ULL));
     const std::uint64_t alloc_s = std::max(shared_need, cur_s * 2ULL);
+    if (arena) {
+      transient_res.clear();
+      batch_res.clear();
+    }
     arena = std::make_unique<OxilArena>(OxilContext::instance().device(), alloc_p, alloc_s);
   }
   arena->reset_scratch();
@@ -163,6 +167,7 @@ OxilCommandStream& Qwen4Runtime::ensure_commit_m4() {
 void Qwen4Runtime::wait_commit() {
   if (commit_m3) commit_m3->wait_and_check_committed();
   if (commit_m4) commit_m4->wait_and_check_committed();
+  transient_res.clear_step();
 }
 
 void oxil_metal_qwen4_sync() {
@@ -449,6 +454,7 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
       }
     } else {
       stream.commit_and_wait();
+      rt.transient_res.clear_step();
     }
     stream_guard.armed = false;
 

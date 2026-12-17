@@ -61,9 +61,9 @@ pub(super) const MAX_LIVE_STEP_TOKENS: usize = 2048;
 /// Computes a RAM-aware GPU prefill micro-step size to bound transient MLX graph peak memory on
 /// 24-36 GB unified-memory Macs while keeping full `2048`-token throughput on 48 GB+ Macs.
 ///
-/// On 24 GB Macs (`recommended_working_set_bytes` ~16-18 GiB), a 2048-token `oQ2.5h`/FITQ prefill
-/// sub-step spikes GPU memory by `+6 GiB` (`15 -> 21.2 GiB`) and triggers Metal OOM at 32K.
-/// Capping to `256` (FITQ) / `512` (affine) cuts the transient peak to `~0.8-1.6 GiB`.
+/// On 24 GB Macs (`recommended_working_set_bytes` ~16-18 GiB), a 512..2048-token 40-layer prefill
+/// sub-step spikes transient GPU memory by `+2.5..6 GiB` and crowds out Metal's working set at
+/// 32K-64K. Capping `< 20 GiB` working sets to `256` tokens bounds the transient peak to `~0.8 GiB`.
 #[must_use]
 pub(super) const fn live_step_tokens_for_working_set(
     working_set_bytes: u64,
@@ -74,10 +74,8 @@ pub(super) const fn live_step_tokens_for_working_set(
         MAX_LIVE_STEP_TOKENS
     } else if working_set_bytes >= 20 * GIB {
         if has_trellis_moe { 512 } else { 1024 }
-    } else if has_trellis_moe {
-        256
     } else {
-        512
+        256
     }
 }
 
@@ -485,7 +483,7 @@ mod tests {
     fn ram_aware_prefill_step_caps_tight_macs_without_slowing_48gb_plus() {
         const GIB: u64 = 1024 * 1024 * 1024;
         assert_eq!(live_step_tokens_for_working_set(16 * GIB, true), 256);
-        assert_eq!(live_step_tokens_for_working_set(17 * GIB, false), 512);
+        assert_eq!(live_step_tokens_for_working_set(17 * GIB, false), 256);
         assert_eq!(live_step_tokens_for_working_set(24 * GIB, true), 512);
         assert_eq!(live_step_tokens_for_working_set(24 * GIB, false), 1024);
         assert_eq!(live_step_tokens_for_working_set(32 * GIB, true), 2048);

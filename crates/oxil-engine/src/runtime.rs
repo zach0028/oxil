@@ -265,7 +265,20 @@ pub(crate) fn init_runtime(
         cache_namespace,
         max_context_tokens,
         kv_mode: cfg.kv_mode,
-        chunk_tokens: cfg.chunk_tokens.max(512),
+        chunk_tokens: if phys_ram > 0 && phys_ram <= COMPACT_SKIP_REDUNDANT_MTP_RAM_BYTES {
+            let clamped = cfg.chunk_tokens.clamp(512, 2_048);
+            if clamped != cfg.chunk_tokens {
+                tracing::info!(
+                    requested = cfg.chunk_tokens,
+                    clamped,
+                    system_ram_gib = phys_ram / (1024 * 1024 * 1024),
+                    "clamped prefill chunk_tokens on <=28 GiB Mac to bound peak transient RAM"
+                );
+            }
+            clamped
+        } else {
+            cfg.chunk_tokens.max(512)
+        },
         max_batch_size,
         next_stream_id: 1,
         base_gpu_bytes,

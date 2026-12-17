@@ -63,8 +63,8 @@ pub use row_cache::{QuantizedRowCache, RowCacheKey, RowCacheStats};
 pub use token_cache::TurnTokenCache;
 pub use tokenizer::Qwen4Tokenizer;
 pub use tool_call::{
-    ChatToolCall, ParsedToolCall, normalize_tool_schema, parse_qwen4_tool_call_body,
-    parse_qwen4_tool_call_body_with_tools,
+    ChatToolCall, ParsedToolCall, has_declared_tool, normalize_tool_schema,
+    parse_qwen4_tool_call_body, parse_qwen4_tool_call_body_with_tools,
 };
 pub use vision_config::{VisionConfig, VisionSpecialTokens};
 pub use weights::{EmbeddingWeights, LinearWeights, SwitchLinearWeights, WeightStore};
@@ -102,6 +102,10 @@ pub enum ModelError {
     /// Tensor shape or dimension invariant was violated.
     #[error("invalid tensor shape: {0}")]
     InvalidShape(String),
+
+    /// Unified memory pressure exceeded the safe ceiling mid-prefill.
+    #[error("memory pressure exceeded safe limit: {0}")]
+    MemoryPressure(String),
 
     /// Underlying backend error.
     #[error(transparent)]

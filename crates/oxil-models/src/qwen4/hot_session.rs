@@ -104,8 +104,12 @@ impl Qwen4MoeModel {
             let is_last = idx + 1 == chunks.len();
             let (content_hash, chain_hash) = hashes[idx];
 
+            let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
+            let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
+            let allow_ram_only = store.has_ssd_tier() || !tight_ws || chunk_end <= 4_096;
             // Complete large chunk starting inside the delta: flush pending slice first, then record.
-            if chunk_start >= matched_tokens
+            if allow_ram_only
+                && chunk_start >= matched_tokens
                 && !is_last
                 && chunk.len() >= MIN_HOT_RECORD_CHUNK_TOKENS
                 && !store.has_chunk(content_hash)
@@ -131,6 +135,7 @@ impl Qwen4MoeModel {
                     StreamRecordOpts {
                         seam_tokens: cfg.seam_tokens,
                         is_prefix_only,
+                        capture_qsa: true,
                         decay_threshold: cfg.decay_threshold,
                         kv_mode,
                         chunk_start_global: chunk_start,
@@ -164,7 +169,12 @@ impl Qwen4MoeModel {
                 store.insert_chunk_checked(entry, boundary)?;
                 recorded_chunks += 1;
                 if store.has_ssd_tier() {
-                    let _ = store.evict_ram_to_budget(HOT_SSD_RAM_BUDGET_BYTES);
+                    let budget = if tight_ws {
+                        64 * 1024 * 1024
+                    } else {
+                        HOT_SSD_RAM_BUDGET_BYTES
+                    };
+                    let _ = store.evict_ram_to_budget(budget);
                 }
                 materialize_hot_states(
                     backend,

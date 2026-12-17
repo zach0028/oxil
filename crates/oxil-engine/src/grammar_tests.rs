@@ -656,6 +656,131 @@ fn audit_regressions_large_enum_surrogates_specials_and_emitter_think_guard() ->
     assert_eq!(reasoning, "<tool_call>");
     assert_eq!(content, "{\"ok\":true}");
 
+    // 6. StreamEmitter reliability: missing `</think>` shadow recovery, unclosed `<tool_call>`
+    //    recovery at EOS, no duplicates after `</think>`, and stop sequences ignored in `<think>`.
+    let close_id = tok.tool_call_close_id().ok_or("missing tool_call_close")?;
+    let declared = vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+        }
+    })];
+    let run_stream = |ids: &[TokenId],
+                      stops: &[String]|
+     -> (
+        Vec<String>,
+        String,
+        Option<crate::types::FinishReason>,
+        bool,
+    ) {
+        let (tx_s, mut rx_s) = tokio::sync::mpsc::unbounded_channel();
+        let mut em_s = StreamEmitter::new(
+            RequestId(7),
+            declared.clone(),
+            ReasoningEffort::High,
+            stops,
+            tokio_util::sync::CancellationToken::new(),
+            tx_s,
+        );
+        for &id in ids {
+            if !em_s.push_token(&tok, id) {
+                break;
+            }
+        }
+        let has_vis = em_s.has_visible_output_or_tool();
+        em_s.flush();
+        let (mut calls, mut txt) = (Vec::new(), String::new());
+        while let Ok(ev) = rx_s.try_recv() {
+            match ev {
+                GenerationEvent::ToolCall(tc) => {
+                    calls.push(format!("{}:{}", tc.name, tc.arguments["path"]));
+                }
+                GenerationEvent::Delta { content: c, .. } => txt.push_str(&c),
+                _ => {}
+            }
+        }
+        (calls, txt, em_s.finish_reason, has_vis)
+    };
+    let body_a = tok.encode_segment(
+        "\n<function=read_file>\n<parameter=path>\na.rs\n</parameter>\n</function>\n",
+        false,
+    );
+    let body_b = tok.encode_segment(
+        "\n<function=read_file>\n<parameter=path>\nb.rs\n</parameter>\n</function>\n",
+        false,
+    );
+
+    // 6a. Missing `</think>` before `<tool_call>...`: shadow recovers ToolCall + FinishReason::ToolCalls.
+    let mut seq_a = vec![open_id];
+    seq_a.extend_from_slice(&body_a);
+    seq_a.push(close_id);
+    seq_a.push(eos);
+    let (calls_a, txt_a, fr_a, vis_a) = run_stream(&seq_a, &[]);
+    assert!(vis_a);
+    assert_eq!(calls_a, vec!["read_file:\"a.rs\""]);
+    assert_eq!(txt_a, "");
+    assert_eq!(fr_a, Some(crate::types::FinishReason::ToolCalls));
+
+    // 6b. Mention inside `<think>` followed by real `</think>` + `<tool_call>`: no duplicate!
+    let mut seq_b = vec![open_id];
+    seq_b.extend_from_slice(&body_a);
+    seq_b.push(close_id);
+    seq_b.push(think_close);
+    seq_b.push(open_id);
+    seq_b.extend_from_slice(&body_b);
+    seq_b.push(close_id);
+    seq_b.push(eos);
+    let (calls_b, _, fr_b, _) = run_stream(&seq_b, &[]);
+    assert_eq!(calls_b, vec!["read_file:\"b.rs\""]);
+    assert_eq!(fr_b, Some(crate::types::FinishReason::ToolCalls));
+
+    // 6c. Unclosed `<tool_call>` at EOS after `</think>` still recovers ToolCall + ToolCalls reason.
+    let mut seq_c = vec![think_close, open_id];
+    seq_c.extend_from_slice(&body_a);
+    seq_c.push(eos);
+    let (calls_c, _, fr_c, _) = run_stream(&seq_c, &[]);
+    assert_eq!(calls_c, vec!["read_file:\"a.rs\""]);
+    assert_eq!(fr_c, Some(crate::types::FinishReason::ToolCalls));
+
+    // 6d. Stop sequence inside `<think>` does NOT prematurely kill the turn.
+    let mut seq_d = tok.encode_segment("STOP", false);
+    seq_d.push(think_close);
+    seq_d.extend(tok.encode_segment("hello", false));
+    seq_d.push(eos);
+    let (_, txt_d, fr_d, vis_d) = run_stream(&seq_d, &["STOP".to_owned()]);
+    assert!(vis_d);
+    assert_eq!(txt_d, "hello");
+    assert_eq!(fr_d, Some(crate::types::FinishReason::Stop));
+
+    // 6e. `<think>short</think>\n\n` has `has_visible_output_or_tool() == false` (triggers anti-EOS!).
+    let mut seq_e = tok.encode_segment("short", false);
+    seq_e.push(think_close);
+    seq_e.extend(tok.encode_segment("\n\n", false));
+    let (_, _, _, vis_e) = run_stream(&seq_e, &[]);
+    assert!(!vis_e);
+
+    // 6f. `max_tokens` truncation (no EOS -> finish_reason == None) MUST NOT emit truncated
+    //     `<tool_call>` or rewrite `None` (`Length`) into `ToolCalls`!
+    let mut seq_f = vec![think_close, open_id];
+    seq_f.extend_from_slice(&body_a);
+    let (calls_f, txt_f, fr_f, _) = run_stream(&seq_f, &[]);
+    assert_eq!(calls_f, Vec::<String>::new());
+    assert!(txt_f.starts_with("<tool_call>"));
+    assert_eq!(fr_f, None);
+
+    // 6g. Short content buffered in `StopSequenceFilter` still counts as visible output, while
+    //     an empty unclosed `<tool_call>` does NOT block anti-EOS recovery.
+    let mut seq_g = vec![think_close];
+    seq_g.extend(tok.encode_segment("ok", false));
+    let (_, txt_g, _, vis_g) = run_stream(&seq_g, &["\nObservation:".to_owned()]);
+    assert!(vis_g);
+    assert_eq!(txt_g, "ok");
+
+    let seq_h = vec![think_close, open_id];
+    let (_, _, _, vis_h) = run_stream(&seq_h, &[]);
+    assert!(!vis_h);
+
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

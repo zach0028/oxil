@@ -113,6 +113,8 @@ impl Qwen4Cache {
             }
         }
         if count > 0 {
+            oxil_backend::oxil_metal::clear_transient_residency();
+            oxil_backend::oxil_metal::qwen4_clear_batch_residency();
             batch.eval()?;
         }
         Ok(())

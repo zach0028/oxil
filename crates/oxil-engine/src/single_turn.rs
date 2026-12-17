@@ -33,6 +33,14 @@ pub(crate) enum SingleTurnResult {
     Promoted(Box<ActiveSlot>),
 }
 
+struct TransientResidencyGuard;
+
+impl Drop for TransientResidencyGuard {
+    fn drop(&mut self) {
+        oxil_backend::oxil_metal::clear_transient_residency();
+    }
+}
+
 /// Runs a solo `B == 1` turn with full `HotSession` + `DFlash2`/`SAM`/`MTP` acceleration.
 ///
 /// If a second request arrives while tokens remain and `rt.max_batch_size > 1`, yields cleanly
@@ -164,12 +172,15 @@ pub(crate) fn run_single_turn(
             &chunks,
             &flat_tokens,
             max_tokens,
+            &rt.memory_guard,
+            &rt.gpu_active_bytes,
         ),
     };
     let mut prefill = match prefill_res {
         Ok(p) => p,
         Err(e) => return Err((e, job, inflight_guard, active_guard, turn_had_media)),
     };
+    let _transient_res_guard = TransientResidencyGuard;
     let (prefill_ms, ssd_hydrate_ms) = (
         t_pre.elapsed().as_secs_f64() * 1_000.0,
         prefill.ssd_hydrate_ms,
@@ -186,7 +197,18 @@ pub(crate) fn run_single_turn(
                 let _ = dec.advance_token(&rt.tokenizer, tok);
             })
     } else {
-        sampler.sample_logits(&rt.backend, &prefill.logits)
+        let cand_tok = sampler.sample_logits(&rt.backend, &prefill.logits);
+        match cand_tok {
+            Ok(tok) if !job.req.tools.is_empty() && rt.tokenizer.is_eos(tok) => {
+                sampler.unrecord_token(tok);
+                tracing::warn!(
+                    req_id = job.req.id.0,
+                    "suppressed premature bare EOS on token 1 of tool-enabled turn"
+                );
+                sampler.sample_logits_excluding_eos(&prefill.logits, &rt.tokenizer)
+            }
+            other => other,
+        }
     };
     let first_tok = match first_tok_res {
         Ok(tok) => tok,
@@ -213,6 +235,7 @@ pub(crate) fn run_single_turn(
 
     // Immediate promotion if concurrent arrivals queued while this request was prefilling.
     if keep_going && remaining > 0 && has_pending_now() {
+        oxil_backend::oxil_metal::clear_transient_residency();
         drop(prefill.mtp_state);
         drop(prefill.dflash_ring);
         drop(prefill_snap);
@@ -246,10 +269,13 @@ pub(crate) fn run_single_turn(
             mtp_stats: None,
             constrained_steps: 0,
             batch_steps: 0,
+            did_empty_eos_recovery: false,
+            exclude_eos_next_step: false,
         })));
     }
 
     let mut constrained_steps = 0usize;
+    let mut recovery_desynced = false;
     let mut promoted_next_tok: Option<oxil_backend::TokenId> = None;
     let mtp_stats = if let Some(ref mut dec) = constrained {
         let mut handoff_tok = first_tok;
@@ -363,7 +389,9 @@ pub(crate) fn run_single_turn(
         phase_a_stats
     } else if keep_going && remaining > 0 {
         let track_seen = job.req.sampling.has_presence_penalty();
+        let has_tools = !job.req.tools.is_empty();
         let mut spec_emitted = Vec::new();
+        let mut empty_eos_triggered = false;
         let outcome = match run_decode_loop_yieldable(
             &rt.backend,
             &rt.model,
@@ -379,6 +407,10 @@ pub(crate) fn run_single_turn(
             remaining,
             &mut committed_tokens,
             |tok| {
+                if has_tools && rt.tokenizer.is_eos(tok) && !emitter.has_visible_output_or_tool() {
+                    empty_eos_triggered = true;
+                    return false;
+                }
                 let keep = emitter.push_token(&rt.tokenizer, tok);
                 if keep && track_seen {
                     spec_emitted.push(tok);
@@ -399,6 +431,86 @@ pub(crate) fn run_single_turn(
         }
         if outcome.yielded && max_tokens > emitter.completion_tokens {
             promoted_next_tok = Some(outcome.next_input_token);
+        } else if empty_eos_triggered
+            && !job.req.cancel.is_cancelled()
+            && emitter.finish_reason.is_none()
+            && max_tokens > emitter.completion_tokens + 1
+        {
+            let was_in_think = emitter.is_in_think();
+            let bridge_tok = if was_in_think {
+                rt.tokenizer.think_close_id()
+            } else {
+                rt.tokenizer.encode_segment("\n", false).first().copied()
+            };
+            if let Some(bridge) = bridge_tok
+                && emitter.push_token(&rt.tokenizer, bridge)
+            {
+                recovery_desynced = true;
+                sampler.record_external_token(bridge);
+                tracing::warn!(
+                    req_id = job.req.id.0,
+                    was_in_think,
+                    completion_tokens = emitter.completion_tokens,
+                    "recovered from premature empty EOS on tool-enabled turn"
+                );
+                if max_tokens > emitter.completion_tokens {
+                    let rec_logits =
+                        match rt.model.forward(&rt.backend, &[bridge], &mut prefill.cache) {
+                            Ok(l) => l,
+                            Err(e) => {
+                                return Err((
+                                    e.into(),
+                                    job,
+                                    inflight_guard,
+                                    active_guard,
+                                    turn_had_media,
+                                ));
+                            }
+                        };
+                    committed_tokens.push(bridge);
+                    let rec_tok =
+                        match sampler.sample_logits_excluding_eos(&rec_logits, &rt.tokenizer) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                return Err((e, job, inflight_guard, active_guard, turn_had_media));
+                            }
+                        };
+                    let rec_keep = emitter.push_token(&rt.tokenizer, rec_tok);
+                    let rem_after = max_tokens.saturating_sub(emitter.completion_tokens);
+                    if rec_keep && rem_after > 0 {
+                        let rec_out = match run_decode_loop_yieldable(
+                            &rt.backend,
+                            &rt.model,
+                            None,
+                            None,
+                            None,
+                            None,
+                            &mut prefill.cache,
+                            &job.req.sampling,
+                            &mut sampler,
+                            rec_tok,
+                            None,
+                            rem_after,
+                            &mut committed_tokens,
+                            |tok| emitter.push_token(&rt.tokenizer, tok),
+                            || job.req.cancel.is_cancelled(),
+                            has_pending_now,
+                        ) {
+                            Ok(o) => o,
+                            Err(e) => {
+                                return Err((e, job, inflight_guard, active_guard, turn_had_media));
+                            }
+                        };
+                        if rec_out.yielded && max_tokens > emitter.completion_tokens {
+                            promoted_next_tok = Some(rec_out.next_input_token);
+                        }
+                    }
+                }
+            } else if emitter.finish_reason.is_none() {
+                emitter.finish_reason = Some(FinishReason::Stop);
+            }
+        } else if empty_eos_triggered && emitter.finish_reason.is_none() {
+            emitter.finish_reason = Some(FinishReason::Stop);
         }
         outcome.stats
     } else {
@@ -406,6 +518,7 @@ pub(crate) fn run_single_turn(
     };
 
     if let Some(next_tok) = promoted_next_tok {
+        oxil_backend::oxil_metal::clear_transient_residency();
         drop(prefill.mtp_state);
         drop(prefill.dflash_ring);
         drop(prefill_snap);
@@ -439,6 +552,8 @@ pub(crate) fn run_single_turn(
             mtp_stats,
             constrained_steps,
             batch_steps: 0,
+            did_empty_eos_recovery: recovery_desynced,
+            exclude_eos_next_step: false,
         })));
     }
 
@@ -451,7 +566,10 @@ pub(crate) fn run_single_turn(
     cache_summary.ssd_total_bytes = rt.store.ssd_bytes_approx();
 
     let t_mat = Instant::now();
-    let draft_desynced = (constrained_steps > 0 || mtp_stats.is_none())
+    // Clear Metal 4 transient residency sets BEFORE `save_hot_session` moves or drops KV/ring
+    // buffers so MLX never frees or recycles allocations while still committed in a residency set.
+    oxil_backend::oxil_metal::clear_transient_residency();
+    let draft_desynced = (constrained_steps > 0 || recovery_desynced || mtp_stats.is_none())
         && (prefill.mtp_state.is_some() || prefill.dflash_ring.is_some())
         && committed_tokens.len() > flat_tokens.len();
     if let Err(e) = save_hot_session(
@@ -473,7 +591,20 @@ pub(crate) fn run_single_turn(
     let materialize_ms = t_mat.elapsed().as_secs_f64() * 1_000.0;
     cache_summary.hot_checkpoints = rt.hot_pool.last_active_checkpoints();
 
-    let finish_reason = emitter.finish_reason.unwrap_or(FinishReason::Length);
+    let finish_reason = emitter.finish_reason.take().unwrap_or(FinishReason::Length);
+    if !cancelled
+        && !job.req.tools.is_empty()
+        && emitter.completion_tokens > 0
+        && !emitter.has_visible_output_or_tool()
+    {
+        tracing::warn!(
+            req_id = job.req.id.0,
+            completion_tokens = emitter.completion_tokens,
+            think_chars = emitter.think_chars,
+            finish_reason = ?finish_reason,
+            "tool-enabled turn finished with empty visible content and zero tool calls"
+        );
+    }
     let (mem_after, phys_after) = (
         rt.backend.memory_stats(),
         current_phys_footprint().as_bytes(),

@@ -45,10 +45,10 @@ pub(crate) fn measure_and_publish(rt: &WorkerRuntime) -> (ByteBudget, ByteBudget
     (gpu, phys)
 }
 
-/// Minimum GPU working set (`32 GiB`, i.e. 48+ GB Macs) above which Soft reclamation also
-/// enforces Metal's 85% working-set residency ceiling (`40.8 GiB` on 64 GB) so wired GPU usage
-/// cannot sit in the dead zone between Metal's residency cap and `MemoryGuard`'s Soft threshold.
-const RESIDENCY_SOFT_MIN_WS_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// Minimum GPU working set (`16 GiB`, covering 24+ GB Macs) above which Soft reclamation also
+/// enforces Metal's 85% working-set residency ceiling (`14.45 GiB` on 24 GB, `40.8 GiB` on 64 GB)
+/// so wired GPU usage cannot sit in the dead zone between Metal's residency cap and `MemoryGuard`.
+const RESIDENCY_SOFT_MIN_WS_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Minimum cache headroom preserved above post-boot resident weights so a 48 GB Mac running a
 /// 34+ GB 6-bit model never thrashes HYPIC/checkpoints on every turn when weights exceed `85% ws`.
 const RESIDENCY_MIN_CACHE_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -154,7 +154,26 @@ pub(crate) fn reclaim_memory(
         evaluate_reclaim_pressure(rt, gpu, phys, headroom_bytes) == MemoryPressureLevel::Ok
     };
 
-    // Step 0: drain completed SSD handles & flush MLX Metal cache before dropping any live cache.
+    // Steps 0 & 1 always run non-destructively under kernel Warn/Critical; for destructive
+    // Steps 2..5 (VisionTower / HotRewind / HotSession), stop as soon as OXIL's own footprint
+    // drops below its soft watermark so macOS Yellow hysteresis never wipes caches twice per turn.
+    let is_footprint_ok = |rt: &WorkerRuntime| {
+        let (gpu, phys) = measure_and_publish(rt);
+        let projected = ByteBudget(
+            gpu.as_bytes()
+                .max(phys.as_bytes())
+                .saturating_add(headroom_bytes),
+        );
+        let eff_soft = effective_soft_ceiling_bytes(rt);
+        rt.memory_guard
+            .evaluate_footprint_only(projected, projected)
+            == MemoryPressureLevel::Ok
+            && gpu.as_bytes().saturating_add(headroom_bytes) <= eff_soft
+    };
+
+    // Step 0: drain completed SSD handles, release transient Metal 4 residency sets so evicted or
+    // recycled MLX buffers are never left dangling in a committed residency set, and flush cache.
+    oxil_backend::oxil_metal::clear_transient_residency();
     let drained_ssd = rt.store.drain_completed_ssd_writes();
     stats.hypic_entries_dropped = drained_ssd;
     rt.backend.clear_cache();
@@ -169,9 +188,9 @@ pub(crate) fn reclaim_memory(
     stats.hypic_ram_freed_bytes = hypic_before.saturating_sub(rt.store.total_bytes());
     if dropped_hypic > 0 || stats.hypic_ram_freed_bytes > 0 {
         rt.backend.clear_cache();
-        if is_ok(rt) {
-            return finish_reclaim(rt, hard, stats);
-        }
+    }
+    if is_footprint_ok(rt) {
+        return finish_reclaim(rt, hard, stats);
     }
 
     // Step 2: drop encoded visual embeddings unless an active multimodal request needs them.
@@ -179,7 +198,7 @@ pub(crate) fn reclaim_memory(
         stats.media_entries_cleared = rt.media_cache.clear();
         if stats.media_entries_cleared > 0 {
             rt.backend.clear_cache();
-            if is_ok(rt) {
+            if is_footprint_ok(rt) {
                 return finish_reclaim(rt, hard, stats);
             }
         }
@@ -193,7 +212,7 @@ pub(crate) fn reclaim_memory(
         rt.vision_resident.store(false, Ordering::Release);
         rt.text_turns_since_vision = 0;
         stats.vision_evicted = true;
-        if is_ok(rt) {
+        if is_footprint_ok(rt) {
             return finish_reclaim(rt, hard, stats);
         }
     }
@@ -202,7 +221,7 @@ pub(crate) fn reclaim_memory(
     stats.checkpoints_trimmed = rt.hot_pool.trim_checkpoints_all();
     if stats.checkpoints_trimmed > 0 {
         rt.backend.clear_cache();
-        if is_ok(rt) {
+        if is_footprint_ok(rt) {
             return finish_reclaim(rt, hard, stats);
         }
     }
@@ -211,7 +230,7 @@ pub(crate) fn reclaim_memory(
     stats.lru_slots_evicted = rt.hot_pool.evict_lru_keeping_mru();
     if stats.lru_slots_evicted > 0 {
         rt.backend.clear_cache();
-        if is_ok(rt) {
+        if is_footprint_ok(rt) {
             return finish_reclaim(rt, hard, stats);
         }
     }
@@ -316,6 +335,37 @@ pub(crate) fn finish_turn_housekeeping(
     if level != MemoryPressureLevel::Ok {
         let _ = reclaim_memory(rt, level == MemoryPressureLevel::Hard, false, 0);
     }
+}
+
+/// Checks unified memory pressure mid-prefill: evicts HYPIC RAM and flushes MLX cache on `Soft`,
+/// and aborts cleanly with [`EngineError::MemoryPressure`] if `Hard` persists after SSD drain.
+pub(crate) fn check_mid_prefill_pressure(rt: &mut WorkerRuntime) -> Result<(), EngineError> {
+    let (gpu, phys) = measure_and_publish(rt);
+    if rt.memory_guard.evaluate(gpu, phys) == MemoryPressureLevel::Ok {
+        return Ok(());
+    }
+    if rt.store.has_ssd_tier() {
+        let _ = rt.store.evict_ram_to_budget(0);
+    } else {
+        let _ = rt.store.evict_ram_for_pressure();
+    }
+    rt.backend.clear_cache();
+    let (mut gpu2, mut phys2) = measure_and_publish(rt);
+    if rt.memory_guard.evaluate(gpu2, phys2) == MemoryPressureLevel::Hard && rt.store.has_ssd_tier()
+    {
+        let _ = rt.store.flush_ssd();
+        let _ = rt.store.evict_ram_to_budget(0);
+        rt.backend.clear_cache();
+        (gpu2, phys2) = measure_and_publish(rt);
+    }
+    if rt.memory_guard.evaluate(gpu2, phys2) == MemoryPressureLevel::Hard {
+        return Err(EngineError::MemoryPressure {
+            observed: ByteBudget(gpu2.as_bytes().max(phys2.as_bytes())),
+            ceiling: rt.memory_guard.ceiling(),
+            retry_after_secs: rt.memory_guard.retry_after_secs(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

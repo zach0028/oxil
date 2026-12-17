@@ -246,6 +246,9 @@ pub(crate) fn run_batch_until_drained(
                 error = %err,
                 "batched decode step failed; failing active batch cleanly"
             );
+            // Clear per-stream Metal 4 residency sets BEFORE dropping active caches so MLX never
+            // frees or recycles buffers while still committed in a residency set.
+            Qwen4MoeModel::clear_direct_batch_residency();
             let msg = err.to_string();
             for slot in active.drain(..) {
                 let tx = slot.job.events_tx;
@@ -256,14 +259,12 @@ pub(crate) fn run_batch_until_drained(
                     oxil_models::ModelError::InvalidShape(msg.clone()),
                 )));
             }
-            // Clear residency & allocator caches and continue draining healthy `prefilling`/`pending`
-            // jobs so unrelated queued requests are never silently dropped on an active-batch fault.
-            Qwen4MoeModel::clear_direct_batch_residency();
             rt.backend.clear_cache();
         }
     }
 
-    // Drain cleanup: release cached per-stream Metal 4 residency sets and run idle housekeeping.
+    // Drain cleanup: release cached Metal 4 residency sets and run idle housekeeping.
+    oxil_backend::oxil_metal::clear_transient_residency();
     Qwen4MoeModel::clear_direct_batch_residency();
     rt.backend.clear_cache();
     finish_turn_housekeeping(rt, had_any_media, true);
@@ -469,8 +470,9 @@ fn can_admit_next_pending(
     {
         return true;
     }
-    // Batch text streams do not use `HotSessionPool`: evict an idle solo MRU hot session if
-    // it is the only thing blocking batch admission on 24–48 GB Macs.
+    // Batch text streams do not use `HotSessionPool`: release Metal 4 transient residency before
+    // evicting an idle solo MRU hot session so freed KV buffers are never left committed.
+    oxil_backend::oxil_metal::clear_transient_residency();
     if rt.hot_pool.evict_all() > 0 {
         rt.backend.clear_cache();
         let (gpu2, phys2) = measure_and_publish(rt);
@@ -518,6 +520,9 @@ fn run_demoted_dflash_slot(rt: &mut WorkerRuntime, mut slot: ActiveSlot) -> Opti
         || cancel.is_cancelled(),
         || can_batch && rt.pending_chats.load(Ordering::Acquire) > 0,
     );
+    // Clear Metal 4 transient residency (both DFlash2 ring + Qwen4 cache) BEFORE dropping `ring`,
+    // finalizing/dropping `slot.cache`, or returning `slot` to continuous batching.
+    oxil_backend::oxil_metal::clear_transient_residency();
     drop(ring);
     match res {
         Ok(outcome) => {

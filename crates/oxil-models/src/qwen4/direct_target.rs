@@ -137,6 +137,7 @@ impl Qwen4MoeModel {
                         false
                     };
                     if cur_cap < needed || dtype_mismatch {
+                        oxil_metal::clear_transient_residency();
                         reserve_attention_cache_typed(backend, c, &self.config, needed, act_f16)?;
                     }
                     let cr = fa.indexer.compress_ratio;
@@ -155,6 +156,7 @@ impl Qwen4MoeModel {
                             .unwrap_or(0)
                             < min_blks
                     {
+                        oxil_metal::clear_transient_residency();
                         let cap_b = min_blks.next_multiple_of(64);
                         let fresh = alloc_zeros_act(
                             backend,
@@ -196,6 +198,7 @@ impl Qwen4MoeModel {
                             .unwrap_or(0)
                             < cr
                     {
+                        oxil_metal::clear_transient_residency();
                         let fresh =
                             alloc_zeros_act(backend, &[1, to_i32(cr)?, to_i32(idx_dim)?], act_f16)?;
                         let next = if let Some(old) = c.raw_index_tail.take()
@@ -229,6 +232,7 @@ impl Qwen4MoeModel {
                         && eff_blks > direct_limit
                         && fa.indexer.block_topk <= page_topk.saturating_mul(QUEST_PAGE_BLOCKS);
                     if use_quest && c.pooled_blocks / QUEST_PAGE_BLOCKS > c.quest_pages {
+                        oxil_metal::clear_transient_residency();
                         QsaIndexer::flush_quest_pages(backend, c)?;
                     }
                     if use_quest

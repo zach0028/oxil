@@ -133,6 +133,11 @@ impl TokenSampler {
         let _ = self.record_emitted(tok);
     }
 
+    /// Reverses a speculative `seen_tokens` insertion when a sampled premature EOS is suppressed.
+    pub(crate) fn unrecord_token(&mut self, tok: TokenId) {
+        self.seen_tokens.remove(&tok.0);
+    }
+
     /// Returns the internal `SplitMix64` PRNG state for lossless promotion/demotion handoff.
     #[must_use]
     pub(crate) const fn rng_state(&self) -> u64 {
@@ -325,6 +330,22 @@ impl TokenSampler {
         self.sample_from_slice_opt_record(logits, true)
     }
 
+    /// Samples one token from `logits` while masking out all EOS token IDs (`eos_ids`), used only
+    /// for one-shot recovery when a tool-enabled turn attempts a premature empty EOS.
+    pub(crate) fn sample_logits_excluding_eos(
+        &mut self,
+        logits: &Tensor,
+        tokenizer: &oxil_models::Qwen4Tokenizer,
+    ) -> Result<TokenId, EngineError> {
+        let mut values = logits.to_vec_f32()?;
+        for &eos in tokenizer.eos_ids() {
+            if let Some(slot) = values.get_mut(eos.0 as usize) {
+                *slot = f32::NEG_INFINITY;
+            }
+        }
+        Ok(self.sample_from_slice(&values))
+    }
+
     /// Variant of [`Self::sample_from_slice`] allowing callers to defer `seen_tokens` insertion.
     #[must_use]
     pub(crate) fn sample_from_slice_opt_record(&mut self, logits: &[f32], record: bool) -> TokenId {
@@ -480,12 +501,6 @@ impl ThinkStreamSplitter {
         self.in_think
     }
 
-    /// Returns any held-back partial `</think>` suffix currently buffered.
-    #[must_use]
-    pub(crate) fn pending_str(&self) -> &str {
-        &self.pending
-    }
-
     /// Consumes a streamed text chunk and returns `(reasoning_delta, content_delta)`.
     pub fn push(&mut self, chunk: &str) -> (String, String) {
         if !self.in_think {
@@ -586,10 +601,10 @@ impl StopSequenceFilter {
         (emit, None)
     }
 
-    /// Returns any held-back stop-sequence prefix currently buffered.
+    /// Returns `true` when held-back stop-sequence bytes contain non-whitespace visible content.
     #[must_use]
-    pub(crate) fn pending_str(&self) -> &str {
-        &self.pending
+    pub(crate) fn has_non_ws_pending(&self) -> bool {
+        self.pending.chars().any(|c| !c.is_whitespace())
     }
 
     /// Flushes remaining buffered text when generation ends without matching a stop sequence.

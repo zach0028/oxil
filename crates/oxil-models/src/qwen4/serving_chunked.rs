@@ -412,11 +412,23 @@ impl ChunkedPrefillDriver {
                 decay_threshold,
                 mut prof,
             } => {
+                let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
+                let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
+                let hypic_ram_budget = if tight_ws {
+                    64 * 1024 * 1024
+                } else {
+                    256 * 1024 * 1024
+                };
                 let chunk_tokens = &self.chunks[chunk_idx];
                 let is_last = chunk_idx + 1 == self.chunks.len();
-                let should_cache = !is_last
-                    || (self.chunks.len() > 1 && chunk_tokens.len() >= MIN_AFFINE_CHUNK_TOKENS)
-                    || chunk_tokens.len() >= MIN_SINGLE_CHUNK_CACHE_TOKENS;
+                let allow_ram_only = store.has_ssd_tier()
+                    || !tight_ws
+                    || running_tokens.saturating_add(chunk_tokens.len() - sub_offset) <= 4_096;
+                let should_cache = allow_ram_only
+                    && (!is_last
+                        || (self.chunks.len() > 1
+                            && chunk_tokens.len() >= MIN_AFFINE_CHUNK_TOKENS)
+                        || chunk_tokens.len() >= MIN_SINGLE_CHUNK_CACHE_TOKENS);
                 let is_prefix_only = chunk_idx == 0
                     || chunk_tokens.len() < MIN_AFFINE_CHUNK_TOKENS
                     || (is_last && chunk_tokens.len() <= seam_tokens * 2);
@@ -534,8 +546,11 @@ impl ChunkedPrefillDriver {
                         store.insert_chunk_checked(entry, Some(boundary))?;
                         ssd_recorded_chunks += 1;
                         if store.has_ssd_tier() {
-                            let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
+                            let _ = store.evict_ram_to_budget(hypic_ram_budget);
                         }
+                    }
+                    if tight_ws {
+                        backend.clear_cache();
                     }
                     chunk_idx += 1;
                     sub_offset = 0;
@@ -545,7 +560,7 @@ impl ChunkedPrefillDriver {
                 if chunk_idx >= self.chunks.len() {
                     cache.materialize(backend)?;
                     if store.has_ssd_tier() {
-                        let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
+                        let _ = store.evict_ram_to_budget(hypic_ram_budget);
                     }
                     if report.recomputed_tokens >= 1_024 {
                         backend.clear_cache();

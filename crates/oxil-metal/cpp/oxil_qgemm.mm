@@ -404,9 +404,15 @@ void oxil_metal_commit_weights() {
   }
 }
 
+void oxil_metal_clear_transient_residency() {
+  @autoreleasepool {
+    oxil_metal_dflash_clear_residency_and_run(oxil_metal_qwen4_clear_transient_residency, false);
+  }
+}
+
 void oxil_metal_clear_weights() {
   @autoreleasepool {
-    oxil_metal_dflash_clear_residency_and_run(oxil_metal_qwen4_clear_all_residency);
+    oxil_metal_dflash_clear_residency_and_run(oxil_metal_qwen4_clear_all_residency, true);
   }
 }
 

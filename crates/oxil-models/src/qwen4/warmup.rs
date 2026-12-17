@@ -22,6 +22,14 @@ use crate::qwen4::{AttentionBranch, CaptureOptions, Qwen4DecoderLayer, Qwen4MoeM
 const WARMUP_PREFILL_LEN: usize = 16;
 const WARMUP_KV_CAP: usize = 64;
 
+struct WarmupTransientGuard;
+
+impl Drop for WarmupTransientGuard {
+    fn drop(&mut self) {
+        oxil_backend::oxil_metal::clear_transient_residency();
+    }
+}
+
 impl Qwen4MoeModel {
     /// Pre-compiles Metal shaders for prefill (`L=16`), decode (`L=1`), optional `MTP` (`L=2`),
     /// optional `DFlash2` (`L=8` verify + `L=7` draft), and optional `ViT` (`1x2x2` patches).
@@ -174,6 +182,11 @@ impl Qwen4MoeModel {
         };
         let act_is_f16 = plan.act_is_f16;
         let mut dc = self.new_cache_with_kv_mode(kv_mode);
+        let mut df_ring = dflash.map(DFlash2DraftModel::new_ring);
+        let mut direct_taps = None;
+        // Declared AFTER `dc`, `df_ring`, and `direct_taps` so Rust LIFO drop order ALWAYS
+        // clears Metal 4 transient residency BEFORE any warmup buffer is freed (even on `?`).
+        let _warmup_res_guard = WarmupTransientGuard;
         let (tap_layers, tap_mode, tap_w) = match dflash {
             Some(df) => (
                 df.config().target_layer_ids.as_slice(),
@@ -184,7 +197,6 @@ impl Qwen4MoeModel {
         };
         let toks8 = [TokenId(1); 8];
         let lin8 = [-1i8, 0, 1, 2, 3, 4, 5, 6];
-        let mut direct_taps = None;
         if let Some(out) = self.try_forward_verify_direct(
             backend,
             &toks8,
@@ -216,10 +228,9 @@ impl Qwen4MoeModel {
         // Pre-compile sparse QSA selection & attention PSOs (`> 2K` contexts) and persist the
         // binary archive so the first long-context cold decode never stalls on Metal JIT.
         oxil_backend::oxil_metal::qwen4_warmup_sparse(act_is_f16);
-        if let Some(df) = dflash
+        if let Some((df, ring)) = dflash.zip(df_ring.as_mut())
             && df.resolve_direct_plan(self, backend)?.is_some()
         {
-            let mut ring = df.new_ring();
             let raw_arg = direct_taps
                 .as_ref()
                 .map(|(_, raw, f16, n)| (*raw, *f16, *n));
@@ -227,12 +238,11 @@ impl Qwen4MoeModel {
                 self,
                 backend,
                 TokenId(1),
-                &mut ring,
+                ring,
                 raw_arg,
                 0.0,
                 &[],
             )?;
-            drop(direct_taps);
         }
         Ok(())
     }

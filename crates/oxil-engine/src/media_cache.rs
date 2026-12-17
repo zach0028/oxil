@@ -368,6 +368,8 @@ pub(crate) fn run_multimodal_prefill(
             } => {
                 // Interactive image/video sessions should occupy a free pool slot so Turn 2+
                 // follow-ups about the same visual hit `hot_live` without evicting large text slots.
+                // Clear Metal 4 transient residency before evicting cached KV/ring buffers.
+                oxil_backend::oxil_metal::clear_transient_residency();
                 let keep_parked = parked_side && !hot_pool.has_free_slot();
                 let evicted = if keep_parked {
                     hot_pool.evict_lru_for_parked_side(prep.flat_tokens.len(), kv_mode)

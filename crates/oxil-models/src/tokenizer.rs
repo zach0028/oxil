@@ -187,6 +187,12 @@ impl Qwen4Tokenizer {
         self.eos_ids.contains(&id)
     }
 
+    /// Returns all EOS token IDs (`<|im_end|>`, `<|endoftext|>`, etc.) for O(1) logit masking.
+    #[must_use]
+    pub fn eos_ids(&self) -> &[TokenId] {
+        &self.eos_ids
+    }
+
     /// Token ID of `<|im_end|>` if present.
     #[must_use]
     pub const fn im_end_id(&self) -> Option<TokenId> {

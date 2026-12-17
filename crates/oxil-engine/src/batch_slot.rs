@@ -15,7 +15,8 @@ use crate::grammar::{ConstrainedDecoder, ThinkStep};
 use crate::media_cache::{PreparedMultimodal, prepare_multimodal_inputs, run_multimodal_prefill};
 use crate::memory::{MemoryPressureLevel, current_phys_footprint};
 use crate::reclaim::{
-    evaluate_reclaim_pressure, evict_vision_if_tight_after_encode, reclaim_memory,
+    check_mid_prefill_pressure, evaluate_reclaim_pressure, evict_vision_if_tight_after_encode,
+    reclaim_memory,
 };
 use crate::runtime::WorkerRuntime;
 use crate::sampler::{BatchPrunePlan, TokenSampler};
@@ -52,10 +53,15 @@ pub(crate) struct ActiveSlot {
     pub(crate) mtp_stats: Option<MtpDecodeStats>,
     pub(crate) constrained_steps: usize,
     pub(crate) batch_steps: usize,
+    pub(crate) did_empty_eos_recovery: bool,
+    pub(crate) exclude_eos_next_step: bool,
 }
 
 impl ActiveSlot {
     pub(crate) fn batch_prune_plan(&self, vocab_len: usize) -> BatchPrunePlan {
+        if self.exclude_eos_next_step {
+            return BatchPrunePlan::FullRowFallback;
+        }
         match self.constrained.as_ref() {
             Some(dec) => dec.batch_prune_plan(&self.sampler, vocab_len),
             None => self.sampler.batch_prune_plan(),
@@ -253,7 +259,11 @@ pub(crate) fn step_inflight_prefill(
     let t_step = Instant::now();
     let done = match &mut prefill.driver {
         PrefillDriverKind::Text(driver) => {
-            driver.step(&rt.model, &rt.backend, &mut rt.store, sub_chunk_budget)?
+            let step = driver.step(&rt.model, &rt.backend, &mut rt.store, sub_chunk_budget)?;
+            if step.is_none() {
+                check_mid_prefill_pressure(rt)?;
+            }
+            step
         }
         PrefillDriverKind::Multimodal(prep) => {
             let run = run_multimodal_prefill(
@@ -360,7 +370,18 @@ pub(crate) fn finish_prefill_to_slot(
                 let _ = dec.advance_token(&rt.tokenizer, tok);
             })
     } else {
-        sampler.sample_logits(&rt.backend, &done.logits)
+        let cand_tok = sampler.sample_logits(&rt.backend, &done.logits);
+        match cand_tok {
+            Ok(tok) if !prefill.job.req.tools.is_empty() && rt.tokenizer.is_eos(tok) => {
+                sampler.unrecord_token(tok);
+                tracing::warn!(
+                    req_id = prefill.job.req.id.0,
+                    "suppressed premature bare EOS on token 1 of batched tool-enabled turn"
+                );
+                sampler.sample_logits_excluding_eos(&done.logits, &rt.tokenizer)
+            }
+            other => other,
+        }
     };
     let first_tok = match first_tok_res {
         Ok(tok) => tok,
@@ -415,6 +436,8 @@ pub(crate) fn finish_prefill_to_slot(
         mtp_stats: None,
         constrained_steps: 0,
         batch_steps: 0,
+        did_empty_eos_recovery: false,
+        exclude_eos_next_step: false,
     };
 
     if !keep_going || slot.remaining_tokens() == 0 {
@@ -566,7 +589,15 @@ fn sample_single_row_tier2(
     } else {
         backend.slice(logits, &[0, row_i32, 0], &[1, row_i32 + 1, vocab_i32])?
     };
-    let vals = row_slice.to_vec_f32()?;
+    let mut vals = row_slice.to_vec_f32()?;
+    if slot.exclude_eos_next_step {
+        slot.exclude_eos_next_step = false;
+        for &eos in tokenizer.eos_ids() {
+            if let Some(v) = vals.get_mut(eos.0 as usize) {
+                *v = f32::NEG_INFINITY;
+            }
+        }
+    }
     if is_phase_b && let Some(dec) = slot.constrained.as_ref() {
         return Ok(dec.sample_from_full_row(&vals, &mut slot.sampler, tokenizer));
     }
@@ -613,6 +644,33 @@ pub(crate) fn apply_sampled_token(
         return keep && slot.remaining_tokens() > 0;
     }
 
+    if !slot.job.req.tools.is_empty()
+        && tokenizer.is_eos(sampled)
+        && !slot.emitter.has_visible_output_or_tool()
+        && !slot.did_empty_eos_recovery
+        && slot.remaining_tokens() > 1
+    {
+        slot.did_empty_eos_recovery = true;
+        slot.sampler.unrecord_token(sampled);
+        let bridge = if slot.emitter.is_in_think() {
+            tokenizer.think_close_id()
+        } else {
+            tokenizer.encode_segment("\n", false).first().copied()
+        };
+        if let Some(emit_tok) = bridge {
+            slot.exclude_eos_next_step = true;
+            tracing::warn!(
+                req_id = slot.job.req.id.0,
+                was_in_think = slot.emitter.is_in_think(),
+                "recovered from premature empty EOS on batched tool-enabled turn"
+            );
+            slot.sampler.record_external_token(emit_tok);
+            slot.next_input_token = emit_tok;
+            let keep = slot.emitter.push_token(tokenizer, emit_tok);
+            return keep && slot.remaining_tokens() > 0;
+        }
+    }
+
     slot.next_input_token = sampled;
     let keep = slot.emitter.push_token(tokenizer, sampled);
     keep && slot.remaining_tokens() > 0
@@ -629,9 +687,29 @@ pub(crate) fn finalize_slot(rt: &mut WorkerRuntime, mut slot: ActiveSlot, force_
     }
     let live_kv_bytes = slot.cache.kv_nbytes();
     let live_indexer_bytes = slot.cache.indexer_nbytes();
+    // Release per-stream Metal 4 residency before dropping `slot.cache` so MLX never recycles a
+    // freed KV/GDN MTLBuffer while it is still committed in `OxilBatchResidency`.
+    oxil_models::Qwen4MoeModel::clear_direct_batch_residency();
     drop(slot.cache);
 
-    let finish_reason = slot.emitter.finish_reason.unwrap_or(FinishReason::Length);
+    let finish_reason = slot
+        .emitter
+        .finish_reason
+        .take()
+        .unwrap_or(FinishReason::Length);
+    if !cancelled
+        && !slot.job.req.tools.is_empty()
+        && slot.emitter.completion_tokens > 0
+        && !slot.emitter.has_visible_output_or_tool()
+    {
+        tracing::warn!(
+            req_id = slot.job.req.id.0,
+            completion_tokens = slot.emitter.completion_tokens,
+            think_chars = slot.emitter.think_chars,
+            finish_reason = ?finish_reason,
+            "batched tool-enabled turn finished with empty visible content and zero tool calls"
+        );
+    }
     let (mem_after, phys_after) = (
         rt.backend.memory_stats(),
         current_phys_footprint().as_bytes(),

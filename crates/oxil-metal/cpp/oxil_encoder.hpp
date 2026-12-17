@@ -126,6 +126,14 @@ class OxilTransientResidency {
       const std::vector<id<MTLBuffer>>& step_bufs,
       const char* label_prefix);
   void clear();
+  void clear_step() {
+#if OXIL_HAS_METAL32_SDK
+    if (@available(macOS 15.0, *)) {
+      if (step_res_ && !step_sig_.empty()) { [step_res_ removeAllAllocations]; [step_res_ commit]; }
+      step_sig_.clear();
+    }
+#endif
+  }
 
  private:
 #if OXIL_HAS_METAL32_SDK
@@ -153,6 +161,14 @@ class OxilBatchResidency {
       const std::vector<id<MTLBuffer>>& step_bufs,
       const char* label_prefix);
   void clear();
+  void clear_step() {
+#if OXIL_HAS_METAL32_SDK
+    if (@available(macOS 15.0, *)) {
+      if (step_res_ && !step_sig_.empty()) { [step_res_ removeAllAllocations]; [step_res_ commit]; }
+      step_sig_.clear();
+    }
+#endif
+  }
 
  private:
 #if OXIL_HAS_METAL32_SDK

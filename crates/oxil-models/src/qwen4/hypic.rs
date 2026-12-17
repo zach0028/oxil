@@ -79,6 +79,7 @@ impl Qwen4MoeModel {
             let opts = StreamRecordOpts {
                 seam_tokens: cfg.seam_tokens,
                 is_prefix_only,
+                capture_qsa: true,
                 decay_threshold: cfg.decay_threshold,
                 kv_mode,
                 chunk_start_global: total_tokens,

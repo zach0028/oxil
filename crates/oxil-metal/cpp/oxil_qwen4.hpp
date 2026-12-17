@@ -78,6 +78,9 @@ Qwen4StepOut oxil_metal_qwen4_forward_batch_step(
 // Releases cached per-stream Metal 4 residency sets (call when batch drains to B=0).
 void oxil_metal_qwen4_clear_batch_residency();
 
+// Releases single-stream transient Metal 4 residency caches (call before freeing/recycling MLX KV).
+void oxil_metal_qwen4_clear_transient_residency();
+
 // Releases both single-stream and batched Metal 4 residency caches (called on model unload).
 void oxil_metal_qwen4_clear_all_residency();
 

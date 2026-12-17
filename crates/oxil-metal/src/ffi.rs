@@ -309,6 +309,7 @@ pub(crate) mod raw {
 
         fn oxil_metal_pin_weight(mtl_buf: u64);
         fn oxil_metal_commit_weights();
+        fn oxil_metal_clear_transient_residency();
         fn oxil_metal_clear_weights();
         fn oxil_metal_resident_count() -> u64;
 

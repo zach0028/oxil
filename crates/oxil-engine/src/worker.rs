@@ -181,10 +181,16 @@ impl InferenceEngine {
         &self.info
     }
 
-    /// Returns the most recently observed active GPU memory footprint.
+    /// Returns the live active GPU memory footprint from `libmlx` (falling back to the last
+    /// published worker watermark when `libmlx` reports zero).
     #[must_use]
     pub fn gpu_active_bytes(&self) -> ByteBudget {
-        ByteBudget(self.gpu_active_bytes.load(Ordering::Relaxed))
+        let live = oxil_backend::MlxBackend::live_active_memory_bytes();
+        if live.as_bytes() > 0 {
+            live
+        } else {
+            ByteBudget(self.gpu_active_bytes.load(Ordering::Relaxed))
+        }
     }
 
     /// Returns `true` when `Qwen4VisionTower` weights (`~893 MB` BF16) are currently in GPU RAM.

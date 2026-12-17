@@ -459,7 +459,6 @@ void OxilContext::clear_weight_residency() {
         }
       }
 #endif
-      [set endResidency];
       [set removeAllAllocations];
       [set commit];
     }
@@ -494,17 +493,17 @@ void OxilContext::ensure_weight_residency_m3() {
   if (weight_m3_ready_.load(std::memory_order_acquire)) return;
   if (@available(macOS 15.0, *)) {
     std::lock_guard<std::mutex> lk(res_mu_);
+    weight_m4_ready_.store(false, std::memory_order_release);
     for (auto& shard : weight_shards_) {
       id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(shard.set);
       if (!set) continue;
-      // On M4 -> M3 cap fallback, detach shards from the unused Metal 4 queue so both queues
-      // never pin 30+ GB simultaneously under tight RAM.
+      // Keep weight shards attached to only one active queue at a time (M3 xor M4) so both
+      // queues never hold competing residency bindings simultaneously under tight RAM.
 #if OXIL_HAS_METAL4_SDK
       if (@available(macOS 26.0, *)) {
-        if (weight_residency_capped_ && shard.attached_m4 && queue_m4_) {
+        if (shard.attached_m4 && queue_m4_) {
           [queue_m4_ removeResidencySet:set];
           shard.attached_m4 = false;
-          weight_m4_ready_.store(false, std::memory_order_release);
         }
       }
 #endif
@@ -530,9 +529,14 @@ void OxilContext::ensure_weight_residency_m4() {
   if (@available(macOS 26.0, *)) {
     if (!queue_m4_) return;
     std::lock_guard<std::mutex> lk(res_mu_);
+    weight_m3_ready_.store(false, std::memory_order_release);
     for (auto& shard : weight_shards_) {
       id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(shard.set);
       if (!set) continue;
+      if (shard.attached_m3 && queue_m3_) {
+        [queue_m3_ removeResidencySet:set];
+        shard.attached_m3 = false;
+      }
       if (shard.dirty) {
         [set commit];
         shard.dirty = false;

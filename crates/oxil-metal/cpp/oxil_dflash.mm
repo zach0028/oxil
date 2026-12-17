@@ -261,6 +261,7 @@ struct DFlashRuntime {
       const std::uint64_t alloc_p =
           ((std::max(private_need, cur_p * 2ULL) + (4ULL << 20) - 1ULL) & ~((4ULL << 20) - 1ULL));
       const std::uint64_t alloc_s = std::max(shared_need, cur_s * 2ULL);
+      if (arena) transient_res.clear();
       arena = std::make_unique<OxilArena>(OxilContext::instance().device(), alloc_p, alloc_s);
     }
     arena->reset_scratch();
@@ -749,6 +750,7 @@ DFlashStepOut oxil_metal_dflash_step(
     qwen4_wait_before_m4_commit(stream);
     stream.commit_and_wait();
     stream_guard.armed = false;
+    rt.transient_res.clear_step();
 
     DFlashStepOut result;
     const auto* ids_p = static_cast<const std::uint32_t*>(arena.shared_ptr(off_ids));
@@ -773,12 +775,12 @@ DFlashStepOut oxil_metal_dflash_step(
   }
 }
 
-void oxil_metal_dflash_clear_residency_and_run(void (*fn)()) {
+void oxil_metal_dflash_clear_residency_and_run(void (*fn)(), bool reset_pinned_epoch) {
   @autoreleasepool {
     auto& rt = df_runtime();
     std::lock_guard<std::mutex> lock(rt.mu);
     rt.transient_res.clear();
-    rt.pinned_epoch = 0;
+    if (reset_pinned_epoch) rt.pinned_epoch = 0;
     if (fn) fn();
   }
 }

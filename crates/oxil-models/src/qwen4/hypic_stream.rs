@@ -25,6 +25,7 @@ use crate::qwen4::{CaptureOptions, Qwen4MoeModel};
 pub(super) struct StreamRecordOpts {
     pub(super) seam_tokens: usize,
     pub(super) is_prefix_only: bool,
+    pub(super) capture_qsa: bool,
     pub(super) decay_threshold: f32,
     pub(super) kv_mode: KvQuantMode,
     pub(super) chunk_start_global: usize,
@@ -46,6 +47,7 @@ impl Qwen4MoeModel {
         let StreamRecordOpts {
             seam_tokens,
             is_prefix_only,
+            capture_qsa,
             decay_threshold,
             kv_mode,
             chunk_start_global,
@@ -90,7 +92,15 @@ impl Qwen4MoeModel {
                     self.forward_hidden_capturing(backend, sub_toks, cache, sub_opts)?;
                 (h, rq, pg, None)
             };
-            let comp_qsa = if prof.enabled {
+            let comp_qsa = if !capture_qsa {
+                let mut fb = backend.eval_batch();
+                fb.push(&hidden);
+                if let Some(taps) = maybe_taps.as_ref() {
+                    fb.push(taps);
+                }
+                fb.eval()?;
+                Vec::new()
+            } else if prof.enabled {
                 let mut fb = backend.eval_batch();
                 fb.push(&hidden);
                 if let Some(taps) = maybe_taps.as_ref() {
@@ -159,8 +169,10 @@ impl Qwen4MoeModel {
                 }
             }
 
-            for (layer_slot, q_part) in qsa_parts.iter_mut().zip(comp_qsa) {
-                layer_slot.push(q_part);
+            if capture_qsa {
+                for (layer_slot, q_part) in qsa_parts.iter_mut().zip(comp_qsa) {
+                    layer_slot.push(q_part);
+                }
             }
 
             if !is_prefix_only {
@@ -185,7 +197,7 @@ impl Qwen4MoeModel {
             last_hidden = Some(hidden);
             offset = end;
             sub_idx += 1;
-            if (step_cap <= 512 || sub_idx.is_multiple_of(2)) && offset < chunk_tokens.len() {
+            if step_cap <= 512 || (sub_idx.is_multiple_of(2) && offset < chunk_tokens.len()) {
                 let t_c = prof.tick();
                 backend.clear_cache();
                 RecordProfiler::add(&mut prof.clear_ms, t_c);
@@ -194,6 +206,9 @@ impl Qwen4MoeModel {
 
         let final_hidden =
             last_hidden.ok_or_else(|| ModelError::InvalidShape("empty recorded chunk".into()))?;
+        if !capture_qsa {
+            return Ok((final_hidden, Vec::new(), Vec::new()));
+        }
         let t_cat = prof.tick();
         let mut merged_qsa = Vec::with_capacity(n_qsa);
         let mut qsa_batch = backend.eval_batch();

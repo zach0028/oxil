@@ -4,6 +4,7 @@
 #include "mlx/version.h"
 
 #include <algorithm>
+#include <atomic>
 #ifdef __APPLE__
 #include <Availability.h>
 #endif
@@ -74,6 +75,10 @@ std::uint64_t recommended_working_set_bytes() {
   return 0;
 }
 
+namespace {
+std::atomic<bool> g_gpu_inited{false};
+}  // namespace
+
 bool gpu_is_available() {
   static std::once_flag env_tune_once;
   std::call_once(env_tune_once, []() {
@@ -91,16 +96,21 @@ bool gpu_is_available() {
   if (ok) {
     static std::once_flag init_mem_once;
     std::call_once(init_mem_once, []() {
-      // Scale freed MLX allocator cache by GPU working set (256 MiB <= 24 GiB, 512 MiB <= 40 GiB,
-      // 1 GiB > 40 GiB) so compact Macs never hoard freed Metal buffers inside phys_footprint,
-      // and wire up to 85% of Apple Silicon's recommended working set so weights stay resident.
+      // Scale freed MLX allocator cache and per-CB buffer ceiling by GPU working set so 24 GB Macs
+      // (`ws <= 20 GiB`) flush prefill sub-steps promptly instead of hoarding multi-GB transient
+      // buffers inside `phys_footprint`.
       const std::uint64_t ws = recommended_working_set_bytes();
       constexpr std::uint64_t kGiB = 1024ULL << 20;
-      const std::size_t cache_limit = (ws > 0 && ws <= 24ULL * kGiB)
-                                          ? (256ULL << 20)
-                                          : (ws > 0 && ws <= 40ULL * kGiB)
-                                                ? (512ULL << 20)
-                                                : (1024ULL << 20);
+      if (ws > 0 && ws <= 20ULL * kGiB && std::getenv("MLX_MAX_MB_PER_BUFFER") == nullptr) {
+        mx::config::update("MLX_MAX_MB_PER_BUFFER", 512);
+      }
+      const std::size_t cache_limit = (ws > 0 && ws <= 20ULL * kGiB)
+                                          ? (128ULL << 20)
+                                          : (ws > 0 && ws <= 24ULL * kGiB)
+                                                ? (256ULL << 20)
+                                                : (ws > 0 && ws <= 40ULL * kGiB)
+                                                      ? (512ULL << 20)
+                                                      : (1024ULL << 20);
       mx::set_cache_limit(cache_limit);
       // On macOS 15+ (Darwin >= 24) built with macOS 15+ SDK, Direct Metal (`oxil-metal`,
       // Metal 3 or Metal 4) owns sharded `MTLResidencySet`s for static weights. Leaving libmlx's
@@ -126,11 +136,15 @@ bool gpu_is_available() {
       if (ws > 0 && !skip_wired) {
         mx::set_wired_limit(static_cast<std::size_t>((ws * 85ULL) / 100ULL));
       }
+      g_gpu_inited.store(true, std::memory_order_release);
     });
   }
   return ok;
 }
-std::uint64_t active_memory_bytes() { return static_cast<std::uint64_t>(mx::get_active_memory()); }
+std::uint64_t active_memory_bytes() {
+  if (!g_gpu_inited.load(std::memory_order_acquire)) return 0;
+  return static_cast<std::uint64_t>(mx::get_active_memory());
+}
 std::uint64_t peak_memory_bytes() { return static_cast<std::uint64_t>(mx::get_peak_memory()); }
 void reset_peak_memory() { mx::reset_peak_memory(); }
 
