@@ -494,8 +494,11 @@ DFlashStepOut oxil_metal_dflash_step(
           ctx_h, n_ctx, H, plan.rms_norm_eps, nf16);
       stream.barrier();
 
-      bool prescale_ctx = (n_ctx >= 3u);
-      for (const auto& ly : plan.layers) prescale_ctx = prescale_ctx || (ly.kv_proj.kind == 0u);
+      const bool bf16_hw = OxilContext::instance().caps().has_metal32_bfloat;
+      bool prescale_ctx = !bf16_hw && (n_ctx >= 3u);
+      if (!bf16_hw) {
+        for (const auto& ly : plan.layers) prescale_ctx = prescale_ctx || (ly.kv_proj.kind == 0u);
+      }
       if (prescale_ctx) {
         encode_prescale_x(stream, ctx_h, x_mma_big, x_unscale, n_ctx, H);
         stream.barrier();
@@ -694,18 +697,22 @@ DFlashStepOut oxil_metal_dflash_step(
     const BufRef proposal_hs{
         x_norm.mtl_buf, x_norm.offset + static_cast<std::uint64_t>(H) * 2ULL,
         static_cast<std::uint64_t>(S) * H * 2ULL};
-    if (plan.lm_head.kind <= 1u || plan.sel_hidden_proj.kind <= 1u) {
+    const bool bf16_hw_prop = OxilContext::instance().caps().has_metal32_bfloat;
+    const bool prescale_prop = !bf16_hw_prop && (plan.lm_head.kind <= 1u || plan.sel_hidden_proj.kind <= 1u);
+    if (prescale_prop) {
       encode_prescale_x(stream, proposal_hs, x_mma_big, x_unscale, S, H);
       stream.barrier();
     }
 
     encode_linear(
         stream, arena, plan.sel_hidden_proj, proposal_hs, h_proj, S,
-        0u, 0u, 0u, &x_mma_big, &x_unscale, false, &fitq_x_rot, &fitq_partial);
+        0u, 0u, 0u, prescale_prop ? &x_mma_big : nullptr, prescale_prop ? &x_unscale : nullptr,
+        false, &fitq_x_rot, &fitq_partial);
     if (plan.sel_hidden_proj.kind >= 2u) stream.barrier();
     encode_linear(
         stream, arena, plan.lm_head, proposal_hs, logits, S,
-        V_sub, vocab_prefix, vocab_tail_start, &x_mma_big, &x_unscale,
+        V_sub, vocab_prefix, vocab_tail_start,
+        prescale_prop ? &x_mma_big : nullptr, prescale_prop ? &x_unscale : nullptr,
         false, &fitq_x_rot, &fitq_partial);
     stream.barrier();
 

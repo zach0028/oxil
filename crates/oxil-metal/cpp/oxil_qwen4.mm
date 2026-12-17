@@ -114,13 +114,19 @@ bool oxil_metal_qwen4_selftest() {
           if (!get_q4_hc_pso("oxil_q4_copy_col_slice", f16)) return false;
           if (!get_q4_hc_fused_pso("oxil_q4_hc_norm_down_l12", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_hc_fused_pso("oxil_q4_hc_up_mix_l12", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_hc_fused_pso("oxil_q4_hc_down_splitk_mma", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_hc_fused_pso("oxil_q4_hc_reduce_silu_mma", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_hc_fused_pso("oxil_q4_hc_up_mix_mma", f16, 4u, 64u, 4u, 64u)) return false;
+          if (!get_q4_hc_fused_pso("oxil_q4_hc_down_splitk_mma", f16, 4u, 64u, 4u, 64u, false)) return false;
+          if (!get_q4_hc_fused_pso("oxil_q4_hc_down_splitk_mma", f16, 4u, 64u, 4u, 64u, true)) return false;
+          if (!get_q4_hc_fused_pso("oxil_q4_hc_reduce_silu_mma", f16, 4u, 64u, 4u, 64u, false)) return false;
+          if (!get_q4_hc_fused_pso("oxil_q4_hc_up_mix_mma", f16, 4u, 64u, 4u, 64u, false)) return false;
+          if (!get_q4_hc_fused_pso("oxil_q4_hc_up_mix_mma", f16, 4u, 64u, 4u, 64u, true)) return false;
           if (!get_q4_gdn_pso("oxil_q4_gdn_prep", f16)) return false;
           if (!get_q4_gdn_pso("oxil_q4_gdn_prep_d128", f16)) return false;
           if (!get_q4_gdn_pso("oxil_q4_gdn_verify", f16)) return false;
+          if (!get_q4_gdn_pso("oxil_q4_gdn_verify_s3", f16)) return false;
           if (!get_q4_gdn_pso("oxil_q4_gdn_verify_l8", f16)) return false;
+          if (!get_q4_gdn_pso("oxil_q4_gdn_verify_l16_lin", f16)) return false;
+          if (!get_q4_gdn_pso("oxil_q4_gdn_verify_tree_s1_l8", f16)) return false;
+          if (!get_q4_gdn_pso("oxil_q4_gdn_verify_tree_s1_l16", f16)) return false;
           if (!get_q4_gdn_pso("oxil_q4_gdn_norm_gate", f16)) return false;
           if (!get_q4_gdn_pso("oxil_q4_gdn_norm_gate_d128", f16)) return false;
           if (!get_q4_gdn_pso("oxil_q4_gdn_commit_state", f16)) return false;
@@ -141,8 +147,10 @@ bool oxil_metal_qwen4_selftest() {
           if (!get_q4_moe_pso("oxil_q4_moe_route_pack_256", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_moe_pso("oxil_q4_moe_gu_small", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_moe_pso("oxil_q4_moe_gu_big", f16, 4u, 64u, 4u, 64u)) return false;
+          if (!get_q4_moe_pso("oxil_q4_moe_gu_big16", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_moe_pso("oxil_q4_moe_down_small", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_moe_pso("oxil_q4_moe_down_big", f16, 4u, 64u, 4u, 64u)) return false;
+          if (!get_q4_moe_pso("oxil_q4_moe_down_big16", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_moe_pso("oxil_q4_moe_down_combine_l1", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_moe_pso("oxil_q4_moe_combine", f16, 4u, 64u, 4u, 64u)) return false;
         }
@@ -228,6 +236,9 @@ Qwen4TreeMeta build_qwen4_tree_meta(rust::Slice<const std::int8_t> parents) {
       slot_busy[chosen] = true;
       slot_of[i] = static_cast<std::int8_t>(chosen);
       save_s[i] = static_cast<std::uint8_t>(chosen);
+      if (static_cast<std::uint32_t>(chosen + 1) > m.max_fork_slots) {
+        m.max_fork_slots = static_cast<std::uint32_t>(chosen + 1);
+      }
     }
   }
   for (std::uint32_t i = 0u; i < 16u; ++i) {
@@ -427,7 +438,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     sc.hc_raw_down = arena.alloc_scratch(static_cast<std::uint64_t>(L) * 1024ULL * 2ULL);
     sc.hc_mix = arena.alloc_scratch(static_cast<std::uint64_t>(L) * 1024ULL * 2ULL);
     sc.hc_up = arena.alloc_scratch(static_cast<std::uint64_t>(L) * HC * H * 2ULL);
-    sc.hc_parts = arena.alloc_scratch(16ULL * 8ULL * 260ULL * 4ULL);
+    sc.hc_parts = arena.alloc_scratch(16ULL * 16ULL * 260ULL * 4ULL);
     sc.inj_a = arena.alloc_scratch(static_cast<std::uint64_t>(L) * HC * 2ULL);
     sc.inj_b = arena.alloc_scratch(static_cast<std::uint64_t>(L) * HC * 2ULL);
     sc.mixed_in = arena.alloc_scratch(static_cast<std::uint64_t>(L) * H * 2ULL);
@@ -459,7 +470,8 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     sc.moe_slot_w = arena.alloc_scratch(128ULL * 4ULL);
     sc.moe_meta_s = arena.alloc_scratch(129ULL * 3ULL * 4ULL);
     sc.moe_meta_b = arena.alloc_scratch(48ULL * 3ULL * 4ULL);
-    sc.moe_indirect = arena.alloc_scratch(12ULL * 4ULL);
+    sc.moe_meta_b16 = arena.alloc_scratch(20ULL * 3ULL * 4ULL);
+    sc.moe_indirect = arena.alloc_scratch(18ULL * 4ULL);
     sc.moe_act = arena.alloc_scratch(144ULL * max_ni * 2ULL);
     sc.moe_slots = arena.alloc_scratch(144ULL * H * 2ULL);
     sc.x_mma = arena.alloc_scratch(16ULL * std::max<std::uint64_t>(max_k, HC * H) * 2ULL);

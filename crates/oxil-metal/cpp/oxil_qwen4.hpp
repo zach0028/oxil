@@ -68,12 +68,15 @@ void oxil_metal_qwen4_warmup_sparse(bool act_is_f16);
 
 // Verifies Apple9/10 MSL compilation + H=2048 fused HC, NE=256 router/pack, and QSA Top-K paths.
 void oxil_metal_verify_v018_kernels();
+// Verifies Coup 2 v0.1.9 Apple9/10 compilation, HC L16, MoE 3-bucket, GDN specialized, QSA L16, and uint4 QGEMM.
+void oxil_metal_verify_v019_kernels();
 
 #ifdef __OBJC__
 
 struct Qwen4TreeMeta {
   std::uint32_t L = 0;
   bool is_tree = false;
+  std::uint32_t max_fork_slots = 0;
   std::uint32_t parent_packed[4] = {};
   std::uint32_t depth_packed[4] = {};
   std::uint32_t load_packed[4] = {};
@@ -112,7 +115,7 @@ struct Qwen4ScratchRefs {
   BufRef qsa_fused, qsa_q, qsa_q_idx, qsa_attn, qsa_gated;
   BufRef qsa_part_o, qsa_part_m, qsa_part_l, qsa_scores, qsa_page_ids, qsa_top_blks;
   BufRef moe_rlogits, moe_sh_in, moe_sh_out;
-  BufRef moe_slot_info, moe_slot_w, moe_meta_s, moe_meta_b, moe_indirect, moe_act, moe_slots;
+  BufRef moe_slot_info, moe_slot_w, moe_meta_s, moe_meta_b, moe_meta_b16, moe_indirect, moe_act, moe_slots;
   BufRef x_mma, x_unscale, concat_tmp, taps_out, oracle_ref;
   BufRef fitq_x_rot, fitq_partial;
   BufRef fitq_moe_idx, fitq_moe_scores, fitq_moe_uexp, fitq_moe_ucnt, fitq_moe_upairs;
@@ -192,7 +195,7 @@ void qwen4_wait_before_m4_commit(OxilCommandStream& stream);
 id<MTLComputePipelineState> get_q4_hc_pso(const char* fn, bool act_is_f16);
 id<MTLComputePipelineState> get_q4_hc_fused_pso(
     const char* fn, bool act_is_f16, std::uint32_t bd, std::uint32_t gd,
-    std::uint32_t bu, std::uint32_t gu);
+    std::uint32_t bu, std::uint32_t gu, bool is_l16 = false);
 id<MTLComputePipelineState> get_q4_gdn_pso(const char* fn, bool act_is_f16);
 id<MTLComputePipelineState> get_q4_qsa_prep_pso(const char* fn, bool act_is_f16);
 id<MTLComputePipelineState> get_q4_qsa_select_pso(const char* fn, bool act_is_f16);

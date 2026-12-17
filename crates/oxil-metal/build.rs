@@ -17,11 +17,13 @@ fn main() {
         "cpp/oxil_dflash.mm",
         "cpp/oxil_qwen4.hpp",
         "cpp/oxil_qwen4.mm",
+        "cpp/oxil_qwen4_pso.mm",
         "cpp/oxil_qwen4_encode.mm",
         "cpp/oxil_qwen4_attn.mm",
         "cpp/oxil_qwen4_commit.mm",
         "cpp/oxil_qwen4_fitq.mm",
         "cpp/oxil_v018_verify.mm",
+        "cpp/oxil_v019_verify.mm",
         "cpp/shaders/qgemm_m3.hpp",
         "cpp/shaders/qgemm_m3_argmax.hpp",
         "cpp/shaders/qgemm_m3_qmv.hpp",
@@ -37,6 +39,7 @@ fn main() {
         "cpp/shaders/qwen4_qsa_select.hpp",
         "cpp/shaders/qwen4_qsa_attn.hpp",
         "cpp/shaders/qwen4_moe_common.hpp",
+        "cpp/shaders/qwen4_moe_l16.hpp",
         "cpp/shaders/qwen4_moe.hpp",
         "cpp/shaders/qwen4_fitq_common.hpp",
         "cpp/shaders/qwen4_fitq_linear.hpp",
@@ -54,11 +57,13 @@ fn main() {
         .file("cpp/oxil_qgemm_skinny.mm")
         .file("cpp/oxil_dflash.mm")
         .file("cpp/oxil_qwen4.mm")
+        .file("cpp/oxil_qwen4_pso.mm")
         .file("cpp/oxil_qwen4_encode.mm")
         .file("cpp/oxil_qwen4_attn.mm")
         .file("cpp/oxil_qwen4_commit.mm")
         .file("cpp/oxil_qwen4_fitq.mm")
         .file("cpp/oxil_v018_verify.mm")
+        .file("cpp/oxil_v019_verify.mm")
         .include("cpp")
         .flag("-fobjc-arc")
         .flag_if_supported("-std=c++20")

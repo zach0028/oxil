@@ -406,6 +406,11 @@ pub fn verify_v018_kernels() -> Result<(), MetalError> {
     Ok(ffi::raw::oxil_metal_verify_v018_kernels()?)
 }
 
+/// Verifies Coup 2 (`v0.1.9`) Apple9/10 compilation, HC L16, MoE 3-bucket, GDN, QSA L16, and uint4 QGEMM parity.
+pub fn verify_v019_kernels() -> Result<(), MetalError> {
+    Ok(ffi::raw::oxil_metal_verify_v019_kernels()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,5 +631,10 @@ mod tests {
     #[test]
     fn v018_apple9_apple10_compile_and_direct_kernel_parity() -> Result<(), MetalError> {
         verify_v018_kernels()
+    }
+
+    #[test]
+    fn v019_coup2_kernel_parity_and_compile() -> Result<(), MetalError> {
+        verify_v019_kernels()
     }
 }

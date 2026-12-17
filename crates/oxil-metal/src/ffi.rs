@@ -435,5 +435,6 @@ pub(crate) mod raw {
         ) -> Result<f64>;
 
         fn oxil_metal_verify_v018_kernels() -> Result<()>;
+        fn oxil_metal_verify_v019_kernels() -> Result<()>;
     }
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qwen4_moe_common.hpp"
+#include "qwen4_moe_l16.hpp"
 
 #include <string>
 
@@ -344,9 +345,9 @@ kernel void oxil_q4_moe_gu_small(
   }
 }
 
-// Launch 2b (Indirect, L >= 3): Low-SRAM (3.45 KB!) TG=64 (sg0=gate 1 acc, sg1=up 1 acc), BN=8 MMA!
-// Avoids Apple7 2-acc occupancy cliff while keeping Apple9+ (`OXIL_Q4_BF16_MMA=1`) raw `mixed_in` zero-prescale!
-// Grid: {1, ceil(NI/8), u_b}, TG: {64, 1, 1}.
+// Launch 2b (Indirect, L >= 3): 6.9 KB SRAM TG=128 (sg0,1=gate 1 acc; sg2,3=up 1 acc), 16 pairs/TG MMA!
+// 2x fewer TGs & 2x fewer X gathers while keeping 1 acc/SG (ZERO Apple7 spill) + parallel sg0,1 epilogue!
+// Grid: {1, ceil(NI/16), u_b}, TG: {128, 1, 1}.
 kernel void oxil_q4_moe_gu_big(
     const device OxilQ4MmaT* x_in [[buffer(0)]],
     const device float* x_unscale [[buffer(1)]],
@@ -371,46 +372,50 @@ kernel void oxil_q4_moe_gu_big(
   const uint start = meta_big[u * 3u + 1u];
   const uint count = meta_big[u * 3u + 2u];
   const uint tid = sg * 32u + lane;
-  const uint pair_base = tgp.y * 8u;
+  const uint pair_base = tgp.y * 16u;
 
   alignas(16) threadgroup OxilQ4MmaT x_s[2 * 8 * X_STRIDE];
-  alignas(16) threadgroup OxilQ4MmaT w_s[2 * 8 * W_STRIDE];
+  alignas(16) threadgroup OxilQ4MmaT w_s[4 * 8 * W_STRIDE];
   threadgroup uint tg_toks[8];
-  if (tid < count) tg_toks[tid] = is_shared ? ((start - 128u) + tid) : slot_info[(start + tid) * 2u];
+  if (tid < metal::min(count, 8u)) tg_toks[tid] = is_shared ? ((start - 128u) + tid) : slot_info[(start + tid) * 2u];
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   threadgroup OxilQ4MmaT* my_ws = w_s + sg * (8u * W_STRIDE);
   simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  const uint is_up = sg >> 1u;
+  const uint half_n = sg & 1u;
   const uint wr_loc = lane >> 2u, wc16 = lane & 3u;
-  const bool col_ok = (pair_base + wr_loc < p.NI);
+  const uint col_n = pair_base + half_n * 8u + wr_loc;
+  const bool col_ok = (col_n < p.NI);
   const size_t row_in_mat = (is_shared ? 0u : size_t(expert) * size_t(2u * p.NI))
-      + size_t(sg * p.NI + (col_ok ? (pair_base + wr_loc) : 0u));
-  const uint xr = tid >> 3u, xc8 = (tid & 7u) * 8u;
+      + size_t(is_up * p.NI + (col_ok ? col_n : 0u));
+  const uint xr = tid >> 4u, xc4 = (tid & 15u) * 4u;
   const bool wf16 = (is_shared ? p.sh_f16 : p.rt_f16) != 0u;
 #if OXIL_Q4_BF16_MMA
   const device OxilActT* x_raw = reinterpret_cast<const device OxilActT*>(x_in);
 #endif
+  threadgroup vec<OxilQ4MmaT, 4>* wd =
+      reinterpret_cast<threadgroup vec<OxilQ4MmaT, 4>*>(my_ws + wr_loc * W_STRIDE + wc16 * 16u);
 
   uint buf = 0u;
   for (uint ch = 0u; ch < p.H / BK; ++ch) {
     const uint k_base = ch * BK;
     threadgroup OxilQ4MmaT* cur_xs = x_s + buf * (8u * X_STRIDE);
     threadgroup vec<OxilQ4MmaT, 4>* xd =
-        reinterpret_cast<threadgroup vec<OxilQ4MmaT, 4>*>(cur_xs + xr * X_STRIDE + xc8);
+        reinterpret_cast<threadgroup vec<OxilQ4MmaT, 4>*>(cur_xs + xr * X_STRIDE + xc4);
     if (xr < count) {
 #if !OXIL_Q4_BF16_MMA
-      const device half4* xs = reinterpret_cast<const device half4*>(
-          x_in + size_t(tg_toks[xr]) * size_t(p.H) + size_t(k_base + xc8));
-      xd[0] = xs[0]; xd[1] = xs[1];
+      xd[0] = reinterpret_cast<const device half4*>(
+          x_in + size_t(tg_toks[xr]) * size_t(p.H) + size_t(k_base + xc4))[0];
+#elif !OXIL_ACT_F16
+      xd[0] = reinterpret_cast<const device bfloat4*>(
+          x_raw + size_t(tg_toks[xr]) * size_t(p.H) + size_t(k_base + xc4))[0];
 #else
-      const device OxilActT* xp = x_raw + size_t(tg_toks[xr]) * size_t(p.H) + size_t(k_base + xc8);
-      xd[0] = bfloat4(q4_act_ld4(xp)); xd[1] = bfloat4(q4_act_ld4(xp + 4u));
+      xd[0] = bfloat4(q4_act_ld4(x_raw + size_t(tg_toks[xr]) * size_t(p.H) + size_t(k_base + xc4)));
 #endif
     } else {
-      xd[0] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f)); xd[1] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f));
+      xd[0] = vec<OxilQ4MmaT, 4>(OxilQ4MmaT(0.0f));
     }
-    threadgroup vec<OxilQ4MmaT, 4>* wd =
-        reinterpret_cast<threadgroup vec<OxilQ4MmaT, 4>*>(my_ws + wr_loc * W_STRIDE + wc16 * 16u);
     if (col_ok) {
       if (is_shared) {
         const size_t rb = size_t(p.H) * size_t(OXIL_BITS_S) / 8u, ng = size_t(p.H / uint(OXIL_GS_S));
@@ -446,12 +451,12 @@ kernel void oxil_q4_moe_gu_big(
   threadgroup float* o_s = reinterpret_cast<threadgroup float*>(w_s);
   simdgroup_store(acc, o_s + sg * 64u, 8u);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg == 0u) {
-    const threadgroup float* gp = o_s;
-    const threadgroup float* up = o_s + 64u;
+  if (sg < 2u) {
+    const threadgroup float* gp = o_s + sg * 64u;
+    const threadgroup float* up = o_s + (sg + 2u) * 64u;
     for (uint e = lane; e < 64u; e += 32u) {
       const uint m = e >> 3u;
-      const uint col = pair_base + (e & 7u);
+      const uint col = pair_base + sg * 8u + (e & 7u);
       if (m < count && col < p.NI) {
 #if !OXIL_Q4_BF16_MMA
         const float sc = x_unscale[tg_toks[m]];
@@ -752,6 +757,7 @@ kernel void oxil_q4_moe_down_small(
   }
 }
 )";
+  src += build_qwen4_moe_l16_source();
   return src;
 }
 

@@ -425,7 +425,7 @@ void verify_moe_route_pack_256(id<MTLDevice> dev) {
   for (std::uint32_t L : {1u, 8u, 16u}) {
     OxilArena arena(dev, 65536ULL, 131072ULL);
     const std::uint64_t o_rl = 0ULL, o_si = 16384ULL, o_sw = 24576ULL;
-    const std::uint64_t o_ms = 32768ULL, o_mb = 40960ULL, o_so = 49152ULL, o_ia = 57344ULL;
+    const std::uint64_t o_ms = 32768ULL, o_mb = 40960ULL, o_mb16 = 45056ULL, o_so = 49152ULL, o_ia = 57344ULL;
     auto* rl = static_cast<std::uint16_t*>(arena.shared_ptr(o_rl));
     for (std::uint32_t t = 0; t < L; ++t) {
       for (std::uint32_t e = 0; e <= NE; ++e) rl[t * (NE + 1u) + e] = f32_to_bf16_v(rng.next_f() * 2.0f);
@@ -446,6 +446,7 @@ void verify_moe_route_pack_256(id<MTLDevice> dev) {
     stream.set_buffer(arena.shared_ref(o_so, 4096ULL), 6);
     stream.set_buffer(arena.shared_ref(o_ia, 4096ULL), 7);
     stream.set_bytes(&mp, sizeof(mp), 8);
+    stream.set_buffer(arena.shared_ref(o_mb16, 4096ULL), 9);
     stream.dispatch(MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
     stream.commit_and_wait();
 
@@ -453,36 +454,30 @@ void verify_moe_route_pack_256(id<MTLDevice> dev) {
     const auto* sw = static_cast<const float*>(arena.shared_ptr(o_sw));
     const auto* ms = static_cast<const std::uint32_t*>(arena.shared_ptr(o_ms));
     const auto* mb = static_cast<const std::uint32_t*>(arena.shared_ptr(o_mb));
+    const auto* mb16 = static_cast<const std::uint32_t*>(arena.shared_ptr(o_mb16));
     const auto* ia = static_cast<const std::uint32_t*>(arena.shared_ptr(o_ia));
     for (std::uint32_t t = 0; t < L; ++t) {
-      // Highest-index tie-breaker must rank 241 at k_slot=0 and 17 at k_slot=1!
-      const std::uint32_t e0 = si[384u + t * TOPK + 0u];
-      const std::uint32_t e1 = si[384u + t * TOPK + 1u];
+      const std::uint32_t e0 = si[384u + t * TOPK + 0u], e1 = si[384u + t * TOPK + 1u];
       if (e0 != 241u || e1 != 17u) {
-        throw std::runtime_error(
-            "oxil_q4_moe_route_pack_256 tie-break failed (L=" + std::to_string(L) + " t="
-            + std::to_string(t) + "): e0=" + std::to_string(e0) + " e1=" + std::to_string(e1));
+        throw std::runtime_error("oxil_q4_moe_route_pack_256 tie-break failed (L=" + std::to_string(L) + ")");
       }
       float wsum = 0.0f;
       for (std::uint32_t k = 0; k < TOPK; ++k) wsum += sw[si[256u + t * TOPK + k]];
-      if (std::abs(wsum - 1.0f) > 2e-2f) {
-        throw std::runtime_error("oxil_q4_moe_route_pack_256 norm_topk_prob sum != 1");
-      }
+      if (std::abs(wsum - 1.0f) > 2e-2f) throw std::runtime_error("oxil_q4_moe_route_pack_256 norm_topk_prob sum != 1");
     }
-    const std::uint32_t u_s = ms[128u * 3u], u_b = mb[47u * 3u];
-    if (ia[2] != u_s || ia[5] != u_b || ia[8] != u_s || ia[11] != u_b) {
+    const std::uint32_t u_s = ms[128u * 3u], u_b = mb[47u * 3u], u_b16 = mb16[19u * 3u];
+    if (ia[2] != u_s || ia[5] != u_b || ia[8] != u_s || ia[11] != u_b || ia[14] != u_b16 || ia[17] != u_b16 ||
+        ia[4] != (NI + 15u) / 16u || ia[13] != (NI + 15u) / 16u) {
       throw std::runtime_error("oxil_q4_moe_route_pack_256 indirect_args mismatch");
     }
     std::uint32_t routed_covered = 0u, shared_covered = 0u;
-    for (std::uint32_t i = 0; i < u_s; ++i) {
-      if (ms[i * 3u] == 0xFFFFFFFFu) shared_covered += ms[i * 3u + 2u];
-      else routed_covered += ms[i * 3u + 2u];
-    }
-    for (std::uint32_t i = 0; i < u_b; ++i) {
-      if (mb[i * 3u] == 0xFFFFFFFFu) shared_covered += mb[i * 3u + 2u];
-      else routed_covered += mb[i * 3u + 2u];
-    }
-    if (shared_covered != L || routed_covered != L * TOPK) {
+    auto tally = [&](const std::uint32_t* m, std::uint32_t n) {
+      for (std::uint32_t i = 0; i < n; ++i) {
+        if (m[i * 3u] == 0xFFFFFFFFu) shared_covered += m[i * 3u + 2u]; else routed_covered += m[i * 3u + 2u];
+      }
+    };
+    tally(ms, u_s); tally(mb, u_b); tally(mb16, u_b16);
+    if (shared_covered != L || routed_covered != L * TOPK || (L > 8u && (u_b16 < 3u || mb16[0] != 0xFFFFFFFFu || mb16[2] != L))) {
       throw std::runtime_error("oxil_q4_moe_route_pack_256 bucket partition count mismatch");
     }
   }

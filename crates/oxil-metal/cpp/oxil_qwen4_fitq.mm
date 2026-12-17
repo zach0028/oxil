@@ -381,10 +381,12 @@ void encode_q4_fitq_moe_block(
   const bool f16 = plan.act_is_f16;
 
   // 1. Router (+ optional unpacked shared expert gate).
+  const bool bf16_hw = OxilContext::instance().caps().has_metal32_bfloat;
   const bool r_non_fitq = (m.router.kind <= 1u);
   const bool sg_non_fitq = m.has_packed_sg || (m.sh_gate.kind <= 1u);
-  const bool prescale_r = (r_non_fitq && (m.router.bits == 0u || L >= 3u))
-      || (!m.has_packed_sg && sg_non_fitq && (m.sh_gate.bits == 0u || L >= 3u));
+  const bool prescale_r = !bf16_hw
+      && ((r_non_fitq && (m.router.bits == 0u || L >= 3u))
+          || (!m.has_packed_sg && sg_non_fitq && (m.sh_gate.bits == 0u || L >= 3u)));
   if (prescale_r) {
     encode_prescale_x(stream, sc.mixed_in, sc.x_mma, sc.x_unscale, L, H, f16);
     stream.barrier();

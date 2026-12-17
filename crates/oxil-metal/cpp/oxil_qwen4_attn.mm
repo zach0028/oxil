@@ -18,7 +18,7 @@ struct Q4GdnParams {
   float eps;
   std::uint32_t a_log_dtype;
   std::uint32_t write_state;
-  std::uint32_t pad0;
+  std::uint32_t step_chunk;
   std::uint32_t pad1;
   std::uint32_t parent_packed[4];
   std::uint32_t load_packed[4];
@@ -109,14 +109,16 @@ void encode_q4_gdn_branch(
 
   const BufRef conv_in{lc.gdn_conv_buf, lc.gdn_conv_off, 0};
   const BufRef state_in{lc.gdn_state_buf, lc.gdn_state_off, 0};
+  const bool d128 = (g.head_dim == 128u && (g.num_v_heads & 1u) == 0u);
+  const std::uint32_t prep_chunk = (d128 && !in_place_commit && L >= 4u) ? 2u : 0u;
+  const std::uint32_t prep_z = (prep_chunk > 0u) ? ((L + prep_chunk - 1u) / prep_chunk) : 1u;
   Q4GdnParams gp{
       L, g.num_k_heads, g.num_v_heads, g.head_dim, tree.is_tree ? 1u : 0u,
       lc.gdn_has_state ? 1u : 0u, g.use_sigmoid_gate ? 1u : 0u, plan.rms_norm_eps,
-      g.a_log_dtype, in_place_commit ? 1u : 0u, 0u, 0u,
+      g.a_log_dtype, in_place_commit ? 1u : 0u, prep_chunk, 0u,
       {tree.parent_packed[0], tree.parent_packed[1], tree.parent_packed[2], tree.parent_packed[3]},
       {tree.load_packed[0], tree.load_packed[1], tree.load_packed[2], tree.load_packed[3]},
       {tree.save_packed[0], tree.save_packed[1], tree.save_packed[2], tree.save_packed[3]}};
-  const bool d128 = (g.head_dim == 128u && (g.num_v_heads & 1u) == 0u);
   stream.set_pipeline(get_q4_gdn_pso(d128 ? "oxil_q4_gdn_prep_d128" : "oxil_q4_gdn_prep", f16));
   stream.set_buffer(conv_in, 0);
   stream.set_buffer(gs.fused, 1);
@@ -131,14 +133,23 @@ void encode_q4_gdn_branch(
   stream.set_buffer(in_place_commit ? conv_in : sc.gdn_conv_tmp, 10);
   stream.set_bytes(&gp, sizeof(gp), 11);
   if (d128) {
-    stream.dispatch(MTLSizeMake(1, 2u * g.num_k_heads + g.num_v_heads + 1u, 1), MTLSizeMake(32, 1, 1));
+    stream.dispatch(MTLSizeMake(1, 2u * g.num_k_heads + g.num_v_heads + 1u, prep_z), MTLSizeMake(32, 1, 1));
   } else {
     stream.dispatch(MTLSizeMake(1, 2u * g.num_k_heads + g.num_v_heads, 1), MTLSizeMake(g.head_dim, 1, 1));
   }
   stream.barrier();
 
-  const bool fast_l8 = (L <= 8u && !tree.is_tree && d128);
-  stream.set_pipeline(get_q4_gdn_pso(fast_l8 ? "oxil_q4_gdn_verify_l8" : "oxil_q4_gdn_verify", f16));
+  const char* verify_fn = "oxil_q4_gdn_verify";
+  if (d128) {
+    if (!tree.is_tree) {
+      verify_fn = (L <= 8u) ? "oxil_q4_gdn_verify_l8" : "oxil_q4_gdn_verify_l16_lin";
+    } else if (tree.max_fork_slots <= 1u) {
+      verify_fn = (L <= 8u) ? "oxil_q4_gdn_verify_tree_s1_l8" : "oxil_q4_gdn_verify_tree_s1_l16";
+    } else if (tree.max_fork_slots <= 3u) {
+      verify_fn = "oxil_q4_gdn_verify_s3";
+    }
+  }
+  stream.set_pipeline(get_q4_gdn_pso(verify_fn, f16));
   stream.set_buffer(sc.gdn_q, 0);
   stream.set_buffer(gs.k, 1);
   stream.set_buffer(gs.v, 2);
