@@ -29,6 +29,7 @@ fn main() {
         "cpp/shaders/qgemm_m4_nax.hpp",
         "cpp/shaders/dflash_1cb.hpp",
         "cpp/shaders/qwen4_quant_helpers.hpp",
+        "cpp/shaders/qwen4_quant_dot32.hpp",
         "cpp/shaders/qwen4_hc_ple.hpp",
         "cpp/shaders/qwen4_hc_fused.hpp",
         "cpp/shaders/qwen4_gdn.hpp",

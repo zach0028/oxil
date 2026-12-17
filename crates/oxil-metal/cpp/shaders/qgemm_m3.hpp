@@ -157,13 +157,15 @@ inline void oxil_dequant16_fast(
   dst[2] = fma(half4(as_type<uchar4>(wv.z)), sc, bi);
   dst[3] = fma(half4(as_type<uchar4>(wv.w)), sc, bi);
 #elif OXIL_BITS == 6
-  const device uint16_t* u = (const device uint16_t*)p;
-  for (int h = 0; h < 2; ++h) {
-    const uint32_t u0 = u[h * 3], u1 = u[h * 3 + 1], u2 = u[h * 3 + 2];
-    dst[h * 2] = fma(half4(half(u0 & 0x3fu), half((u0 >> 6) & 0x3fu),
-                           half((u0 >> 12) | ((u1 & 3u) << 4)), half((u1 >> 2) & 0x3fu)), sc, bi);
-    dst[h * 2 + 1] = fma(half4(half((u1 >> 8) & 0x3fu), half((u1 >> 14) | ((u2 & 0xfu) << 2)),
-                               half((u2 >> 4) & 0x3fu), half((u2 >> 10) & 0x3fu)), sc, bi);
+  const device uint32_t* up = (const device uint32_t*)p;
+  const uint32_t a0 = up[0], a1 = up[1], a2 = up[2];
+  const uint32_t tv[4] = {a0, (a0 >> 24u) | (a1 << 8u), (a1 >> 16u) | (a2 << 16u), a2 >> 8u};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t t = tv[i];
+    const half2 lo = fma(as_type<half2>(((t & 0x3Fu) | (((t >> 6u) & 0x3Fu) << 16u)) | 0x64006400u) - half2(1024.0h), sc, bi);
+    const half2 hi = fma(as_type<half2>((((t >> 12u) & 0x3Fu) | (((t >> 18u) & 0x3Fu) << 16u)) | 0x64006400u) - half2(1024.0h), sc, bi);
+    dst[i] = half4(lo, hi);
   }
 #elif OXIL_BITS == 3
   const device uint16_t* u = (const device uint16_t*)p;
@@ -188,10 +190,16 @@ inline void oxil_dequant16_fast(
   }
 #elif OXIL_BITS == 2
   const uint32_t v = ((const device uint32_t*)p)[0];
-  for (int i = 0; i < 4; ++i) {
-    const uint32_t s = v >> (i * 8u);
-    dst[i] = fma(half4(half(s & 3u), half((s >> 2) & 3u), half((s >> 4) & 3u), half((s >> 6) & 3u)), sc, bi);
-  }
+  const half2 w0 = fma(as_type<half2>((v & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+  const half2 w1 = fma(as_type<half2>(((v >> 2u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+  const half2 w2 = fma(as_type<half2>(((v >> 4u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+  const half2 w3 = fma(as_type<half2>(((v >> 6u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+  const half2 w4 = fma(as_type<half2>(((v >> 8u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+  const half2 w5 = fma(as_type<half2>(((v >> 10u) & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+  const half2 w6 = fma(as_type<half2>(((v >> 12u) & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+  const half2 w7 = fma(as_type<half2>(((v >> 14u) & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+  dst[0] = half4(w0.x, w1.x, w2.x, w3.x); dst[1] = half4(w4.x, w5.x, w6.x, w7.x);
+  dst[2] = half4(w0.y, w1.y, w2.y, w3.y); dst[3] = half4(w4.y, w5.y, w6.y, w7.y);
 #elif OXIL_BITS == 5
   for (int h = 0; h < 2; ++h) {
     const device uint8_t* q = p + h * 5;
@@ -229,13 +237,16 @@ inline void oxil_dequant16_fast(
   dst[2] = bfloat4(fma(float4(as_type<uchar4>(wv.z)), sf_raw, bf_raw));
   dst[3] = bfloat4(fma(float4(as_type<uchar4>(wv.w)), sf_raw, bf_raw));
 #elif OXIL_BITS == 6
-  const device uint16_t* u = (const device uint16_t*)p;
-  for (int h = 0; h < 2; ++h) {
-    const uint32_t u0 = u[h * 3], u1 = u[h * 3 + 1], u2 = u[h * 3 + 2];
-    dst[h * 2] = bfloat4(fma(float4(float(u0 & 0x3fu), float((u0 >> 6) & 0x3fu),
-                                    float((u0 >> 12) | ((u1 & 3u) << 4)), float((u1 >> 2) & 0x3fu)), sf_raw, bf_raw));
-    dst[h * 2 + 1] = bfloat4(fma(float4(float((u1 >> 8) & 0x3fu), float((u1 >> 14) | ((u2 & 0xfu) << 2)),
-                                        float((u2 >> 4) & 0x3fu), float((u2 >> 10) & 0x3fu)), sf_raw, bf_raw));
+  const device uint32_t* up = (const device uint32_t*)p;
+  const float bi_adj = fma(-128.0f, sf_raw, bf_raw);
+  const uint32_t a0 = up[0], a1 = up[1], a2 = up[2];
+  const uint32_t tv[4] = {a0, (a0 >> 24u) | (a1 << 8u), (a1 >> 16u) | (a2 << 16u), a2 >> 8u};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t t = tv[i];
+    const uint32_t lo = ((t & 0x3Fu) | (((t >> 6u) & 0x3Fu) << 16u)) | 0x43004300u;
+    const uint32_t hi = (((t >> 12u) & 0x3Fu) | (((t >> 18u) & 0x3Fu) << 16u)) | 0x43004300u;
+    dst[i] = bfloat4(fma(float4(bfloat4(as_type<bfloat2>(lo), as_type<bfloat2>(hi))), sf_raw, bi_adj));
   }
 #elif OXIL_BITS == 3
   const device uint16_t* u = (const device uint16_t*)p;
@@ -254,9 +265,13 @@ inline void oxil_dequant16_fast(
                               float(v1h & 0x1C0u), float(v1h & 0xE00u)), sc3, bf_raw));
 #elif OXIL_BITS == 2
   const uint32_t v = ((const device uint32_t*)p)[0];
+  const float bi_adj = fma(-128.0f, sf_raw, bf_raw);
+#pragma unroll
   for (int i = 0; i < 4; ++i) {
     const uint32_t s = v >> (i * 8u);
-    dst[i] = bfloat4(fma(float4(float(s & 3u), float((s >> 2) & 3u), float((s >> 4) & 3u), float((s >> 6) & 3u)), sf_raw, bf_raw));
+    const uint32_t lo = ((s & 3u) | ((s & 0xCu) << 14u)) | 0x43004300u;
+    const uint32_t hi = (((s >> 4u) & 3u) | (((s >> 4u) & 0xCu) << 14u)) | 0x43004300u;
+    dst[i] = bfloat4(fma(float4(bfloat4(as_type<bfloat2>(lo), as_type<bfloat2>(hi))), sf_raw, bi_adj));
   }
 #elif OXIL_BITS == 5
   for (int h = 0; h < 2; ++h) {

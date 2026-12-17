@@ -25,7 +25,9 @@ const DFLASH_EVAL_WINDOW: usize = 6;
 const DFLASH_CODE_EVAL_WINDOW: usize = 8;
 /// Wider evaluation window under stochastic sampling (`temperature > 0.0`) to absorb variance.
 const DFLASH_STOCHASTIC_EVAL_WINDOW: usize = 10;
-/// Initial `MTP` steps outside `<tool_call>` before re-probing `DFlash2`.
+/// Initial `MTP` steps inside fenced complex code blocks before re-probing `DFlash2` (`12 -> 24`).
+const MTP_CODE_REPROBE_INTERVAL: usize = 12;
+/// Initial `MTP` steps outside fenced code (prose / `<tool_call>` header) before re-probing `DFlash2`.
 const MTP_REPROBE_MIN_INTERVAL: usize = 24;
 /// Maximum exponential-backoff interval (`24 -> 48`) so recovery after low-AL prose is fast.
 const MTP_REPROBE_MAX_INTERVAL: usize = 48;
@@ -139,16 +141,20 @@ impl AdaptivePolicy {
         self.df_win_steps += 1;
         self.df_win_toks += emitted.len();
         self.df_win_secs += step_secs;
+        // Once `DFlash2` is active inside a long `<tool_call>` body (`write`/`edit` > 24 MTP steps),
+        // treat it with code-block tolerance rather than prose thresholds so one hard line never
+        // ejects `DFlash2` back to `MTP`.
+        let code_like = self.in_code_fence || self.in_tool_call;
         let (eval_win, ratio) = if self.stochastic {
             (
                 DFLASH_STOCHASTIC_EVAL_WINDOW,
-                if self.in_code_fence {
+                if code_like {
                     SWITCH_TO_MTP_CODE_RATIO
                 } else {
                     SWITCH_TO_MTP_RATIO
                 },
             )
-        } else if self.in_code_fence {
+        } else if code_like {
             (DFLASH_CODE_EVAL_WINDOW, SWITCH_TO_MTP_CODE_RATIO)
         } else {
             (DFLASH_EVAL_WINDOW, SWITCH_TO_MTP_RATIO)
@@ -177,7 +183,11 @@ impl AdaptivePolicy {
             }
             self.df_low_streak = 0;
             self.df_windows_passed += 1;
-            self.mtp_reprobe_interval = MTP_REPROBE_MIN_INTERVAL;
+            self.mtp_reprobe_interval = if self.in_code_fence && !self.in_tool_call {
+                MTP_CODE_REPROBE_INTERVAL
+            } else {
+                MTP_REPROBE_MIN_INTERVAL
+            };
         }
         false
     }
@@ -245,11 +255,16 @@ impl AdaptivePolicy {
         self.df_windows_passed = 0;
         self.df_low_streak = 0;
         self.mtp_steps_since_probe = 0;
+        let (min_iv, max_iv) = if self.in_code_fence && !self.in_tool_call {
+            (MTP_CODE_REPROBE_INTERVAL, MTP_REPROBE_MIN_INTERVAL)
+        } else {
+            (MTP_REPROBE_MIN_INTERVAL, MTP_REPROBE_MAX_INTERVAL)
+        };
         if backoff_probe {
             self.mtp_reprobe_interval =
-                (self.mtp_reprobe_interval.saturating_mul(2)).min(MTP_REPROBE_MAX_INTERVAL);
+                (self.mtp_reprobe_interval.saturating_mul(2)).clamp(min_iv, max_iv);
         } else {
-            self.mtp_reprobe_interval = MTP_REPROBE_MIN_INTERVAL;
+            self.mtp_reprobe_interval = min_iv;
         }
     }
 }
@@ -437,5 +452,49 @@ mod tests {
         }
         assert!(fast.observe_dflash(&[TokenId(1), TokenId(2)], 0.026));
         assert_eq!(fast.active, ActiveDrafter::Mtp);
+    }
+
+    #[test]
+    fn adaptive_policy_uses_code_thresholds_inside_long_tool_call_body() {
+        let mut p = AdaptivePolicy::new(TokenId(TOOL_CALL_OPEN_ID), 24_000, false);
+        for _ in 0..MTP_REPROBE_MIN_INTERVAL {
+            let _ = p.observe_mtp(&[TokenId(100), TokenId(101)], 0.026);
+        }
+        assert_eq!(p.active, ActiveDrafter::DFlash);
+        assert!(p.in_tool_call);
+        // Inside a long `write()`/`edit()` tool-call body, DFlash2 must use the wider code window
+        // (8 steps, ratio 0.78) rather than ejecting at prose window (6 steps).
+        for _ in 0..(DFLASH_CODE_EVAL_WINDOW - 1) {
+            assert!(!p.observe_dflash(&[TokenId(1), TokenId(2)], 0.055));
+        }
+        assert_eq!(p.active, ActiveDrafter::DFlash);
+        assert!(p.observe_dflash(&[TokenId(1), TokenId(2)], 0.055));
+        assert_eq!(p.active, ActiveDrafter::Mtp);
+    }
+
+    #[test]
+    fn adaptive_policy_recovers_faster_inside_complex_code_fence() {
+        let mut p = AdaptivePolicy::new(TokenId(CODE_FENCE_ID), 12_000, false);
+        assert_eq!(p.active, ActiveDrafter::DFlash);
+        assert!(p.in_code_fence);
+        // Cold code-fence threshold is `1.85 * 1.35 * 0.78 = 1.948`, so AL=1.0 drops after 8 steps
+        // and schedules a fast 12-step MTP re-probe instead of prose's 24 steps.
+        for _ in 0..(DFLASH_CODE_EVAL_WINDOW - 1) {
+            assert!(!p.observe_dflash(&[TokenId(1)], 0.055));
+        }
+        assert!(p.observe_dflash(&[TokenId(1)], 0.055));
+        assert_eq!(p.active, ActiveDrafter::Mtp);
+        assert_eq!(p.mtp_reprobe_interval, MTP_CODE_REPROBE_INTERVAL);
+        for _ in 0..(MTP_CODE_REPROBE_INTERVAL - 1) {
+            assert!(!p.observe_mtp(&[TokenId(10), TokenId(11)], 0.026));
+        }
+        assert!(p.observe_mtp(&[TokenId(10), TokenId(11)], 0.026));
+        assert_eq!(p.active, ActiveDrafter::DFlash);
+        // Failed re-probe inside fenced code doubles 12 -> 24 (capped at 24, never 48).
+        for _ in 0..(DFLASH_CODE_EVAL_WINDOW - 1) {
+            assert!(!p.observe_dflash(&[TokenId(1)], 0.055));
+        }
+        assert!(p.observe_dflash(&[TokenId(1)], 0.055));
+        assert_eq!(p.mtp_reprobe_interval, MTP_REPROBE_MIN_INTERVAL);
     }
 }

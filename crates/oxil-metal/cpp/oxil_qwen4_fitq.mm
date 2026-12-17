@@ -232,6 +232,8 @@ bool oxil_metal_fitq_selftest() {
     if (!get_fitq_rot_pso("oxil_q4_fitq_rotate_pairs", f16, 128u, true)) return false;
     if (!get_fitq_qmv_pso(f16, 1u, 1u, false)) return false;
     if (!get_fitq_qmv_pso(f16, 2u, 4u, true)) return false;
+    if (!get_fitq_qmv_pso(f16, 4u, 4u, false)) return false;
+    if (!get_fitq_qmv_pso(f16, 6u, 4u, true)) return false;
     if (!get_fitq_aux_pso("oxil_q4_fitq_epilogue_fwht", f16)) return false;
     if (!get_fitq_aux_pso("oxil_q4_fitq_plain8_qmv", f16)) return false;
     if (!get_fitq_aux_pso("oxil_q4_fitq_embed_int8row", f16)) return false;
@@ -282,9 +284,11 @@ void encode_q4_fitq_linear(
 
   if (lin.kind == 2u) {
     // 2a. Trellis QMV (+ optional deterministic split-K + FWHT epilogue).
+    // `l_tile = 4` across all trellis codes (`t2..t6`): halves DRAM weight passes on `t3.5..t6`
+    // (`oQ4h` / `FITQ-4.00bpw`) at `L = 8` with 0-ULP identical per-token FP32 summation order.
     const std::uint32_t S = fitq_trellis_split_k(n, k);
     const bool direct = (S == 1u && rot_out == 1u);
-    const std::uint32_t l_tile = std::min<std::uint32_t>(m, (lin.code_id >= 3u) ? 2u : 4u);
+    const std::uint32_t l_tile = std::min<std::uint32_t>(m, 4u);
     const std::uint32_t z_tiles = S * ((m + l_tile - 1u) / l_tile);
     Q4FitqQmvParams qp{
         n, k, S, m, prefix_rows, tail_start, static_cast<std::int32_t>(rot_out),

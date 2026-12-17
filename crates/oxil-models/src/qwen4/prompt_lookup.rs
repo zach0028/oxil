@@ -239,6 +239,47 @@ impl SuffixLookup {
         Some(out)
     }
 
+    /// Stricter proposal rule for exact lossless stochastic verification (`temperature > 0.0`):
+    /// requires a strong `>= 8`-token exact suffix match (or `>= 10` if recent acceptance drops
+    /// below `5.0`) so `SAM` accelerates repeated code/identifiers/edits up to `L = 16` at `0 ms`
+    /// draft cost without hurting creative prose where soft `DFlash2` distributions win.
+    #[must_use]
+    pub(crate) fn try_propose_stochastic_bounded(
+        &mut self,
+        base_props: usize,
+        max_props: usize,
+    ) -> Option<Vec<TokenId>> {
+        if base_props == 0 || max_props == 0 {
+            return None;
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return None;
+        }
+        let min_req = if self.attempts >= 2 && self.ewma_accept < 5.0 {
+            10
+        } else {
+            8
+        };
+        if self.match_len < min_req {
+            return None;
+        }
+        let begin = self.match_end + 1;
+        if begin >= self.tokens.len() {
+            return None;
+        }
+        let avail = self.tokens.len() - begin;
+        if avail < 4 {
+            return None;
+        }
+        let take = avail.min(max_props);
+        let mut out = Vec::with_capacity(take);
+        for &tok in &self.tokens[begin..begin + take] {
+            out.push(TokenId(tok));
+        }
+        Some(out)
+    }
+
     /// Convenience wrapper capping proposals at `active_props`.
     #[cfg(test)]
     #[must_use]
@@ -253,6 +294,17 @@ impl SuffixLookup {
         self.ewma_accept = 0.7 * self.ewma_accept + 0.3 * (accepted as f64);
         if accepted < 2 {
             self.cooldown = 2;
+        }
+    }
+
+    /// Updates stochastic lookup confidence with a slightly wider cooldown on low acceptance
+    /// so `DFlash2` takes over immediately on high-entropy novel passages.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn observe_outcome_stochastic(&mut self, accepted: usize) {
+        self.attempts += 1;
+        self.ewma_accept = 0.7 * self.ewma_accept + 0.3 * (accepted as f64);
+        if accepted < 3 {
+            self.cooldown = 4;
         }
     }
 
@@ -391,5 +443,39 @@ mod tests {
             assert_eq!(p8[0], TokenId(101));
             assert_eq!(p8[14], TokenId(115));
         }
+    }
+
+    #[test]
+    fn suffix_lookup_stochastic_requires_strong_match_and_cools_down() {
+        let mut prompt: Vec<TokenId> = Vec::new();
+        for t in 1u32..=8 {
+            prompt.push(TokenId(t));
+        }
+        for t in 101u32..=115 {
+            prompt.push(TokenId(t));
+        }
+        prompt.extend([999u32, 998].into_iter().map(TokenId));
+        // Length-6 suffix (`[3..=8]`): greedy matches, but stochastic stays silent (< 8 tokens).
+        for t in 3u32..=8 {
+            prompt.push(TokenId(t));
+        }
+        let mut sam = SuffixLookup::with_capacity(64);
+        sam.extend_tokens(&prompt);
+        assert!(sam.try_propose_stochastic_bounded(7, 15).is_none());
+
+        // Length-8 suffix (`[1..=8]`): stochastic proposes all 15 tokens (`L = 16`).
+        sam.extend(997);
+        for t in 1u32..=8 {
+            sam.extend(t);
+        }
+        let prop = sam.try_propose_stochastic_bounded(7, 15);
+        assert_eq!(prop.as_ref().map(Vec::len), Some(15));
+
+        // Low acceptance (< 3) triggers 4-step cooldown so DFlash2 takes over immediately.
+        sam.observe_outcome_stochastic(1);
+        for _ in 0..4 {
+            assert!(sam.try_propose_stochastic_bounded(7, 15).is_none());
+        }
+        assert!(sam.try_propose_stochastic_bounded(7, 15).is_some());
     }
 }

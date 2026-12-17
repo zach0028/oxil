@@ -109,7 +109,8 @@ kernel void oxil_q4_hc_norm_down_l12(
       xs[tk * H + c] = yn;
       if (i == g) n_mine = yn;
     }
-    if (p.L == 1u && OXIL_HC_BD == 4) {
+    constexpr bool kFastBd = (OXIL_HC_BD == 2 || OXIL_HC_BD == 3 || OXIL_HC_BD == 4 || OXIL_HC_BD == 6 || OXIL_HC_BD == 8);
+    if (p.L == 1u && kFastBd) {
       if (g < 4u) {
         const size_t at = size_t(tk) * size_t(K) + s_base + size_t(g) * 256u + size_t(tid);
         hc_normed[at] = n_mine;
@@ -137,23 +138,26 @@ kernel void oxil_q4_hc_norm_down_l12(
 
   const size_t rb = size_t(K) * size_t(OXIL_HC_BD) / 8u;
   const size_t ng = size_t(K / uint(OXIL_HC_GD));
-  const uint rps = (p.L == 2u) ? 2u : ((OXIL_HC_BD == 4) ? 8u : 4u);
-  const uint ndg = (p.L == 2u) ? 16u : ((OXIL_HC_BD == 4) ? 4u : 8u);
+  constexpr bool kFastBd = (OXIL_HC_BD == 2 || OXIL_HC_BD == 3 || OXIL_HC_BD == 4 || OXIL_HC_BD == 6 || OXIL_HC_BD == 8);
+  const uint rps = (p.L == 2u) ? 2u : (kFastBd ? 8u : 4u);
+  const uint ndg = (p.L == 2u) ? 16u : (kFastBd ? 4u : 8u);
   device float* pp0 = hc_parts + size_t(s) * size_t(pr);
   device float* pp1 = hc_parts + size_t(HC + s) * size_t(pr);
 
   if (g < ndg) {
     const size_t r0 = size_t(g) * size_t(8u * rps) + size_t(sg) * size_t(rps);
-#if OXIL_HC_BD == 4
+#if OXIL_HC_BD == 2 || OXIL_HC_BD == 3 || OXIL_HC_BD == 4 || OXIL_HC_BD == 6 || OXIL_HC_BD == 8
+    constexpr size_t B256 = size_t(OXIL_HC_BD) * 32u;
+    constexpr size_t B512 = size_t(OXIL_HC_BD) * 64u;
     if (p.L == 1u) {
-      // Dual-row quarter-SIMD uint4 (`8 rows/SG = 64 rows/TG -> ndg=4`, 2x fewer RMSNorms, 2x xs reuse!).
+      // Dual-row quarter-SIMD across ALL 2/3/4/6/8-bit (`8 rows/SG = 64 rows/TG -> ndg=4`, 2x xs reuse!).
       const uint q_id = lane >> 3u;
       const uint q_lane = lane & 7u;
       const size_t ra = r0 + size_t(q_id) * 2u;
       const size_t rb_r = ra + 1u;
-      const size_t k_byte = size_t(s * H + q_lane * 32u) >> 1u;
-      const device uint4* wpa = (const device uint4*)(down_w + ra * rb + k_byte);
-      const device uint4* wpb = (const device uint4*)(down_w + rb_r * rb + k_byte);
+      const size_t k_byte = size_t(s * H + q_lane * 32u) * size_t(OXIL_HC_BD) / 8u;
+      const device uint8_t* wpa = down_w + ra * rb + k_byte;
+      const device uint8_t* wpb = down_w + rb_r * rb + k_byte;
       const device ushort* spa = down_s + ra * ng;
       const device ushort* bpa = down_b + ra * ng;
       const device ushort* spb = down_s + rb_r * ng;
@@ -162,29 +166,30 @@ kernel void oxil_q4_hc_norm_down_l12(
       for (uint k_base = 0u; k_base < H; k_base += 256u) {
         const uint kl = k_base + q_lane * 32u;
         const size_t gg = size_t((s * H + kl) / uint(OXIL_HC_GD));
-        q4_q4_dot32_tg_2x1(
-            wpa[0], wpb[0], xs + kl,
+        q4_dot32_tg_2x1<OXIL_HC_BD>(
+            wpa, wpb, xs + kl,
             w16_ld(spa[gg], df16), w16_ld(bpa[gg], df16),
             w16_ld(spb[gg], df16), w16_ld(bpb[gg], df16), acc0, acc1);
-        wpa += 8u; wpb += 8u;
+        wpa += B256; wpb += B256;
       }
       acc0 += simd_shuffle_down(acc0, 4); acc0 += simd_shuffle_down(acc0, 2); acc0 += simd_shuffle_down(acc0, 1);
       acc1 += simd_shuffle_down(acc1, 4); acc1 += simd_shuffle_down(acc1, 2); acc1 += simd_shuffle_down(acc1, 1);
       if (q_lane == 0u) { pp0[ra] = acc0; pp0[rb_r] = acc1; }
     } else {
-      // Half-SIMD uint4 (`16 lanes/row x 32 elems = 256B` burst, 1 weight load reused across L=2!).
+      // Half-SIMD across ALL 2/3/4/6/8-bit (`16 lanes/row x 32 elems`, 1 weight load reused across L=2!).
       const uint h_id = lane >> 4u;
       const uint h_lane = lane & 15u;
       const size_t r = r0 + size_t(h_id);
-      const device uint4* wp = (const device uint4*)(down_w + r * rb + (size_t(s * H + h_lane * 32u) >> 1u));
+      const size_t k_byte = size_t(s * H + h_lane * 32u) * size_t(OXIL_HC_BD) / 8u;
+      const device uint8_t* wp = down_w + r * rb + k_byte;
       const device ushort* sp = down_s + r * ng;
       const device ushort* bp = down_b + r * ng;
       float acc0 = 0.0f, acc1 = 0.0f;
       for (uint k_base = 0u; k_base < H; k_base += 512u) {
         const uint kl = k_base + h_lane * 32u;
         const size_t gg = size_t((s * H + kl) / uint(OXIL_HC_GD));
-        q4_q4_dot32_tg_1x2(wp[0], xs + kl, xs + H + kl, w16_ld(sp[gg], df16), w16_ld(bp[gg], df16), acc0, acc1);
-        wp += 16u;
+        q4_dot32_tg_1x2<OXIL_HC_BD>(wp, xs + kl, xs + H + kl, w16_ld(sp[gg], df16), w16_ld(bp[gg], df16), acc0, acc1);
+        wp += B512;
       }
       acc0 += simd_shuffle_down(acc0, 8); acc0 += simd_shuffle_down(acc0, 4);
       acc0 += simd_shuffle_down(acc0, 2); acc0 += simd_shuffle_down(acc0, 1);
@@ -300,23 +305,22 @@ kernel void oxil_q4_hc_up_mix_l12(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-#if OXIL_HC_BU == 4
+#if OXIL_HC_BU == 2 || OXIL_HC_BU == 3 || OXIL_HC_BU == 4 || OXIL_HC_BU == 6 || OXIL_HC_BU == 8
   if (p.L == 1u) {
-    // 4-stream parallel dual-row quarter-SIMD uint4 (`q_id = 0..3` = HC streams s=0..3, 8 lanes x 32 = 256!).
+    // 4-stream parallel dual-row quarter-SIMD across ALL 2/3/4/6/8-bit (`q_id = 0..3` = HC streams s=0..3!).
     const uint q_id = lane >> 3u, q_lane = lane & 7u;
     const uint h_sg = tgp.y * 8u + sg * 4u;
-    const size_t rb = size_t(R) >> 1u, ng = size_t(R / uint(OXIL_HC_GU));
+    const size_t rb = size_t(R) * size_t(OXIL_HC_BU) / 8u, ng = size_t(R / uint(OXIL_HC_GU));
     const size_t gg = size_t((q_lane * 32u) / uint(OXIL_HC_GU));
-    const size_t w_off = size_t(q_lane) * 16u;
+    const size_t w_off = size_t(q_lane) * size_t(OXIL_HC_BU) * 4u;
     const threadgroup OxilActT* ap = acts + q_lane * 32u;
     for (uint pair = 0u; pair < 2u; ++pair) {
       const uint col0 = h_sg + pair * 2u, col1 = col0 + 1u;
       const size_t r0 = size_t(q_id) * size_t(p.H) + size_t(col0);
       const size_t r1 = r0 + 1u;
       float d0 = 0.0f, d1 = 0.0f;
-      q4_q4_dot32_tg_2x1(
-          ((const device uint4*)(up_w + r0 * rb + w_off))[0],
-          ((const device uint4*)(up_w + r1 * rb + w_off))[0], ap,
+      q4_dot32_tg_2x1<OXIL_HC_BU>(
+          up_w + r0 * rb + w_off, up_w + r1 * rb + w_off, ap,
           w16_ld(up_s[r0 * ng + gg], uf16), w16_ld(up_b[r0 * ng + gg], uf16),
           w16_ld(up_s[r1 * ng + gg], uf16), w16_ld(up_b[r1 * ng + gg], uf16), d0, d1);
       d0 += simd_shuffle_down(d0, 4); d0 += simd_shuffle_down(d0, 2); d0 += simd_shuffle_down(d0, 1);

@@ -364,10 +364,38 @@ pub(super) fn verify_stochastic_chain(
         let q_dist = SparseDist::from_pairs(&candidate_ids[s], &q_rows[s]);
         let q_d = q_dist.prob(d);
         let p_d = target_dists[s].prob(d);
-        if q_d > 0.0 && rng.next_unit() * q_d <= p_d {
+        if q_d > 0.0 && p_d > 0.0 && (p_d >= q_d || rng.next_unit() * q_d < p_d) {
             accepted += 1;
         } else {
             let fix = target_dists[s].sample_residual(&q_dist, rng);
+            return (accepted, TokenId(fix));
+        }
+    }
+    let bonus = target_dists[drafts.len()].sample(rng);
+    (accepted, TokenId(bonus))
+}
+
+/// Exact Leviathan et al. (2023) speculative verification for a deterministic point-mass draft
+/// chain (`q_s(d_s) = 1.0`, `q_s(v) = 0.0` for `v != d_s`), e.g. `SuffixLookup` (`SAM`) under
+/// stochastic sampling (`temperature > 0.0`).
+///
+/// Exact marginal proof at every step `s`:
+/// - Accept `d_s` with probability `min(1, p_s(d_s) / 1) = p_s(d_s)`.
+/// - Otherwise (probability `1 - p_s(d_s)`), draw from `p_s(v) / (1 - p_s(d_s))` over `v != d_s`.
+/// - Marginals: `P(d_s) = p_s(d_s)` and `P(v) = (1 - p_s(d_s)) * p_s(v) / (1 - p_s(d_s)) = p_s(v)`.
+pub(super) fn verify_stochastic_deterministic_chain(
+    drafts: &[TokenId],
+    target_dists: &[SparseDist],
+    rng: &mut SplitMixRng,
+) -> (usize, TokenId) {
+    let mut accepted = 0usize;
+    for (s, &draft) in drafts.iter().enumerate() {
+        let d = draft.0;
+        let p_d = target_dists[s].prob(d);
+        if p_d >= 1.0 || (p_d > 0.0 && rng.next_unit() < p_d) {
+            accepted += 1;
+        } else {
+            let fix = target_dists[s].sample_excluding(d, rng);
             return (accepted, TokenId(fix));
         }
     }
@@ -408,6 +436,100 @@ mod tests {
                 "token {i}: empirical {emp} vs target {}",
                 target_p[i]
             );
+        }
+    }
+
+    #[test]
+    fn sam_deterministic_stochastic_verification_preserves_exact_joint_distribution() {
+        // 1. Single-step exact marginal across in-support (d=0, d=1) AND out-of-support (d=99) drafts.
+        let target_p = [0.20_f32, 0.45, 0.25, 0.10];
+        let target_dists = vec![
+            SparseDist::from_pairs(&[0, 1, 2, 3], &target_p),
+            SparseDist::from_pairs(&[0], &[1.0]),
+        ];
+        let trials = 200_000u64;
+        for &draft_id in &[0u32, 1u32, 99u32] {
+            let mut rng = SplitMixRng::from_seed(Some(77 + u64::from(draft_id)));
+            let mut counts = [0u64; 4];
+            let mut acc_count = 0u64;
+            for _ in 0..trials {
+                let (acc, tok) = verify_stochastic_deterministic_chain(
+                    &[TokenId(draft_id)],
+                    &target_dists,
+                    &mut rng,
+                );
+                let emitted = if acc == 1 {
+                    acc_count += 1;
+                    draft_id
+                } else {
+                    tok.0
+                };
+                assert!(emitted < 4, "out-of-support token {emitted} was emitted!");
+                counts[emitted as usize] += 1;
+            }
+            if draft_id == 99 {
+                assert_eq!(
+                    acc_count, 0,
+                    "zero-probability draft must NEVER be accepted"
+                );
+            }
+            #[allow(clippy::cast_precision_loss)]
+            for i in 0..4 {
+                let emp = (counts[i] as f64) / (trials as f64);
+                let err = (emp - f64::from(target_p[i])).abs();
+                assert!(
+                    err < 0.005,
+                    "draft={draft_id} token={i}: empirical {emp} vs target {}",
+                    target_p[i]
+                );
+            }
+        }
+
+        // 2. Multi-step chain (2 drafts + bonus): verify exact 2-token joint distribution P(t0, t1).
+        let p0 = [0.60_f32, 0.40];
+        let p1_given_0 = [0.75_f32, 0.25];
+        let p1_given_1 = [0.30_f32, 0.70];
+        let d0 = SparseDist::from_pairs(&[0, 1], &p0);
+        let d1_0 = SparseDist::from_pairs(&[0, 1], &p1_given_0);
+        let d1_1 = SparseDist::from_pairs(&[0, 1], &p1_given_1);
+        let chain_dists = vec![d0, d1_0, SparseDist::from_pairs(&[0], &[1.0])];
+        let mut rng = SplitMixRng::from_seed(Some(1337));
+        let mut joint = [[0u64; 2]; 2];
+        for _ in 0..trials {
+            // Draft proposes [0, 0]; if t0 rejects (emits 1), draw t1 from true p1(. | t0=1).
+            let (acc, fix_or_bonus) = verify_stochastic_deterministic_chain(
+                &[TokenId(0), TokenId(0)],
+                &chain_dists,
+                &mut rng,
+            );
+            let (t0, t1) = match acc {
+                0 => (fix_or_bonus.0, d1_1.sample(&mut rng)),
+                1 => (0, fix_or_bonus.0),
+                _ => (0, 0),
+            };
+            joint[t0 as usize][t1 as usize] += 1;
+        }
+        let expected = [
+            [
+                f64::from(p0[0]) * f64::from(p1_given_0[0]),
+                f64::from(p0[0]) * f64::from(p1_given_0[1]),
+            ],
+            [
+                f64::from(p0[1]) * f64::from(p1_given_1[0]),
+                f64::from(p0[1]) * f64::from(p1_given_1[1]),
+            ],
+        ];
+        #[allow(clippy::cast_precision_loss)]
+        for a in 0..2 {
+            for b in 0..2 {
+                let emp = (joint[a][b] as f64) / (trials as f64);
+                let err = (emp - expected[a][b]).abs();
+                assert!(
+                    err < 0.005,
+                    "joint ({a},{b}): empirical {emp} vs expected {}",
+                    expected[a][b]
+                );
+            }
         }
     }
 }

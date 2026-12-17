@@ -429,7 +429,8 @@ void encode_q4_hc_block(
         tap_slot, total_taps, tap_mode, eps};
 
     if (L <= 2u) {
-      const std::uint32_t ndg = (L == 2u) ? 16u : ((bd == 4u) ? 4u : 8u);
+      const bool fast_bd = (bd == 2u || bd == 3u || bd == 4u || bd == 6u || bd == 8u);
+      const std::uint32_t ndg = (L == 2u) ? 16u : (fast_bd ? 4u : 8u);
       const std::uint32_t ny = 4u * (ndg + (hc.has_fused_inject ? 1u : 0u));
       stream.set_pipeline(get_q4_hc_fused_pso("oxil_q4_hc_norm_down_l12", act_f16, bd, gd, bu, gu));
       stream.set_buffer(hyper_in, 0);
@@ -664,8 +665,9 @@ void encode_q4_moe_block(
   const std::uint32_t bs = m.sh_gate_up.bits, gs = m.sh_gate_up.group_size;
   const std::uint32_t dbr = m.rt_down.bits, dgr = m.rt_down.group_size;
   const std::uint32_t dbs = m.sh_down.bits, dgs = m.sh_down.group_size;
-  const std::uint32_t gu_q4 = (br == 4u && bs == 4u && (H & 255u) == 0u) ? 1u : 0u;
-  const std::uint32_t dn_q4 = (dbr == 4u && dbs == 4u && (m.intermediate_size & 511u) == 0u) ? 1u : 0u;
+  auto fast_bits = [](std::uint32_t b) noexcept { return b == 2u || b == 3u || b == 4u || b == 6u || b == 8u; };
+  const std::uint32_t gu_q4 = (fast_bits(br) && fast_bits(bs) && (H & 255u) == 0u) ? 1u : 0u;
+  const std::uint32_t dn_q4 = (fast_bits(dbr) && fast_bits(dbs) && (m.intermediate_size & 511u) == 0u) ? 1u : 0u;
   Q4MoeParams mp{
       L, H, m.intermediate_size, m.num_experts, m.top_k, m.has_packed_sg ? 1u : 0u,
       m.rt_gate_up.is_f16 ? 1u : 0u, m.sh_gate_up.is_f16 ? 1u : 0u,

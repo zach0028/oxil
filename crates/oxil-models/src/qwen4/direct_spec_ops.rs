@@ -14,6 +14,7 @@ use crate::qwen4::dflash_config::DFlashKvRing;
 use crate::qwen4::dflash_conv::to_i32;
 use crate::qwen4::dflash_decode::{
     select_single_token, verify_greedy_chain, verify_stochastic_chain,
+    verify_stochastic_deterministic_chain,
 };
 use crate::qwen4::dflash_selector::SelectedDraftPath;
 use crate::qwen4::direct_target::DirectVerifyState;
@@ -257,47 +258,50 @@ pub(super) fn verify_block_direct_or_mlx(
         need_logits,
         need_hidden,
     )? {
-        let (acc_t, n_idx, b_fix) = if let (Some(cfg), Some(r), Some(path), Some(logits)) =
-            (sample_cfg, prng, draft_path, dir.logits.as_ref())
-        {
-            let target_dists = SparseDist::from_tensor_rows_penalized(
-                backend,
-                logits,
-                tree_plan.tokens.len(),
-                cfg,
-                seen_tokens,
-                draft_tokens,
-            )?;
-            let (acc, fix) = verify_stochastic_chain(
-                draft_tokens,
-                &path.candidate_ids[..active_props],
-                &path.q_rows[..active_props],
-                &target_dists,
-                r,
-            );
-            (
-                draft_tokens[..acc].to_vec(),
-                (0..=acc).collect::<Vec<usize>>(),
-                fix,
-            )
-        } else {
-            let raw_ids: Vec<i32> = dir
-                .argmax_tokens
-                .iter()
-                .map(|&id| i32::try_from(id).unwrap_or(0))
-                .collect();
-            if tree_plan.has_fork() {
-                let out = verify_greedy_tree(tree_plan, &raw_ids)?;
-                (out.accepted_tokens, out.node_indices, out.bonus_or_fix)
-            } else {
-                let (acc, fix) = verify_greedy_chain(draft_tokens, &raw_ids)?;
+        let (acc_t, n_idx, b_fix) =
+            if let (Some(cfg), Some(r), Some(logits)) = (sample_cfg, prng, dir.logits.as_ref()) {
+                let target_dists = SparseDist::from_tensor_rows_penalized(
+                    backend,
+                    logits,
+                    tree_plan.tokens.len(),
+                    cfg,
+                    seen_tokens,
+                    draft_tokens,
+                )?;
+                let (acc, fix) = if let Some(path) = draft_path {
+                    verify_stochastic_chain(
+                        draft_tokens,
+                        &path.candidate_ids[..active_props],
+                        &path.q_rows[..active_props],
+                        &target_dists,
+                        r,
+                    )
+                } else {
+                    verify_stochastic_deterministic_chain(draft_tokens, &target_dists, r)
+                };
                 (
                     draft_tokens[..acc].to_vec(),
                     (0..=acc).collect::<Vec<usize>>(),
                     fix,
                 )
-            }
-        };
+            } else {
+                let raw_ids: Vec<i32> = dir
+                    .argmax_tokens
+                    .iter()
+                    .map(|&id| i32::try_from(id).unwrap_or(0))
+                    .collect();
+                if tree_plan.has_fork() {
+                    let out = verify_greedy_tree(tree_plan, &raw_ids)?;
+                    (out.accepted_tokens, out.node_indices, out.bonus_or_fix)
+                } else {
+                    let (acc, fix) = verify_greedy_chain(draft_tokens, &raw_ids)?;
+                    (
+                        draft_tokens[..acc].to_vec(),
+                        (0..=acc).collect::<Vec<usize>>(),
+                        fix,
+                    )
+                }
+            };
         return Ok(VerifiedBlock {
             accepted_toks: acc_t,
             node_indices: n_idx,
@@ -329,41 +333,44 @@ pub(super) fn verify_block_direct_or_mlx(
             dflash.tap_mode(),
         )?
     };
-    let (acc_t, n_idx, b_fix) =
-        if let (Some(cfg), Some(r), Some(path)) = (sample_cfg, prng, draft_path) {
-            let target_dists = SparseDist::from_tensor_rows_penalized(
-                backend,
-                &logits,
-                mlx_tokens.len(),
-                cfg,
-                seen_tokens,
-                mlx_drafts,
-            )?;
-            let (acc, fix) = verify_stochastic_chain(
+    let (acc_t, n_idx, b_fix) = if let (Some(cfg), Some(r)) = (sample_cfg, prng) {
+        let target_dists = SparseDist::from_tensor_rows_penalized(
+            backend,
+            &logits,
+            mlx_tokens.len(),
+            cfg,
+            seen_tokens,
+            mlx_drafts,
+        )?;
+        let (acc, fix) = if let Some(path) = draft_path {
+            verify_stochastic_chain(
                 mlx_drafts,
                 &path.candidate_ids[..mlx_props],
                 &path.q_rows[..mlx_props],
                 &target_dists,
                 r,
-            );
-            (
-                mlx_drafts[..acc].to_vec(),
-                (0..=acc).collect::<Vec<usize>>(),
-                fix,
             )
-        } else if use_tree {
-            let raw_ids = backend.argmax_tokens(&logits)?;
-            let out = verify_greedy_tree(tree_plan, &raw_ids)?;
-            (out.accepted_tokens, out.node_indices, out.bonus_or_fix)
         } else {
-            let raw_ids = backend.argmax_tokens(&logits)?;
-            let (acc, fix) = verify_greedy_chain(mlx_drafts, &raw_ids)?;
-            (
-                mlx_drafts[..acc].to_vec(),
-                (0..=acc).collect::<Vec<usize>>(),
-                fix,
-            )
+            verify_stochastic_deterministic_chain(mlx_drafts, &target_dists, r)
         };
+        (
+            mlx_drafts[..acc].to_vec(),
+            (0..=acc).collect::<Vec<usize>>(),
+            fix,
+        )
+    } else if use_tree {
+        let raw_ids = backend.argmax_tokens(&logits)?;
+        let out = verify_greedy_tree(tree_plan, &raw_ids)?;
+        (out.accepted_tokens, out.node_indices, out.bonus_or_fix)
+    } else {
+        let raw_ids = backend.argmax_tokens(&logits)?;
+        let (acc, fix) = verify_greedy_chain(mlx_drafts, &raw_ids)?;
+        (
+            mlx_drafts[..acc].to_vec(),
+            (0..=acc).collect::<Vec<usize>>(),
+            fix,
+        )
+    };
     Ok(VerifiedBlock {
         accepted_toks: acc_t,
         node_indices: n_idx,

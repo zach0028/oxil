@@ -1,5 +1,7 @@
 #pragma once
 
+#include "qwen4_quant_dot32.hpp"
+
 #include <string>
 
 namespace oxil::metal {
@@ -52,6 +54,16 @@ inline float q4_pack_xt16(float4 v0, float4 v1, float4 v2, float4 v3, thread flo
     xt[4] = v1.x; xt[5] = v1.y * (1.0f / 8.0f); xt[6] = v1.z * (1.0f / 64.0f); xt[7] = v1.w * (1.0f / 512.0f);
     xt[8] = v2.x; xt[9] = v2.y * (1.0f / 8.0f); xt[10] = v2.z * (1.0f / 64.0f); xt[11] = v2.w * (1.0f / 512.0f);
     xt[12] = v3.x; xt[13] = v3.y * (1.0f / 8.0f); xt[14] = v3.z * (1.0f / 64.0f); xt[15] = v3.w * (1.0f / 512.0f);
+  } else if (BITS == 2) {
+    xt[0] = v0.x; xt[1] = v0.y * 0.25f; xt[2] = v0.z * (1.0f / 16.0f); xt[3] = v0.w * (1.0f / 64.0f);
+    xt[4] = v1.x; xt[5] = v1.y * 0.25f; xt[6] = v1.z * (1.0f / 16.0f); xt[7] = v1.w * (1.0f / 64.0f);
+    xt[8] = v2.x; xt[9] = v2.y * 0.25f; xt[10] = v2.z * (1.0f / 16.0f); xt[11] = v2.w * (1.0f / 64.0f);
+    xt[12] = v3.x; xt[13] = v3.y * 0.25f; xt[14] = v3.z * (1.0f / 16.0f); xt[15] = v3.w * (1.0f / 64.0f);
+  } else if (BITS == 6) {
+    xt[0] = v0.x; xt[1] = v0.y * (1.0f / 64.0f); xt[2] = v0.z * (1.0f / 4096.0f); xt[3] = v0.w * (1.0f / 262144.0f);
+    xt[4] = v1.x; xt[5] = v1.y * (1.0f / 64.0f); xt[6] = v1.z * (1.0f / 4096.0f); xt[7] = v1.w * (1.0f / 262144.0f);
+    xt[8] = v2.x; xt[9] = v2.y * (1.0f / 64.0f); xt[10] = v2.z * (1.0f / 4096.0f); xt[11] = v2.w * (1.0f / 262144.0f);
+    xt[12] = v3.x; xt[13] = v3.y * (1.0f / 64.0f); xt[14] = v3.z * (1.0f / 4096.0f); xt[15] = v3.w * (1.0f / 262144.0f);
   } else {
     xt[0] = v0.x; xt[1] = v0.y; xt[2] = v0.z; xt[3] = v0.w;
     xt[4] = v1.x; xt[5] = v1.y; xt[6] = v1.z; xt[7] = v1.w;
@@ -103,24 +115,30 @@ inline float q4_qdot16(const device uint8_t* p, const thread float* xt, float sc
                      fma(xt[14], float(v1h & 0x1C0u), xt[15] * float(v1h & 0xE00u))));
     return fma(sc, (a0 + a1) + (a2 + a3), bi * sx);
   }
+  if (BITS == 6) {
+    const device uint32_t* up = (const device uint32_t*)p;
+    const uint32_t a0 = up[0], a1 = up[1], a2 = up[2];
+    const uint32_t t0 = a0, t1 = (a0 >> 24u) | (a1 << 8u), t2 = (a1 >> 16u) | (a2 << 16u), t3 = a2 >> 8u;
+    const float r0 = fma(xt[0], float(t0 & 0x3Fu), fma(xt[1], float(t0 & 0xFC0u), fma(xt[2], float(t0 & 0x3F000u), xt[3] * float(t0 & 0xFC0000u))));
+    const float r1 = fma(xt[4], float(t1 & 0x3Fu), fma(xt[5], float(t1 & 0xFC0u), fma(xt[6], float(t1 & 0x3F000u), xt[7] * float(t1 & 0xFC0000u))));
+    const float r2 = fma(xt[8], float(t2 & 0x3Fu), fma(xt[9], float(t2 & 0xFC0u), fma(xt[10], float(t2 & 0x3F000u), xt[11] * float(t2 & 0xFC0000u))));
+    const float r3 = fma(xt[12], float(t3 & 0x3Fu), fma(xt[13], float(t3 & 0xFC0u), fma(xt[14], float(t3 & 0x3F000u), xt[15] * float(t3 & 0xFC0000u))));
+    return fma(sc, (r0 + r1) + (r2 + r3), bi * sx);
+  }
+  if (BITS == 2) {
+    const uint32_t v = ((const device uint32_t*)p)[0];
+    const uint32_t v1 = v >> 8u, v2 = v >> 16u, v3 = v >> 24u;
+    const float r0 = fma(xt[0], float(v  & 0x03u), fma(xt[1], float(v  & 0x0Cu), fma(xt[2], float(v  & 0x30u), xt[3]  * float(v  & 0xC0u))));
+    const float r1 = fma(xt[4], float(v1 & 0x03u), fma(xt[5], float(v1 & 0x0Cu), fma(xt[6], float(v1 & 0x30u), xt[7]  * float(v1 & 0xC0u))));
+    const float r2 = fma(xt[8], float(v2 & 0x03u), fma(xt[9], float(v2 & 0x0Cu), fma(xt[10], float(v2 & 0x30u), xt[11] * float(v2 & 0xC0u))));
+    const float r3 = fma(xt[12], float(v3 & 0x03u), fma(xt[13], float(v3 & 0x0Cu), fma(xt[14], float(v3 & 0x30u), xt[15] * float(v3 & 0xC0u))));
+    return fma(sc, (r0 + r1) + (r2 + r3), bi * sx);
+  }
   float4 q0, q1, q2, q3;
   if (BITS == 8) {
     const uint4 wv = ((const device uint4*)p)[0];
     q0 = float4(as_type<uchar4>(wv.x)); q1 = float4(as_type<uchar4>(wv.y));
     q2 = float4(as_type<uchar4>(wv.z)); q3 = float4(as_type<uchar4>(wv.w));
-  } else if (BITS == 6) {
-    const device uint16_t* u = (const device uint16_t*)p;
-    const uint32_t p0 = u[0], p1 = u[1], p2 = u[2], p3 = u[3], p4 = u[4], p5 = u[5];
-    q0 = float4(float(p0 & 0x3fu), float((p0 >> 6) & 0x3fu), float((p0 >> 12) | ((p1 & 3u) << 4)), float((p1 >> 2) & 0x3fu));
-    q1 = float4(float((p1 >> 8) & 0x3fu), float((p1 >> 14) | ((p2 & 0xfu) << 2)), float((p2 >> 4) & 0x3fu), float((p2 >> 10) & 0x3fu));
-    q2 = float4(float(p3 & 0x3fu), float((p3 >> 6) & 0x3fu), float((p3 >> 12) | ((p4 & 3u) << 4)), float((p4 >> 2) & 0x3fu));
-    q3 = float4(float((p4 >> 8) & 0x3fu), float((p4 >> 14) | ((p5 & 0xfu) << 2)), float((p5 >> 4) & 0x3fu), float((p5 >> 10) & 0x3fu));
-  } else if (BITS == 2) {
-    const uint32_t v = ((const device uint32_t*)p)[0];
-    q0 = float4(float(v & 3u), float((v >> 2) & 3u), float((v >> 4) & 3u), float((v >> 6) & 3u));
-    q1 = float4(float((v >> 8) & 3u), float((v >> 10) & 3u), float((v >> 12) & 3u), float((v >> 14) & 3u));
-    q2 = float4(float((v >> 16) & 3u), float((v >> 18) & 3u), float((v >> 20) & 3u), float((v >> 22) & 3u));
-    q3 = float4(float((v >> 24) & 3u), float((v >> 26) & 3u), float((v >> 28) & 3u), float((v >> 30) & 3u));
   } else {
     const uint32_t lo0 = uint32_t(p[0]) | (uint32_t(p[1]) << 8u) | (uint32_t(p[2]) << 16u) | (uint32_t(p[3]) << 24u);
     const uint32_t hi0 = uint32_t(p[4]);
@@ -171,13 +189,15 @@ inline void q4_dequant16_sram(
     dst[2] = fma(half4(as_type<uchar4>(wv.z)), sc, bi);
     dst[3] = fma(half4(as_type<uchar4>(wv.w)), sc, bi);
   } else if (BITS == 6) {
-    const device uint16_t* u = (const device uint16_t*)p;
-    for (int h = 0; h < 2; ++h) {
-      const uint32_t u0 = u[h * 3], u1 = u[h * 3 + 1], u2 = u[h * 3 + 2];
-      dst[h * 2] = fma(half4(half(u0 & 0x3fu), half((u0 >> 6) & 0x3fu),
-                             half((u0 >> 12) | ((u1 & 3u) << 4)), half((u1 >> 2) & 0x3fu)), sc, bi);
-      dst[h * 2 + 1] = fma(half4(half((u1 >> 8) & 0x3fu), half((u1 >> 14) | ((u2 & 0xfu) << 2)),
-                                 half((u2 >> 4) & 0x3fu), half((u2 >> 10) & 0x3fu)), sc, bi);
+    const device uint32_t* up = (const device uint32_t*)p;
+    const uint32_t a0 = up[0], a1 = up[1], a2 = up[2];
+    const uint32_t tv[4] = {a0, (a0 >> 24u) | (a1 << 8u), (a1 >> 16u) | (a2 << 16u), a2 >> 8u};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t t = tv[i];
+      const half2 lo = fma(as_type<half2>(((t & 0x3Fu) | (((t >> 6u) & 0x3Fu) << 16u)) | 0x64006400u) - half2(1024.0h), sc, bi);
+      const half2 hi = fma(as_type<half2>((((t >> 12u) & 0x3Fu) | (((t >> 18u) & 0x3Fu) << 16u)) | 0x64006400u) - half2(1024.0h), sc, bi);
+      dst[i] = half4(lo, hi);
     }
   } else if (BITS == 3) {
     const device uint16_t* u = (const device uint16_t*)p;
@@ -202,10 +222,16 @@ inline void q4_dequant16_sram(
     }
   } else if (BITS == 2) {
     const uint32_t v = ((const device uint32_t*)p)[0];
-    for (int i = 0; i < 4; ++i) {
-      const uint32_t s = v >> (i * 8u);
-      dst[i] = fma(half4(half(s & 3u), half((s >> 2) & 3u), half((s >> 4) & 3u), half((s >> 6) & 3u)), sc, bi);
-    }
+    const half2 w0 = fma(as_type<half2>((v & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+    const half2 w1 = fma(as_type<half2>(((v >> 2u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+    const half2 w2 = fma(as_type<half2>(((v >> 4u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+    const half2 w3 = fma(as_type<half2>(((v >> 6u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+    const half2 w4 = fma(as_type<half2>(((v >> 8u)  & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+    const half2 w5 = fma(as_type<half2>(((v >> 10u) & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+    const half2 w6 = fma(as_type<half2>(((v >> 12u) & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+    const half2 w7 = fma(as_type<half2>(((v >> 14u) & 0x00030003u) | 0x64006400u) - half2(1024.0h), sc, bi);
+    dst[0] = half4(w0.x, w1.x, w2.x, w3.x); dst[1] = half4(w4.x, w5.x, w6.x, w7.x);
+    dst[2] = half4(w0.y, w1.y, w2.y, w3.y); dst[3] = half4(w4.y, w5.y, w6.y, w7.y);
   } else {
     for (int h = 0; h < 2; ++h) {
       const device uint8_t* q = p + h * 5;
@@ -242,13 +268,16 @@ inline void q4_dequant16_sram(
     dst[2] = bfloat4(fma(float4(as_type<uchar4>(wv.z)), sf_raw, bf_raw));
     dst[3] = bfloat4(fma(float4(as_type<uchar4>(wv.w)), sf_raw, bf_raw));
   } else if (BITS == 6) {
-    const device uint16_t* u = (const device uint16_t*)p;
-    for (int h = 0; h < 2; ++h) {
-      const uint32_t u0 = u[h * 3], u1 = u[h * 3 + 1], u2 = u[h * 3 + 2];
-      dst[h * 2] = bfloat4(fma(float4(float(u0 & 0x3fu), float((u0 >> 6) & 0x3fu),
-                                      float((u0 >> 12) | ((u1 & 3u) << 4)), float((u1 >> 2) & 0x3fu)), sf_raw, bf_raw));
-      dst[h * 2 + 1] = bfloat4(fma(float4(float((u1 >> 8) & 0x3fu), float((u1 >> 14) | ((u2 & 0xfu) << 2)),
-                                          float((u2 >> 4) & 0x3fu), float((u2 >> 10) & 0x3fu)), sf_raw, bf_raw));
+    const device uint32_t* up = (const device uint32_t*)p;
+    const float bi_adj = fma(-128.0f, sf_raw, bf_raw);
+    const uint32_t a0 = up[0], a1 = up[1], a2 = up[2];
+    const uint32_t tv[4] = {a0, (a0 >> 24u) | (a1 << 8u), (a1 >> 16u) | (a2 << 16u), a2 >> 8u};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t t = tv[i];
+      const uint32_t lo = ((t & 0x3Fu) | (((t >> 6u) & 0x3Fu) << 16u)) | 0x43004300u;
+      const uint32_t hi = (((t >> 12u) & 0x3Fu) | (((t >> 18u) & 0x3Fu) << 16u)) | 0x43004300u;
+      dst[i] = bfloat4(fma(float4(bfloat4(as_type<bfloat2>(lo), as_type<bfloat2>(hi))), sf_raw, bi_adj));
     }
   } else if (BITS == 3) {
     const device uint16_t* u = (const device uint16_t*)p;
@@ -267,9 +296,13 @@ inline void q4_dequant16_sram(
                                 float(v1h & 0x1C0u), float(v1h & 0xE00u)), sc3, bf_raw));
   } else if (BITS == 2) {
     const uint32_t v = ((const device uint32_t*)p)[0];
+    const float bi_adj = fma(-128.0f, sf_raw, bf_raw);
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
       const uint32_t s = v >> (i * 8u);
-      dst[i] = bfloat4(fma(float4(float(s & 3u), float((s >> 2) & 3u), float((s >> 4) & 3u), float((s >> 6) & 3u)), sf_raw, bf_raw));
+      const uint32_t lo = ((s & 3u) | ((s & 0xCu) << 14u)) | 0x43004300u;
+      const uint32_t hi = (((s >> 4u) & 3u) | (((s >> 4u) & 0xCu) << 14u)) | 0x43004300u;
+      dst[i] = bfloat4(fma(float4(bfloat4(as_type<bfloat2>(lo), as_type<bfloat2>(hi))), sf_raw, bi_adj));
     }
   } else {
     for (int h = 0; h < 2; ++h) {
@@ -454,6 +487,7 @@ inline void q4_q4_dot32_tg_1x2(
   a1 = fma(sc, qs1, fma(bi, xs1, a1));
 }
 )";
+  src += build_qwen4_quant_dot32_source();
   return src;
 }
 

@@ -92,6 +92,7 @@ void encode_qgemm_impl(
   }
 
   if (m <= 2u && (variant == 0u || variant == 3u || variant == 4u)) {
+    const bool fast_qmv = (bits == 2u || bits == 3u || bits == 4u || bits == 6u || bits == 8u) && ((k & 255u) == 0u);
     id<MTLComputePipelineState> pso = get_qgemm_pso("oxil_qmv_vec_l12", bits, gs);
     stream.set_pipeline(pso);
     stream.set_buffer(x, 0);
@@ -100,9 +101,7 @@ void encode_qgemm_impl(
     stream.set_buffer(b, 3);
     stream.set_buffer(y, 4);
     stream.set_bytes(&params, sizeof(params), 5);
-    const std::uint32_t rows_tg = (m == 1u)
-        ? ((bits == 4u && (k & 255u) == 0u) ? 16u : 8u)
-        : 4u;
+    const std::uint32_t rows_tg = (m == 1u) ? (fast_qmv ? 16u : 8u) : 4u;
     stream.dispatch(MTLSizeMake(1, (n + rows_tg - 1u) / rows_tg, 1), MTLSizeMake(64, 1, 1));
     return;
   }
@@ -270,7 +269,8 @@ void encode_lm_head_argmax_impl(
     stream.set_buffer(tile_vals, 4);
     stream.set_buffer(tile_ids, 5);
     stream.set_bytes(&params, sizeof(params), 6);
-    const std::uint32_t tg = (m == 1u && bits == 4u && (k & 255u) == 0u) ? 64u : 128u;
+    const bool fast_qmv = (bits == 2u || bits == 3u || bits == 4u || bits == 6u || bits == 8u) && ((k & 255u) == 0u);
+    const std::uint32_t tg = (m == 1u && fast_qmv) ? 64u : 128u;
     stream.dispatch(MTLSizeMake(1, n_tiles, 1), MTLSizeMake(tg, 1, 1));
   } else if (variant == 8u && qgemm_skinny_eligible(m, k, bits, gs)) {
     n_tiles = encode_lm_head_argmax_skinny_stage1(stream, x, w, s, b, tile_vals, tile_ids, params);

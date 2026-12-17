@@ -77,14 +77,14 @@ where
     ring.observe_token_ids(&[first_token]);
     let mut deferred = DeferredSync::new();
     let mut pending_taps: Option<PendingTaps> = None;
-    let mut lookup = sample_cfg.is_none().then(|| {
+    let mut lookup = {
         let seed_start = committed_tokens.len().saturating_sub(65_536);
         let seed_slice = &committed_tokens[seed_start..];
         let mut sam = SuffixLookup::with_capacity(seed_slice.len() + max_new_tokens.min(4_096));
         sam.extend_tokens(seed_slice);
         sam.extend(first_token.0);
         sam
-    });
+    };
     let mut mtp_pending_h = Some(first_hidden);
     let mut mtp_pending_toks = vec![first_token];
     if max_new_tokens > 0 && policy.active == ActiveDrafter::Mtp {
@@ -184,9 +184,11 @@ where
                 max_props
             };
             let td = Instant::now();
-            let lookup_props = lookup
-                .as_mut()
-                .and_then(|sam| sam.try_propose_greedy_bounded(max_props, lookup_max));
+            let lookup_props = if sample_cfg.is_some() {
+                lookup.try_propose_stochastic_bounded(max_props, lookup_max)
+            } else {
+                lookup.try_propose_greedy_bounded(max_props, lookup_max)
+            };
             let (draft_path, used_lookup, draft_tokens): (_, bool, Vec<TokenId>) =
                 if let Some(props) = lookup_props {
                     if let Some(pt) = pending_taps.take() {
@@ -290,8 +292,12 @@ where
                 .target_hiddens
                 .ok_or_else(|| ModelError::InvalidShape("missing verify target_hiddens".into()))?;
             verify_secs += tv.elapsed().as_secs_f64();
-            if used_lookup && let Some(sam) = lookup.as_mut() {
-                sam.observe_outcome(accepted);
+            if used_lookup {
+                if sample_cfg.is_some() {
+                    lookup.observe_outcome_stochastic(accepted);
+                } else {
+                    lookup.observe_outcome(accepted);
+                }
             }
 
             let (mut stop, mut emitted_drafts) = (false, 0usize);
@@ -311,9 +317,7 @@ where
                     stop = true;
                 }
             }
-            if let Some(sam) = lookup.as_mut() {
-                sam.extend_tokens(&step_emitted);
-            }
+            lookup.extend_tokens(&step_emitted);
 
             let tc = Instant::now();
             let keep = emitted_drafts + 1;
@@ -529,9 +533,7 @@ where
                     stop = true;
                 }
             }
-            if let Some(sam) = lookup.as_mut() {
-                sam.extend_tokens(&step_emitted);
-            }
+            lookup.extend_tokens(&step_emitted);
 
             let tc = Instant::now();
             let keep = emitted_drafts + 1;

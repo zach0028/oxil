@@ -443,6 +443,8 @@ mod tests {
             for &bits in &[2u32, 3, 4, 5, 6, 8] {
                 for &(rows, var, tag, tol) in &[
                     (1u32, 0u32, "qmv_l1", 5e-3),
+                    (1, 2, "argmax_l1", 5e-3),
+                    (2, 0, "qmv_l2", 5e-3),
                     (8, 0, "mma_m8", 8e-3),
                     (8, 1, "mma_wn4", 8e-3),
                     (8, 2, "argmax_m8", 8e-3),

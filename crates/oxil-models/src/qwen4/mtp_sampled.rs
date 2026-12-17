@@ -284,6 +284,33 @@ impl SparseDist {
         }
         residuals.first().map_or(0, |&(id, _)| id)
     }
+
+    /// Samples from `normalize(p(v) * 1_{v != excluded_id})` with zero heap allocation for exact
+    /// Leviathan rejection recovery against a deterministic point-mass draft (`q(excluded_id)=1`).
+    pub(super) fn sample_excluding(&self, excluded_id: u32, rng: &mut SplitMixRng) -> u32 {
+        let total: f64 = self
+            .entries
+            .iter()
+            .filter_map(|&(id, p)| (id != excluded_id && p > 0.0).then_some(p))
+            .sum();
+        if total <= 0.0 {
+            return self.sample(rng);
+        }
+        let draw = rng.next_unit() * total;
+        let mut acc = 0.0_f64;
+        let mut last_valid = excluded_id;
+        for &(id, p) in &self.entries {
+            if id == excluded_id || p <= 0.0 {
+                continue;
+            }
+            last_valid = id;
+            acc += p;
+            if draw <= acc {
+                return id;
+            }
+        }
+        last_valid
+    }
 }
 
 impl MtpDraftModel {
