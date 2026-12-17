@@ -25,7 +25,7 @@ use crate::qwen4::hot_mtp::HotMtpState;
 use crate::qwen4::mtp::MtpDraftModel;
 use crate::qwen4::mtp_decode::{MtpDecodeStats, build_mtp_stats};
 use crate::qwen4::mtp_sampled::{MtpSampleConfig, SparseDist, SplitMixRng};
-use crate::qwen4::prompt_lookup::SuffixLookup;
+use crate::qwen4::prompt_lookup::{MAX_SEED_TOKENS, SuffixLookup};
 use crate::qwen4::spec_tree::{
     SpecTreePlan, additive_spec_tree_enabled, gather_tree_seq_3d, truncating_spec_tree_enabled,
 };
@@ -57,7 +57,8 @@ where
     let tap_width_usize = tap_layers.len() * dflash.config().hidden_size;
     let tap_width = to_i32(tap_width_usize)?;
     let hc_width = to_i32(mtp.hc_count * mtp.hidden_size)?;
-    let temp = sample_cfg.map_or(0.0, |c| c.temperature);
+    let temp = sample_cfg.map_or(0.0, |c| c.temperature.max(0.0));
+    let is_stochastic = sample_cfg.is_some_and(|c| !c.is_greedy());
     let mut prng = sample_cfg.map(|c| SplitMixRng::from_seed(c.seed));
     let mut seen_tokens: Option<HashSet<u32>> = sample_cfg
         .filter(|c| c.has_presence_penalty())
@@ -69,7 +70,7 @@ where
         mtp_state.cache.offset + max_new_tokens.min(4_096) + 16,
     )?;
 
-    let mut policy = AdaptivePolicy::new(first_token, committed_tokens.len(), sample_cfg.is_some());
+    let mut policy = AdaptivePolicy::new(first_token, committed_tokens.len(), is_stochastic);
     // Seed DFlash2's 64-token vocab-subset mask from the prompt tail + first token so CJK/rare
     // script prompts never drop draft recall on step 1.
     let tail_start = committed_tokens.len().saturating_sub(64);
@@ -78,7 +79,7 @@ where
     let mut deferred = DeferredSync::new();
     let mut pending_taps: Option<PendingTaps> = None;
     let mut lookup = {
-        let seed_start = committed_tokens.len().saturating_sub(65_536);
+        let seed_start = committed_tokens.len().saturating_sub(MAX_SEED_TOKENS);
         let seed_slice = &committed_tokens[seed_start..];
         let mut sam = SuffixLookup::with_capacity(seed_slice.len() + max_new_tokens.min(4_096));
         sam.extend_tokens(seed_slice);
@@ -184,7 +185,7 @@ where
                 max_props
             };
             let td = Instant::now();
-            let lookup_props = if sample_cfg.is_some() {
+            let lookup_props = if is_stochastic {
                 lookup.try_propose_stochastic_bounded(max_props, lookup_max)
             } else {
                 lookup.try_propose_greedy_bounded(max_props, lookup_max)
@@ -293,7 +294,7 @@ where
                 .ok_or_else(|| ModelError::InvalidShape("missing verify target_hiddens".into()))?;
             verify_secs += tv.elapsed().as_secs_f64();
             if used_lookup {
-                if sample_cfg.is_some() {
+                if is_stochastic {
                     lookup.observe_outcome_stochastic(accepted);
                 } else {
                     lookup.observe_outcome(accepted);
@@ -355,8 +356,12 @@ where
             deferred.mtp_tokens.extend_from_slice(&committed_step);
 
             let done = stop || produced >= max_new_tokens;
-            let switched =
-                !done && policy.observe_dflash(&step_emitted, step_t0.elapsed().as_secs_f64());
+            let switched = !done
+                && if used_lookup {
+                    policy.observe_lookup(&step_emitted)
+                } else {
+                    policy.observe_dflash(&step_emitted, step_t0.elapsed().as_secs_f64())
+                };
             if done || switched {
                 sync_direct_qwen4()?;
                 deferred.flush_dflash(dflash, backend, ring)?;
@@ -457,7 +462,9 @@ where
                         seen_tokens.as_ref(),
                         &[draft_tok],
                     )?;
-                    if r.next_unit() * q.prob(draft_tok.0).max(1e-12) <= p[0].prob(draft_tok.0) {
+                    let q_d = q.prob(draft_tok.0).max(1e-12);
+                    let p_d = p[0].prob(draft_tok.0);
+                    if p_d > 0.0 && (p_d >= q_d || r.next_unit() * q_d < p_d) {
                         (1usize, TokenId(p[1].sample(r)))
                     } else {
                         (0usize, TokenId(p[0].sample_residual(q, r)))
@@ -494,7 +501,9 @@ where
                         seen_tokens.as_ref(),
                         &[draft_tok],
                     )?;
-                    if r.next_unit() * q.prob(draft_tok.0).max(1e-12) <= p[0].prob(draft_tok.0) {
+                    let q_d = q.prob(draft_tok.0).max(1e-12);
+                    let p_d = p[0].prob(draft_tok.0);
+                    if p_d > 0.0 && (p_d >= q_d || r.next_unit() * q_d < p_d) {
                         (1usize, TokenId(p[1].sample(r)))
                     } else {
                         (0usize, TokenId(p[0].sample_residual(q, r)))

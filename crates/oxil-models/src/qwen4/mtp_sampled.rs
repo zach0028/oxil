@@ -29,6 +29,12 @@ pub struct MtpSampleConfig {
 }
 
 impl MtpSampleConfig {
+    /// Returns `true` when greedy (`temperature <= 0.0`) penalized argmax selection is requested.
+    #[must_use]
+    pub const fn is_greedy(self) -> bool {
+        self.temperature <= 0.0
+    }
+
     /// Returns `true` when a non-zero finite `presence_penalty` is active.
     #[must_use]
     pub const fn has_presence_penalty(self) -> bool {
@@ -81,6 +87,16 @@ impl SparseDist {
         if kept.is_empty() {
             return Self {
                 entries: vec![(0, 1.0)],
+            };
+        }
+        if cfg.is_greedy() {
+            let best = kept
+                .into_iter()
+                .filter(|(_, v)| v.is_finite())
+                .min_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)))
+                .map_or(0, |(id, _)| id);
+            return Self {
+                entries: vec![(best, 1.0)],
             };
         }
         let inv_temp = 1.0 / cfg.temperature.max(1e-5);
@@ -141,16 +157,21 @@ impl SparseDist {
                 .collect());
         }
 
-        if penalty > 0.0 && cfg.top_k > 0 {
+        let eff_top_k = if cfg.is_greedy() { 1 } else { cfg.top_k };
+        if penalty > 0.0 && eff_top_k > 0 {
             // Subtracting `penalty > 0` from seen tokens lowers `max_logit` by at most `penalty`,
             // so `v >= max_raw - (14*T + penalty)` retains every post-penalty candidate within
-            // `14*T` of `max_penalized`, and `top_k + max_seen_len` guarantees post-penalty top-K.
-            // Skip GPU pruning when `top_k == 0` or `padded > 4096`, because `logits_tail_pruned`
+            // `14*T` of `max_penalized`, and `eff_top_k + max_seen_len` guarantees post-penalty top-K.
+            // Skip GPU pruning when `eff_top_k == 0` or `padded > 4096`, because `logits_tail_pruned`
             // tightens its histogram threshold at 4096 when `gpu_top_k == 0`, which could drop
             // unseen tokens whose post-penalty logits beat penalized bin-0 tokens.
-            let padded = cfg.top_k.saturating_add(max_seen_len);
+            let padded = eff_top_k.saturating_add(max_seen_len);
             if padded <= 4096 {
-                let cutoff = 14.0 * cfg.temperature.max(1e-5) + penalty;
+                let cutoff = if cfg.is_greedy() {
+                    penalty + 1e-3
+                } else {
+                    14.0 * cfg.temperature.max(1e-5) + penalty
+                };
                 let pruned = backend.logits_tail_pruned(logits, cutoff, padded)?;
                 let usable = pruned.len() == expected_rows && pruned.iter().all(|r| !r.is_empty());
                 if usable {
@@ -429,7 +450,7 @@ impl MtpDraftModel {
 
             let q_d = q_dist.prob(draft_tok.0).max(1e-12);
             let p_d = p0.prob(draft_tok.0);
-            let accepted = rng.next_unit() * q_d <= p_d;
+            let accepted = p_d > 0.0 && (p_d >= q_d || rng.next_unit() * q_d < p_d);
             let bonus_or_fix = if accepted {
                 TokenId(p1.sample(&mut rng))
             } else {
@@ -578,5 +599,27 @@ mod tests {
         // Duplicate token in both base_seen and extra_seen is penalized only ONCE (presence, not frequency).
         let dup = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[TokenId(0)]);
         assert!((dup.prob(0) - r0.prob(0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn greedy_presence_penalty_produces_exact_point_mass_penalized_argmax() {
+        let cfg = MtpSampleConfig {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: Some(1),
+            presence_penalty: 1.5,
+        };
+        assert!(cfg.is_greedy());
+        let logits = [3.0_f32, 2.5, 2.5];
+        let seen = HashSet::from([0u32]);
+        // After subtracting 1.5 from token 0 -> [1.5, 2.5, 2.5]; lowest-id tie-break picks token 1!
+        let r0 = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[]);
+        assert!((r0.prob(1) - 1.0).abs() < 1e-12);
+        assert_eq!(r0.prob(0), 0.0);
+        assert_eq!(r0.prob(2), 0.0);
+        // After speculative draft token 1 is seen -> [1.5, 1.0, 2.5]; token 2 wins deterministically!
+        let r1 = SparseDist::from_logits_penalized(&logits, cfg, 1.5, Some(&seen), &[TokenId(1)]);
+        assert!((r1.prob(2) - 1.0).abs() < 1e-12);
     }
 }

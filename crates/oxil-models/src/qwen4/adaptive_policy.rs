@@ -122,6 +122,27 @@ impl AdaptivePolicy {
         }
     }
 
+    /// Observes tokens emitted by `SuffixLookup` (`SAM`) without blaming `DFlash2`'s EMA window
+    /// for a lookup miss, while keeping `<tool_call>` and code-fence state strictly synchronized.
+    pub(super) fn observe_lookup(&mut self, emitted: &[TokenId]) -> bool {
+        let mut saw_tool_open = false;
+        for &tok in emitted {
+            if tok.0 == TOOL_CALL_OPEN_ID {
+                self.in_tool_call = true;
+                saw_tool_open = true;
+            } else if tok.0 == TOOL_CALL_CLOSE_ID {
+                self.in_tool_call = false;
+            } else if !self.in_tool_call && is_code_fence(tok.0) {
+                self.in_code_fence = !self.in_code_fence;
+            }
+        }
+        if saw_tool_open {
+            self.switch_to_mtp(false);
+            return true;
+        }
+        false
+    }
+
     pub(super) fn observe_dflash(&mut self, emitted: &[TokenId], step_secs: f64) -> bool {
         let mut saw_tool_open = false;
         for &tok in emitted {
@@ -255,14 +276,14 @@ impl AdaptivePolicy {
         self.df_windows_passed = 0;
         self.df_low_streak = 0;
         self.mtp_steps_since_probe = 0;
-        let (min_iv, max_iv) = if self.in_code_fence && !self.in_tool_call {
-            (MTP_CODE_REPROBE_INTERVAL, MTP_REPROBE_MIN_INTERVAL)
+        let min_iv = if self.in_code_fence && !self.in_tool_call {
+            MTP_CODE_REPROBE_INTERVAL
         } else {
-            (MTP_REPROBE_MIN_INTERVAL, MTP_REPROBE_MAX_INTERVAL)
+            MTP_REPROBE_MIN_INTERVAL
         };
         if backoff_probe {
-            self.mtp_reprobe_interval =
-                (self.mtp_reprobe_interval.saturating_mul(2)).clamp(min_iv, max_iv);
+            self.mtp_reprobe_interval = (self.mtp_reprobe_interval.saturating_mul(2))
+                .clamp(min_iv, MTP_REPROBE_MAX_INTERVAL);
         } else {
             self.mtp_reprobe_interval = min_iv;
         }
@@ -490,11 +511,33 @@ mod tests {
         }
         assert!(p.observe_mtp(&[TokenId(10), TokenId(11)], 0.026));
         assert_eq!(p.active, ActiveDrafter::DFlash);
-        // Failed re-probe inside fenced code doubles 12 -> 24 (capped at 24, never 48).
+        // Failed re-probe inside fenced code backs off `12 -> 24 -> 48` so truly random fenced
+        // payloads (e.g. base64/keys) stop thrashing while hard code recovers fast on first drop.
         for _ in 0..(DFLASH_CODE_EVAL_WINDOW - 1) {
             assert!(!p.observe_dflash(&[TokenId(1)], 0.055));
         }
         assert!(p.observe_dflash(&[TokenId(1)], 0.055));
         assert_eq!(p.mtp_reprobe_interval, MTP_REPROBE_MIN_INTERVAL);
+        for _ in 0..MTP_REPROBE_MIN_INTERVAL {
+            let _ = p.observe_mtp(&[TokenId(10), TokenId(11)], 0.026);
+        }
+        assert_eq!(p.active, ActiveDrafter::DFlash);
+        for _ in 0..(DFLASH_CODE_EVAL_WINDOW - 1) {
+            assert!(!p.observe_dflash(&[TokenId(1)], 0.055));
+        }
+        assert!(p.observe_dflash(&[TokenId(1)], 0.055));
+        assert_eq!(p.mtp_reprobe_interval, MTP_REPROBE_MAX_INTERVAL);
+    }
+
+    #[test]
+    fn adaptive_policy_lookup_misses_never_eject_dflash() {
+        let mut p = AdaptivePolicy::new(TokenId(42), 16_000, false);
+        // Even 10 poor SAM steps must never eject DFlash2, while still tracking `<tool_call>`.
+        for _ in 0..10 {
+            assert!(!p.observe_lookup(&[TokenId(1)]));
+        }
+        assert_eq!(p.active, ActiveDrafter::DFlash);
+        assert!(p.observe_lookup(&[TokenId(TOOL_CALL_OPEN_ID)]));
+        assert_eq!(p.active, ActiveDrafter::Mtp);
     }
 }

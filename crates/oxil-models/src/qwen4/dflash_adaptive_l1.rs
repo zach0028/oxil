@@ -27,7 +27,7 @@ use crate::qwen4::direct_spec_ops::{
 };
 use crate::qwen4::mtp_decode::{MtpDecodeStats, build_mtp_stats};
 use crate::qwen4::mtp_sampled::{MtpSampleConfig, SplitMixRng};
-use crate::qwen4::prompt_lookup::SuffixLookup;
+use crate::qwen4::prompt_lookup::{MAX_SEED_TOKENS, SuffixLookup};
 use crate::qwen4::spec_tree::{
     SpecTreePlan, additive_spec_tree_enabled, truncating_spec_tree_enabled,
 };
@@ -55,20 +55,21 @@ where
     let tap_layers = &dflash.config().target_layer_ids;
     let tap_width_usize = tap_layers.len() * dflash.config().hidden_size;
     let tap_width = to_i32(tap_width_usize)?;
-    let temp = sample_cfg.map_or(0.0, |c| c.temperature);
+    let temp = sample_cfg.map_or(0.0, |c| c.temperature.max(0.0));
+    let is_stochastic = sample_cfg.is_some_and(|c| !c.is_greedy());
     let mut prng = sample_cfg.map(|c| SplitMixRng::from_seed(c.seed));
     let mut seen_tokens: Option<HashSet<u32>> = sample_cfg
         .filter(|c| c.has_presence_penalty())
         .map(|_| HashSet::from([first_token.0]));
 
-    let mut policy = AdaptivePolicy::new_l1_fallback(first_token, sample_cfg.is_some());
+    let mut policy = AdaptivePolicy::new_l1_fallback(first_token, is_stochastic);
     let tail_start = committed_tokens.len().saturating_sub(64);
     ring.observe_token_ids(&committed_tokens[tail_start..]);
     ring.observe_token_ids(&[first_token]);
     let mut deferred = DeferredSync::new();
     let mut pending_taps: Option<PendingTaps> = None;
     let mut lookup = {
-        let seed_start = committed_tokens.len().saturating_sub(65_536);
+        let seed_start = committed_tokens.len().saturating_sub(MAX_SEED_TOKENS);
         let seed_slice = &committed_tokens[seed_start..];
         let mut sam = SuffixLookup::with_capacity(seed_slice.len() + max_new_tokens.min(4_096));
         sam.extend_tokens(seed_slice);
@@ -148,7 +149,7 @@ where
                 max_props
             };
             let td = Instant::now();
-            let lookup_props = if sample_cfg.is_some() {
+            let lookup_props = if is_stochastic {
                 lookup.try_propose_stochastic_bounded(max_props, lookup_max)
             } else {
                 lookup.try_propose_greedy_bounded(max_props, lookup_max)
@@ -253,7 +254,7 @@ where
             let accepted = verified.accepted_toks.len();
             verify_secs += tv.elapsed().as_secs_f64();
             if used_lookup {
-                if sample_cfg.is_some() {
+                if is_stochastic {
                     lookup.observe_outcome_stochastic(accepted);
                 } else {
                     lookup.observe_outcome(accepted);
@@ -305,8 +306,12 @@ where
                 }
             }
             let done = stop || produced >= max_new_tokens;
-            let switched =
-                !done && policy.observe_dflash(&step_emitted, step_t0.elapsed().as_secs_f64());
+            let switched = !done
+                && if used_lookup {
+                    policy.observe_lookup(&step_emitted)
+                } else {
+                    policy.observe_dflash(&step_emitted, step_t0.elapsed().as_secs_f64())
+                };
             if done || switched {
                 sync_direct_qwen4()?;
                 deferred.flush_dflash(dflash, backend, ring)?;

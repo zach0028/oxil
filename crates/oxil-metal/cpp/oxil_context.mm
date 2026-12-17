@@ -188,7 +188,20 @@ void OxilContext::init_binary_archive() {
       << "_" << std::hex << std::setw(12) << std::setfill('0')
       << (fnv1a_str(os_build) & 0xFFFFFFFFFFFFULL)
       << ".metallib";
-  archive_path_ = (dir / oss.str()).string();
+  const std::string cur_name = oss.str();
+  archive_path_ = (dir / cur_name).string();
+
+  // Best-effort cleanup of stale `oxil_metal_*.metallib` archives from earlier releases so user
+  // cache disks never accumulate tens of MB of unused shader binaries across upgrades.
+  std::error_code it_ec;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, it_ec)) {
+    if (!entry.is_regular_file(it_ec)) continue;
+    const std::string fname = entry.path().filename().string();
+    if (fname != cur_name && fname.starts_with("oxil_metal_") && fname.ends_with(".metallib")) {
+      std::error_code rm_ec;
+      std::filesystem::remove(entry.path(), rm_ec);
+    }
+  }
 
   MTLBinaryArchiveDescriptor* desc = [[MTLBinaryArchiveDescriptor alloc] init];
   if (std::filesystem::is_regular_file(archive_path_, ec)) {

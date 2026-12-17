@@ -13,6 +13,9 @@ const NONE: u32 = u32::MAX;
 const INITIAL_SLOTS: usize = 1024;
 const MIN_MATCH: usize = 3;
 const MAX_MATCH: usize = 32;
+/// Maximum trailing prompt tokens seeded into `SuffixLookup` (`131K` ≈ ~10 MB transient RAM,
+/// `< 4 ms` build time, covering files read earlier in long Claude Code / OpenCode sessions).
+pub(crate) const MAX_SEED_TOKENS: usize = 131_072;
 
 #[derive(Clone, Copy)]
 struct SamState {
@@ -241,15 +244,17 @@ impl SuffixLookup {
 
     /// Stricter proposal rule for exact lossless stochastic verification (`temperature > 0.0`):
     /// requires a strong `>= 8`-token exact suffix match (or `>= 10` if recent acceptance drops
-    /// below `5.0`) so `SAM` accelerates repeated code/identifiers/edits up to `L = 16` at `0 ms`
-    /// draft cost without hurting creative prose where soft `DFlash2` distributions win.
+    /// below `5.0`), stays at `base_props` (`L = 8`, 1 MMA tile) for `8..=11`-token matches,
+    /// and scales to `max_props` (`L = 16`) only on verbatim `>= 12`-token matches or proven
+    /// high acceptance (`ewma_accept >= 6.5`).
     #[must_use]
     pub(crate) fn try_propose_stochastic_bounded(
         &mut self,
         base_props: usize,
         max_props: usize,
     ) -> Option<Vec<TokenId>> {
-        if base_props == 0 || max_props == 0 {
+        let base = base_props.min(max_props);
+        if base == 0 {
             return None;
         }
         if self.cooldown > 0 {
@@ -272,7 +277,12 @@ impl SuffixLookup {
         if avail < 4 {
             return None;
         }
-        let take = avail.min(max_props);
+        let cap = if self.match_len >= 12 || (self.attempts >= 2 && self.ewma_accept >= 6.5) {
+            max_props
+        } else {
+            base
+        };
+        let take = avail.min(cap);
         let mut out = Vec::with_capacity(take);
         for &tok in &self.tokens[begin..begin + take] {
             out.push(TokenId(tok));
@@ -448,24 +458,36 @@ mod tests {
     #[test]
     fn suffix_lookup_stochastic_requires_strong_match_and_cools_down() {
         let mut prompt: Vec<TokenId> = Vec::new();
-        for t in 1u32..=8 {
+        for t in 1u32..=12 {
             prompt.push(TokenId(t));
         }
         for t in 101u32..=115 {
             prompt.push(TokenId(t));
         }
         prompt.extend([999u32, 998].into_iter().map(TokenId));
-        // Length-6 suffix (`[3..=8]`): greedy matches, but stochastic stays silent (< 8 tokens).
-        for t in 3u32..=8 {
+        // Length-6 suffix (`[7..=12]`): greedy matches, but stochastic stays silent (< 8 tokens).
+        for t in 7u32..=12 {
             prompt.push(TokenId(t));
         }
         let mut sam = SuffixLookup::with_capacity(64);
         sam.extend_tokens(&prompt);
         assert!(sam.try_propose_stochastic_bounded(7, 15).is_none());
 
-        // Length-8 suffix (`[1..=8]`): stochastic proposes all 15 tokens (`L = 16`).
+        // Length-8 suffix (`[5..=12]`): stochastic stays at `L = 8` (7 proposals, 1 MMA tile).
         sam.extend(997);
-        for t in 1u32..=8 {
+        for t in 5u32..=12 {
+            sam.extend(t);
+        }
+        assert_eq!(
+            sam.try_propose_stochastic_bounded(7, 15)
+                .as_ref()
+                .map(Vec::len),
+            Some(7)
+        );
+
+        // Length-12 verbatim suffix (`[1..=12]`): stochastic scales to `L = 16` (15 proposals).
+        sam.extend(996);
+        for t in 1u32..=12 {
             sam.extend(t);
         }
         let prop = sam.try_propose_stochastic_bounded(7, 15);

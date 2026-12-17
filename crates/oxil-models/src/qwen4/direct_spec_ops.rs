@@ -268,7 +268,9 @@ pub(super) fn verify_block_direct_or_mlx(
                     seen_tokens,
                     draft_tokens,
                 )?;
-                let (acc, fix) = if let Some(path) = draft_path {
+                let (acc, fix) = if !cfg.is_greedy()
+                    && let Some(path) = draft_path
+                {
                     verify_stochastic_chain(
                         draft_tokens,
                         &path.candidate_ids[..active_props],
@@ -342,7 +344,9 @@ pub(super) fn verify_block_direct_or_mlx(
             seen_tokens,
             mlx_drafts,
         )?;
-        let (acc, fix) = if let Some(path) = draft_path {
+        let (acc, fix) = if !cfg.is_greedy()
+            && let Some(path) = draft_path
+        {
             verify_stochastic_chain(
                 mlx_drafts,
                 &path.candidate_ids[..mlx_props],
