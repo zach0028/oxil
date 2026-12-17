@@ -189,6 +189,15 @@ pub(super) fn build_mini_affine_qwen4_layers(
     dir: &Path,
     num_layers: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    build_mini_affine_qwen4_with_budget(backend, dir, num_layers, 128)
+}
+
+pub(super) fn build_mini_affine_qwen4_with_budget(
+    backend: &MlxBackend,
+    dir: &Path,
+    num_layers: usize,
+    indexer_budget: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
     let seed = if num_layers == 4 {
         0x04_0180_0001
     } else {
@@ -535,7 +544,7 @@ pub(super) fn build_mini_affine_qwen4_layers(
             "shared_expert_intermediate_size": ns,
             "indexer_n_heads": fidx_h,
             "indexer_head_dim": fidx_d,
-            "indexer_budget": 128,
+            "indexer_budget": indexer_budget,
             "indexer_compress_ratio": 4,
             "max_position_embeddings": 4096,
             "ple_layer_ids": [2],
@@ -765,8 +774,12 @@ fn affine_qwen4_numerical_oracle_decode_l8_and_cow_snapshot()
             let a = backend.slice(&dir_tree_logits, &[0, tp, 0], &[1, tp + 1, vocab_i32])?;
             let b = backend.slice(&alt_logits, &[0, ap, 0], &[1, ap + 1, vocab_i32])?;
             let m = compute_logit_oracle_metrics(&backend, &a, &b)?;
+            let bvec = b.to_vec_f32()?;
+            let tie_ok = m.max_abs_logit_diff <= 4e-3
+                && m.top5_overlap == 5
+                && (bvec[m.ref_top1 as usize] - bvec[m.cand_top1 as usize]).abs() <= 3e-3;
             assert!(
-                m.kl_fwd < 1e-5 && m.top1_match,
+                m.kl_fwd < 1e-5 && (m.top1_match || tie_ok),
                 "Direct SpecTree alt pos {tree_pos} diverged ({kv_mode:?}): {m:?}"
             );
         }

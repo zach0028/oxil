@@ -34,7 +34,7 @@ id<MTLComputePipelineState> get_qgemm_pso(
   const bool bf16_mma = ctx.caps().has_metal32_bfloat;
   const std::uint32_t lang_ver = bf16_mma ? 32u : 31u;
   const std::string key = std::string(fn_name) + "_b" + std::to_string(bits) +
-                          "_g" + std::to_string(gs) + (bf16_mma ? "_a15" : "_a13") +
+                          "_g" + std::to_string(gs) + (bf16_mma ? "_a19" : "_a17") +
                           (is_l16 ? "_l16" : "");
   id<MTLComputePipelineState> pso = ctx.find_pipeline(key);
   if (!pso) {
@@ -69,15 +69,17 @@ void encode_qgemm_impl(
     std::uint32_t variant,
     const BufRef* prescaled_x,
     const BufRef* prescaled_unscale,
-    std::uint32_t dtype_flags = 0u) {
-  QgemmParams params{m, n, k, gs, bits, prefix_rows, tail_start, dtype_flags};
+    std::uint32_t dtype_flags = 0u,
+    std::uint32_t y_stride = 0u,
+    std::uint32_t y_col_off = 0u) {
+  QgemmParams params{m, n, k, gs, bits, prefix_rows, tail_start, dtype_flags, y_stride, y_col_off, 0u, 0u};
   auto& ctx = OxilContext::instance();
 
   if (stream.using_metal4() && ctx.caps().has_metal4_nax && variant == 0u &&
       m >= 3 && bits == 4 && gs == 64 && prefix_rows == 0 && dtype_flags == 0u &&
       (k % 256u) == 0u && (w.offset % 128u) == 0u) {
     id<MTLComputePipelineState> pso = ctx.get_pipeline(
-        "oxil_qgemm_q4_nax_m4", kQgemmM4NaxSource, "oxil_qgemm_q4_nax_m4", 40u);
+        "oxil_qgemm_q4_nax_m4_v3", kQgemmM4NaxSource, "oxil_qgemm_q4_nax_m4", 40u);
     stream.set_pipeline(pso);
     stream.set_buffer(x, 0);
     stream.set_buffer(w, 1);
@@ -105,21 +107,33 @@ void encode_qgemm_impl(
     return;
   }
 
+  // On Apple7/8 (`!has_metal32_bfloat`), zero-prescale skinny QGEMM beats prescale+MMA by 32-52% for N <= 16384.
+  // On Apple9+ (`has_metal32_bfloat`), zero-tgbar BF16 MMA reads raw BF16 directly with zero prescale!
+  if ((variant == 7u || (variant == 0u && !ctx.caps().has_metal32_bfloat && n <= 16384u))
+      && qgemm_skinny_eligible(m, k, bits, gs)) {
+    encode_qgemm_skinny(stream, x, w, s, b, y, params);
+    return;
+  }
+
   const bool is_l16 = (m > 8u);
-  const std::uint32_t m_pad = is_l16 ? 16u : 8u;
+  const bool use_wn4 = (variant == 1u) || (variant == 0u && n >= 1024u);
+  const bool raw_bf16 = use_wn4 && ctx.caps().has_metal32_bfloat;
   BufRef xm{};
   BufRef xu{};
-  if (prescaled_x != nullptr && prescaled_unscale != nullptr) {
+  if (raw_bf16) {
+    xm = x;
+    xu = x;
+  } else if (prescaled_x != nullptr && prescaled_unscale != nullptr) {
     xm = *prescaled_x;
     xu = *prescaled_unscale;
   } else {
+    const std::uint32_t m_pad = is_l16 ? 16u : 8u;
     xm = arena.alloc_scratch(static_cast<std::uint64_t>(m_pad) * k * 2ULL);
     xu = arena.alloc_scratch(static_cast<std::uint64_t>(m_pad) * 4ULL);
     encode_prescale_x(stream, x, xm, xu, m, k, (dtype_flags & 1u) != 0u);
     stream.barrier();
   }
 
-  const bool use_wn4 = (variant == 1u) || (variant == 0u && n >= 4096u);
   if (use_wn4) {
     id<MTLComputePipelineState> pso = get_qgemm_pso("oxil_qgemm_mma_wn4", bits, gs, is_l16);
     stream.set_pipeline(pso);
@@ -130,7 +144,8 @@ void encode_qgemm_impl(
     stream.set_buffer(b, 4);
     stream.set_buffer(y, 5);
     stream.set_bytes(&params, sizeof(params), 6);
-    stream.dispatch(MTLSizeMake(1, (n + 31u) / 32u, 1), MTLSizeMake(128, 1, 1));
+    const std::uint32_t bn_tg = is_l16 ? 16u : 32u;
+    stream.dispatch(MTLSizeMake(1, (n + bn_tg - 1u) / bn_tg, 1), MTLSizeMake(64, 1, 1));
   } else {
     id<MTLComputePipelineState> pso = get_qgemm_pso("oxil_qgemm_mma_fast", bits, gs, is_l16);
     stream.set_pipeline(pso);
@@ -174,10 +189,11 @@ void encode_qgemm_auto(
     std::uint32_t bits, std::uint32_t gs,
     std::uint32_t prefix_rows, std::uint32_t tail_start,
     const BufRef* prescaled_x, const BufRef* prescaled_unscale,
-    std::uint32_t dtype_flags) {
+    std::uint32_t dtype_flags,
+    std::uint32_t y_stride, std::uint32_t y_col_off) {
   encode_qgemm_impl(
       stream, arena, x, w, s, b, y, m, n, k, bits, gs, prefix_rows, tail_start,
-      0u, prescaled_x, prescaled_unscale, dtype_flags);
+      0u, prescaled_x, prescaled_unscale, dtype_flags, y_stride, y_col_off);
 }
 
 void encode_dense_bf16_auto(
@@ -186,13 +202,18 @@ void encode_dense_bf16_auto(
     const BufRef& x, const BufRef& w, const BufRef& y,
     std::uint32_t m, std::uint32_t n, std::uint32_t k,
     const BufRef* prescaled_x, const BufRef* prescaled_unscale,
-    std::uint32_t dtype_flags) {
-  QgemmParams params{m, n, k, 64u, 16u, 0u, 0u, dtype_flags};
+    std::uint32_t dtype_flags,
+    std::uint32_t y_stride, std::uint32_t y_col_off) {
+  QgemmParams params{m, n, k, 64u, 16u, 0u, 0u, dtype_flags, y_stride, y_col_off, 0u, 0u};
   auto& ctx = OxilContext::instance();
+  if (dense_router_skinny_eligible(m, n, k)) {
+    encode_dense_skinny_router(stream, x, w, y, params);
+    return;
+  }
   if (stream.using_metal4() && ctx.caps().has_metal4_nax && m >= 3 && dtype_flags == 0u &&
       (k % 64u) == 0u && (w.offset % 128u) == 0u) {
     id<MTLComputePipelineState> pso = ctx.get_pipeline(
-        "oxil_dense_bf16_nax_m4", kQgemmM4NaxSource, "oxil_dense_bf16_nax_m4", 40u);
+        "oxil_dense_bf16_nax_m4_v2", kQgemmM4NaxSource, "oxil_dense_bf16_nax_m4", 40u);
     stream.set_pipeline(pso);
     stream.set_buffer(x, 0);
     stream.set_buffer(w, 1);
@@ -235,11 +256,11 @@ void encode_lm_head_argmax_impl(
     const BufRef& argmax_shared_out,
     std::uint32_t dtype_flags,
     std::uint32_t variant) {
-  const std::uint32_t n_tiles = (n + 15u) / 16u;
+  std::uint32_t n_tiles = (n + 15u) / 16u;
   const std::uint64_t tile_bytes = static_cast<std::uint64_t>(m) * n_tiles * 4ULL;
   BufRef tile_vals = arena.alloc_scratch(tile_bytes);
   BufRef tile_ids = arena.alloc_scratch(tile_bytes);
-  QgemmParams params{m, n, k, gs, bits, 0u, 0u, dtype_flags};
+  QgemmParams params{m, n, k, gs, bits, 0u, 0u, dtype_flags, 0u, 0u, 0u, 0u};
 
   if (m <= 2u) {
     id<MTLComputePipelineState> pso1 = get_qgemm_pso("oxil_lm_head_argmax_f32_stage1", bits, gs);
@@ -253,13 +274,20 @@ void encode_lm_head_argmax_impl(
     stream.set_bytes(&params, sizeof(params), 6);
     const std::uint32_t tg = (m == 1u && bits == 4u && (k & 255u) == 0u) ? 64u : 128u;
     stream.dispatch(MTLSizeMake(1, n_tiles, 1), MTLSizeMake(tg, 1, 1));
+  } else if (variant == 8u && qgemm_skinny_eligible(m, k, bits, gs)) {
+    n_tiles = encode_lm_head_argmax_skinny_stage1(stream, x, w, s, b, tile_vals, tile_ids, params);
   } else {
     const bool is_l16 = (m > 8u);
-    const std::uint32_t m_pad = is_l16 ? 16u : 8u;
-    BufRef xm = arena.alloc_scratch(static_cast<std::uint64_t>(m_pad) * k * 2ULL);
-    BufRef xu = arena.alloc_scratch(static_cast<std::uint64_t>(m_pad) * 4ULL);
-    encode_prescale_x(stream, x, xm, xu, m, k, (dtype_flags & 1u) != 0u);
-    stream.barrier();
+    const bool raw_bf16 = OxilContext::instance().caps().has_metal32_bfloat;
+    BufRef xm = x;
+    BufRef xu = x;
+    if (!raw_bf16) {
+      const std::uint32_t m_pad = is_l16 ? 16u : 8u;
+      xm = arena.alloc_scratch(static_cast<std::uint64_t>(m_pad) * k * 2ULL);
+      xu = arena.alloc_scratch(static_cast<std::uint64_t>(m_pad) * 4ULL);
+      encode_prescale_x(stream, x, xm, xu, m, k, (dtype_flags & 1u) != 0u);
+      stream.barrier();
+    }
 
     id<MTLComputePipelineState> pso1 = get_qgemm_pso("oxil_lm_head_argmax_stage1", bits, gs, is_l16);
     stream.set_pipeline(pso1);
@@ -271,7 +299,8 @@ void encode_lm_head_argmax_impl(
     stream.set_buffer(tile_vals, 5);
     stream.set_buffer(tile_ids, 6);
     stream.set_bytes(&params, sizeof(params), 7);
-    stream.dispatch(MTLSizeMake(1, (n + 31u) / 32u, 1), MTLSizeMake(128, 1, 1));
+    const std::uint32_t bn_tg = is_l16 ? 16u : 32u;
+    stream.dispatch(MTLSizeMake(1, (n + bn_tg - 1u) / bn_tg, 1), MTLSizeMake(64, 1, 1));
   }
 
   stream.barrier();
@@ -333,11 +362,12 @@ bool oxil_metal_selftest() {
         auto pdn = get_qgemm_pso("oxil_dense_bf16_mma_fast", 4, 64);
         auto pdw = get_qgemm_pso("oxil_dense_bf16_mma_wn4", 4, 64);
         if (!p0 || !p4 || !pw4 || !p8 || !pmv || !pa1 || !pa2 || !pdn || !pdw) return false;
+        if (!oxil_metal_skinny_selftest()) return false;
         if (ctx.caps().has_metal4_nax) {
           auto pn = ctx.get_pipeline(
-              "oxil_qgemm_q4_nax_m4", kQgemmM4NaxSource, "oxil_qgemm_q4_nax_m4", 40u);
+              "oxil_qgemm_q4_nax_m4_v3", kQgemmM4NaxSource, "oxil_qgemm_q4_nax_m4", 40u);
           auto pd = ctx.get_pipeline(
-              "oxil_dense_bf16_nax_m4", kQgemmM4NaxSource, "oxil_dense_bf16_nax_m4", 40u);
+              "oxil_dense_bf16_nax_m4_v2", kQgemmM4NaxSource, "oxil_dense_bf16_nax_m4", 40u);
           if (!pn || !pd) return false;
         }
         ctx.flush_binary_archive();
@@ -389,7 +419,9 @@ id attach_ephemeral_residency_m4(
     NSError* err = nil;
     id<MTLResidencySet> set = [OxilContext::instance().device()
         newResidencySetWithDescriptor:desc error:&err];
-    if (!set) return nil;
+    if (!set) {
+      throw std::runtime_error("oxil-metal: failed to create Metal 4 ephemeral residency set");
+    }
     auto add_buf = [&](id<MTLBuffer> b) {
       if (!b) return;
       id<MTLAllocation> alloc = (b.heap != nil)
@@ -503,7 +535,7 @@ QgemmBenchOut oxil_metal_bench_qgemm(
   if (iters == 0u) {
     throw std::invalid_argument("oxil_metal_bench_qgemm requires iters > 0");
   }
-  const bool fused_argmax = (variant == 2u || variant == 5u || variant == 6u);
+  const bool fused_argmax = (variant == 2u || variant == 5u || variant == 6u || variant == 8u);
   @autoreleasepool {
     id<MTLDevice> dev = OxilContext::instance().device();
     const std::uint64_t x_bytes = static_cast<std::uint64_t>(m) * k * 2ULL;
@@ -557,8 +589,7 @@ QgemmBenchOut oxil_metal_bench_qgemm(
       (void)res_guard;
       BufRef xm_shared{};
       BufRef xu_shared{};
-      const bool reuse_prescale =
-          (!fused_argmax && variant != 3u && variant != 7u && variant != 8u && variant != 9u && m >= 3);
+      const bool reuse_prescale = (!fused_argmax && variant == 1u && m >= 3);
       if (reuse_prescale) {
         const std::uint32_t m_pad = (m <= 8u) ? 8u : 16u;
         xm_shared = tile_arena.alloc_scratch(static_cast<std::uint64_t>(m_pad) * k * 2ULL);
@@ -685,7 +716,7 @@ double oxil_metal_verify_parity(
     __attribute__((objc_precise_lifetime)) id res_guard =
         attach_ephemeral_residency_m4(stream, arena, nullptr, {});
     (void)res_guard;
-    const bool is_argmax = (variant == 2u || variant == 5u || variant == 6u);
+    const bool is_argmax = (variant == 2u || variant == 5u || variant == 6u || variant == 8u);
     if (is_argmax) {
       encode_lm_head_argmax_impl(
           stream, arena,

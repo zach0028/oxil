@@ -66,6 +66,8 @@ impl Qwen4MoeModel {
         seq_len: usize,
         has_fork: bool,
     ) -> Result<Option<Vec<Qwen4LayerCacheDesc>>, ModelError> {
+        // Drain any pending async Metal 3 commit CB before MLX inspects or grows target caches.
+        oxil_metal::qwen4_sync().map_err(|e| ModelError::InvalidShape(e.to_string()))?;
         let act_f16 = plan.act_is_f16;
         let act_dt = u32::from(act_f16);
         if !self.validate_caches_readonly(backend, cache, act_dt)? {
@@ -566,6 +568,57 @@ impl Qwen4MoeModel {
             }
         }
         Ok(Some((logits, traces)))
+    }
+
+    /// Runs 1-token direct Metal 3/4 greedy decode using fused FP32 register tile-argmax
+    /// (`zero [1, V] BF16 logit truncation`, exact parity with speculative `DFlash2`/`MTP` greedy).
+    pub(super) fn try_forward_decode_greedy_direct(
+        &self,
+        backend: &MlxBackend,
+        token: TokenId,
+        cache: &mut Qwen4Cache,
+    ) -> Result<Option<TokenId>, ModelError> {
+        let Some(plan) = self.resolve_direct_plan(backend)? else {
+            return Ok(None);
+        };
+        if token.0 >= plan.embed_tokens.out_features {
+            return Ok(None);
+        }
+        let Some(ple_holder) = self.lookup_ple_upfront(backend, &[token], 1, 0, cache)? else {
+            return Ok(None);
+        };
+        let Some(layer_caches) = self.prepare_direct_caches(backend, &plan, cache, 1, false)?
+        else {
+            return Ok(None);
+        };
+        let ple_arg = ple_holder.as_ref().map(|(_, r, f)| (*r, *f));
+
+        backend.sync_for_metal();
+        let step = oxil_metal::qwen4_forward_step(
+            &plan,
+            &layer_caches,
+            &[token.0],
+            1,
+            0,
+            ple_arg,
+            &[],
+            0,
+            None,
+            None,
+            None,
+            true,
+            prefer_metal4_queue(),
+        )
+        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        drop(ple_holder);
+
+        let Some(&next_id) = step.argmax_tokens.first() else {
+            return Err(ModelError::InvalidShape(
+                "direct Metal L=1 greedy returned empty argmax_tokens".into(),
+            ));
+        };
+        self.commit_direct_metadata(cache, &[token], &[0]);
+        Ok(Some(TokenId(next_id)))
     }
 
     /// Returns `true` when Direct Metal 3/4 is active for this model and cache, enabling `L <= 16`.

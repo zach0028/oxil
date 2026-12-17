@@ -24,7 +24,7 @@ struct Qwen4LayerCacheDesc;
 struct Qwen4StepOut;
 struct Qwen4CommitOut;
 
-// Direct 2-CB Early-Kick Qwen4-35B-A3B decode/verify executor (`1 <= L <= 8`, linear or 2-branch tree).
+// Direct 2-CB Early-Kick Qwen4-35B-A3B decode/verify executor (`1 <= L <= 16`, linear or 2-branch tree).
 Qwen4StepOut oxil_metal_qwen4_forward_step(
     const Qwen4PlanDesc& plan,
     rust::Slice<const Qwen4LayerCacheDesc> caches,
@@ -65,6 +65,9 @@ void oxil_metal_qwen4_sync();
 
 // Compiles every direct Qwen4 Metal pipeline (`BF16` and `F16`) to verify shader health.
 bool oxil_metal_qwen4_selftest();
+
+// Verifies Apple9/10 MSL compilation + H=2048 fused HC, NE=256 router/pack, and QSA Top-K paths.
+void oxil_metal_verify_v018_kernels();
 
 #ifdef __OBJC__
 
@@ -140,6 +143,36 @@ struct Qwen4Runtime {
       std::uint64_t extra3 = 0ULL);
 };
 
+enum OxilProfStage : std::uint32_t {
+  kProfEmbed = 0,
+  kProfPle,
+  kProfHcAttn,
+  kProfGdnIn,
+  kProfGdnRec,
+  kProfGdnOut,
+  kProfQsaQkv,
+  kProfQsaAttn,
+  kProfQsaOut,
+  kProfHcMlp,
+  kProfMoeRoute,
+  kProfMoeGuS,
+  kProfMoeGuB,
+  kProfMoeDnS,
+  kProfMoeDnB,
+  kProfMoeComb,
+  kProfFinalHc,
+  kProfLmHead,
+  kProfCount
+};
+
+struct OxilStageProf {
+  int mode = 0;
+  double ms[kProfCount] = {};
+  std::uint32_t calls[kProfCount] = {};
+};
+
+void oxil_stage_prof_mark(OxilCommandStream& s, OxilProfStage st, int min_mode = 1);
+
 Qwen4Runtime& qwen4_runtime();
 // Queries any in-flight Metal 3 async commit CB event so direct Metal DFlash2 orders strictly after it.
 bool qwen4_pending_commit_event(id<MTLEvent>* ev_out, std::uint64_t* val_out) noexcept;
@@ -149,6 +182,7 @@ id<MTLComputePipelineState> get_q4_hc_fused_pso(
     std::uint32_t bu, std::uint32_t gu);
 id<MTLComputePipelineState> get_q4_gdn_pso(const char* fn, bool act_is_f16);
 id<MTLComputePipelineState> get_q4_qsa_prep_pso(const char* fn, bool act_is_f16);
+id<MTLComputePipelineState> get_q4_qsa_select_pso(const char* fn, bool act_is_f16);
 id<MTLComputePipelineState> get_q4_qsa_attn_pso(const char* fn, bool act_is_f16);
 id<MTLComputePipelineState> get_q4_moe_pso(
     const char* fn, bool act_is_f16, std::uint32_t br, std::uint32_t gr,
@@ -199,7 +233,9 @@ void encode_q4_linear(
     const Qwen4ScratchRefs& sc,
     bool x_is_f16,
     bool y_is_f16,
-    bool reuse_prescaled = false);
+    bool reuse_prescaled = false,
+    std::uint32_t y_stride = 0u,
+    std::uint32_t y_col_off = 0u);
 
 void encode_q4_linear_parts(
     OxilCommandStream& stream,

@@ -183,7 +183,7 @@ void OxilContext::init_binary_archive() {
 
   std::string os_build = ns_to_std(NSProcessInfo.processInfo.operatingSystemVersionString);
   std::ostringstream oss;
-  oss << "oxil_metal_v018r2_" << sanitize_tag(caps_.device_name)
+  oss << "oxil_metal_v018r3_" << sanitize_tag(caps_.device_name)
       << "_a" << caps_.apple_family
       << "_" << std::hex << std::setw(12) << std::setfill('0')
       << (fnv1a_str(os_build) & 0xFFFFFFFFFFFFULL)
@@ -227,6 +227,8 @@ void OxilContext::init_residency() {
         }
       }
 #endif
+    } else {
+      weight_residency_capped_ = true;
     }
   }
 #endif
@@ -364,7 +366,11 @@ void OxilContext::flush_binary_archive() {
 
 void OxilContext::pin_weight_buffer(id<MTLBuffer> buf) {
 #if OXIL_HAS_METAL32_SDK
-  if (!buf || !weight_res_set_) return;
+  if (!buf) return;
+  if (!weight_res_set_) {
+    weight_residency_capped_ = true;
+    return;
+  }
   if (@available(macOS 15.0, *)) {
     // Sub-allocated MLX buffers (<= 256B) live on an MTLHeap; register the parent heap.
     id<MTLAllocation> alloc = (buf.heap != nil) ? static_cast<id<MTLAllocation>>(buf.heap)
@@ -375,7 +381,10 @@ void OxilContext::pin_weight_buffer(id<MTLBuffer> buf) {
     const void* key = (__bridge const void*)alloc;
     std::lock_guard<std::mutex> lk(res_mu_);
     if (weight_allocs_.find(key) != weight_allocs_.end()) return;
-    if (max_residency_bytes_ > 0 && weight_bytes_ + bytes > max_residency_bytes_) return;
+    if (max_residency_bytes_ > 0 && weight_bytes_ + bytes > max_residency_bytes_) {
+      weight_residency_capped_ = true;
+      return;
+    }
     id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(weight_res_set_);
     [set addAllocation:alloc];
     weight_allocs_.emplace(key, bytes);
@@ -403,7 +412,10 @@ void OxilContext::commit_weight_residency() {
 
 void OxilContext::clear_weight_residency() {
 #if OXIL_HAS_METAL32_SDK
-  if (!weight_res_set_) return;
+  if (!weight_res_set_) {
+    weight_residency_capped_ = true;
+    return;
+  }
   if (@available(macOS 15.0, *)) {
     std::lock_guard<std::mutex> lk(res_mu_);
     id<MTLResidencySet> set = static_cast<id<MTLResidencySet>>(weight_res_set_);
@@ -413,6 +425,7 @@ void OxilContext::clear_weight_residency() {
     weight_allocs_.clear();
     weight_bytes_ = 0;
     weight_res_dirty_ = false;
+    weight_residency_capped_ = false;
     ++res_epoch_;
   }
 #endif
@@ -426,6 +439,11 @@ std::uint64_t OxilContext::resident_weight_count() const {
 std::uint64_t OxilContext::weight_residency_epoch() const {
   std::lock_guard<std::mutex> lk(res_mu_);
   return res_epoch_;
+}
+
+bool OxilContext::weight_residency_capped() const {
+  std::lock_guard<std::mutex> lk(res_mu_);
+  return weight_residency_capped_;
 }
 
 void OxilContext::attach_residency_m3(id<MTLCommandBuffer> cb) {

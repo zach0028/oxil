@@ -163,6 +163,45 @@ kernel void oxil_q4_hc_inject_norm(
   const bool do_cap = (p.capture_slot != 0xFFFFFFFFu && tok == 0u);
   const size_t cap_base = (size_t(p.capture_slot) * size_t(p.HC) + size_t(s)) * size_t(p.H);
 
+  if (p.H == 2048u) {
+    // 256 threads x 8 elems = 2048: keep injected values in 8 explicit scalar regs -> ZERO pass-2 DRAM re-read!
+    #define HC_INJ_LD(V, OFF) { \
+      const uint _c = tid + (OFF); \
+      float _v = act_ld(hin[_c]); \
+      if (p.has_pending != 0u) { \
+        const float _prod = act_ld(act_st(act_ld(bp[_c]) * w_inj)); \
+        const OxilActT _u = act_st(_v + _prod); \
+        if (p.emit_updated != 0u) hout[_c] = _u; \
+        _v = act_ld(_u); \
+      } else if (p.emit_updated != 0u) { \
+        hout[_c] = hin[_c]; \
+      } \
+      if (do_cap) oracle_out[cap_base + size_t(_c)] = _v; \
+      (V) = _v; \
+    }
+    float v0, v1, v2, v3, v4, v5, v6, v7;
+    HC_INJ_LD(v0,    0u); HC_INJ_LD(v1,  256u); HC_INJ_LD(v2,  512u); HC_INJ_LD(v3,  768u);
+    HC_INJ_LD(v4, 1024u); HC_INJ_LD(v5, 1280u); HC_INJ_LD(v6, 1536u); HC_INJ_LD(v7, 1792u);
+    #undef HC_INJ_LD
+    float ss = fma(v0, v0, fma(v1, v1, fma(v2, v2, fma(v3, v3,
+               fma(v4, v4, fma(v5, v5, fma(v6, v6, v7 * v7)))))));
+    ss = simd_sum(ss);
+    threadgroup float sm[8];
+    if (lane == 0u) sm[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = ((sm[0] + sm[1]) + (sm[2] + sm[3])) + ((sm[4] + sm[5]) + (sm[6] + sm[7]));
+    const float inv = metal::rsqrt(tot * (1.0f / 2048.0f) + p.eps);
+    nout[tid +    0u] = act_st(v0 * inv * (1.0f + act_ld(wp[tid +    0u])));
+    nout[tid +  256u] = act_st(v1 * inv * (1.0f + act_ld(wp[tid +  256u])));
+    nout[tid +  512u] = act_st(v2 * inv * (1.0f + act_ld(wp[tid +  512u])));
+    nout[tid +  768u] = act_st(v3 * inv * (1.0f + act_ld(wp[tid +  768u])));
+    nout[tid + 1024u] = act_st(v4 * inv * (1.0f + act_ld(wp[tid + 1024u])));
+    nout[tid + 1280u] = act_st(v5 * inv * (1.0f + act_ld(wp[tid + 1280u])));
+    nout[tid + 1536u] = act_st(v6 * inv * (1.0f + act_ld(wp[tid + 1536u])));
+    nout[tid + 1792u] = act_st(v7 * inv * (1.0f + act_ld(wp[tid + 1792u])));
+    return;
+  }
+
   float ss = 0.0f;
   for (uint c = tid; c < p.H; c += 256u) {
     float v = act_ld(hin[c]);

@@ -366,6 +366,7 @@ impl Qwen4MoeModel {
                         || fa.indexer.n_heads > 8
                         || fa.indexer.head_dim != 128
                         || fa.indexer.compress_ratio != 4
+                        || fa.indexer.block_topk == 0
                         || fa.indexer.block_topk > 512
                     {
                         return Ok(self.cache_direct_unsupported("unsupported_qsa_geometry"));

@@ -18,6 +18,8 @@ struct Q4GdnParams {
   std::uint32_t use_sigmoid_gate;
   float eps;
   std::uint32_t a_log_dtype;
+  std::uint32_t write_state;
+  std::uint32_t pad0;
 };
 
 struct Q4QsaPrepParams {
@@ -79,7 +81,7 @@ struct Q4QsaAttnParams {
   std::int32_t splits;
   float scale;
   std::uint32_t is_tq4;
-  std::uint32_t pad0;
+  std::uint32_t fused_w;
   std::uint32_t pad1;
 };
 
@@ -101,13 +103,16 @@ void encode_q4_gdn_branch(
   const bool f16 = plan.act_is_f16;
   encode_q4_linear_parts(stream, arena, g.in_proj_all, sc.mixed_in, gs.fused, L, sc, f16, f16);
   stream.barrier();
+  oxil_stage_prof_mark(stream, kProfGdnIn);
 
   const BufRef conv_in{lc.gdn_conv_buf, lc.gdn_conv_off, 0};
   const BufRef state_in{lc.gdn_state_buf, lc.gdn_state_off, 0};
   Q4GdnParams gp{
       L, g.num_k_heads, g.num_v_heads, g.head_dim, trunk_len, fork_idx,
-      lc.gdn_has_state ? 1u : 0u, g.use_sigmoid_gate ? 1u : 0u, plan.rms_norm_eps, g.a_log_dtype};
-  stream.set_pipeline(get_q4_gdn_pso("oxil_q4_gdn_prep", f16));
+      lc.gdn_has_state ? 1u : 0u, g.use_sigmoid_gate ? 1u : 0u, plan.rms_norm_eps,
+      g.a_log_dtype, in_place_commit ? 1u : 0u, 0u};
+  const bool d128 = (g.head_dim == 128u && (g.num_v_heads & 1u) == 0u);
+  stream.set_pipeline(get_q4_gdn_pso(d128 ? "oxil_q4_gdn_prep_d128" : "oxil_q4_gdn_prep", f16));
   stream.set_buffer(conv_in, 0);
   stream.set_buffer(gs.fused, 1);
   stream.set_buffer(BufRef{g.conv1d_w_buf, g.conv1d_w_off, 0}, 2);
@@ -120,10 +125,15 @@ void encode_q4_gdn_branch(
   stream.set_buffer(gs.beta, 9);
   stream.set_buffer(in_place_commit ? conv_in : sc.gdn_conv_tmp, 10);
   stream.set_bytes(&gp, sizeof(gp), 11);
-  stream.dispatch(MTLSizeMake(1, 2u * g.num_k_heads + g.num_v_heads, 1), MTLSizeMake(g.head_dim, 1, 1));
+  if (d128) {
+    stream.dispatch(MTLSizeMake(1, 2u * g.num_k_heads + g.num_v_heads + 1u, 1), MTLSizeMake(32, 1, 1));
+  } else {
+    stream.dispatch(MTLSizeMake(1, 2u * g.num_k_heads + g.num_v_heads, 1), MTLSizeMake(g.head_dim, 1, 1));
+  }
   stream.barrier();
 
-  stream.set_pipeline(get_q4_gdn_pso("oxil_q4_gdn_verify", f16));
+  const bool fast_l8 = (L <= 8u && trunk_len >= L && d128);
+  stream.set_pipeline(get_q4_gdn_pso(fast_l8 ? "oxil_q4_gdn_verify_l8" : "oxil_q4_gdn_verify", f16));
   stream.set_buffer(sc.gdn_q, 0);
   stream.set_buffer(gs.k, 1);
   stream.set_buffer(gs.v, 2);
@@ -136,17 +146,19 @@ void encode_q4_gdn_branch(
   stream.dispatch(MTLSizeMake(8, g.num_v_heads, 1), MTLSizeMake(128, 1, 1));
   stream.barrier();
 
-  stream.set_pipeline(get_q4_gdn_pso("oxil_q4_gdn_norm_gate", f16));
+  stream.set_pipeline(get_q4_gdn_pso(d128 ? "oxil_q4_gdn_norm_gate_d128" : "oxil_q4_gdn_norm_gate", f16));
   stream.set_buffer(sc.gdn_out, 0);
   stream.set_buffer(BufRef{g.norm_w_buf, g.norm_w_off, 0}, 1);
   stream.set_buffer(gs.fused, 2);
   stream.set_buffer(sc.gdn_gated, 3);
   stream.set_bytes(&gp, sizeof(gp), 4);
-  stream.dispatch(MTLSizeMake(1, L * g.num_v_heads, 1), MTLSizeMake(128, 1, 1));
+  stream.dispatch(MTLSizeMake(1, L * g.num_v_heads, 1), MTLSizeMake(d128 ? 32u : 128u, 1, 1));
   stream.barrier();
+  oxil_stage_prof_mark(stream, kProfGdnRec);
 
   encode_q4_linear(stream, arena, g.out_proj, sc.gdn_gated, sc.branch_out, L, sc, f16, f16);
   stream.barrier();
+  oxil_stage_prof_mark(stream, kProfGdnOut);
 }
 
 void encode_q4_qsa_branch(
@@ -165,6 +177,7 @@ void encode_q4_qsa_branch(
   const bool f16 = plan.act_is_f16;
   encode_q4_linear_parts(stream, arena, qa.qkv_idx_proj, sc.mixed_in, sc.qsa_fused, L, sc, f16, f16);
   stream.barrier();
+  oxil_stage_prof_mark(stream, kProfQsaQkv);
 
   const float neg_log2_step = static_cast<float>(-std::log2(static_cast<double>(qa.rope_theta)) / 32.0);
   const BufRef k_main{lc.k_main_buf, lc.k_main_off, 0};
@@ -222,7 +235,7 @@ void encode_q4_qsa_branch(
       Q4QsaSelectParams sp1{
           L, n_pt, lc.kv_offset, qa.compress_ratio, kp, qa.idx_heads, qa.idx_dim,
           n_pt, lc.quest_pages, pb, 0u, inv_sq};
-      stream.set_pipeline(get_q4_qsa_prep_pso("oxil_q4_qsa_score_pages", f16));
+      stream.set_pipeline(get_q4_qsa_select_pso("oxil_q4_qsa_score_pages", f16));
       stream.set_buffer(sc.qsa_q_idx, 0);
       stream.set_buffer(BufRef{lc.quest_buf, lc.quest_off, 0}, 1);
       stream.set_buffer(sc.qsa_scores, 2);
@@ -232,67 +245,69 @@ void encode_q4_qsa_branch(
 
       Q4QsaSelectParams sp_p{
           L, n_pt, n_pt, 1u, kp, qa.idx_heads, qa.idx_dim, n_pt, lc.quest_pages, pb, 0u, inv_sq};
-      stream.set_pipeline(get_q4_qsa_prep_pso("oxil_q4_qsa_select_topk", f16));
+      stream.set_pipeline(get_q4_qsa_select_pso("oxil_q4_qsa_select_topk", f16));
       stream.set_buffer(sc.qsa_scores, 0);
       stream.set_buffer(sc.qsa_page_ids, 1);
       stream.set_buffer(sc.qsa_page_ids, 2);
       stream.set_bytes(&sp_p, sizeof(sp_p), 3);
-      stream.dispatch(MTLSizeMake(1, L, 1), MTLSizeMake(1024, 1, 1));
+      stream.dispatch(MTLSizeMake(1, L, 1), MTLSizeMake(512, 1, 1));
       stream.barrier();
 
       const std::uint32_t n_cand = kp * pb;
       Q4QsaSelectParams sp2{
           L, eff_blks, lc.kv_offset, qa.compress_ratio, qa.block_topk, qa.idx_heads, qa.idx_dim,
           n_pt, lc.quest_pages, pb, kp, inv_sq};
-      stream.set_pipeline(get_q4_qsa_prep_pso("oxil_q4_qsa_score_cand", f16));
+      stream.set_pipeline(get_q4_qsa_select_pso("oxil_q4_qsa_score_cand", f16));
       stream.set_buffer(sc.qsa_q_idx, 0);
       stream.set_buffer(BufRef{lc.pooled_buf, lc.pooled_off, 0}, 1);
       stream.set_buffer(sc.qsa_page_ids, 2);
       stream.set_buffer(sc.qsa_scores, 3);
       stream.set_bytes(&sp2, sizeof(sp2), 4);
-      stream.dispatch(MTLSizeMake((n_cand + 3u) / 4u, L, 1), MTLSizeMake(128, 1, 1));
+      stream.dispatch(MTLSizeMake((n_cand + 15u) / 16u, L, 1), MTLSizeMake(128, 1, 1));
       stream.barrier();
 
       Q4QsaSelectParams sp3{
           L, n_cand, lc.kv_offset, qa.compress_ratio, qa.block_topk, qa.idx_heads, qa.idx_dim,
           n_pt, lc.quest_pages, pb, kp, inv_sq};
-      stream.set_pipeline(get_q4_qsa_prep_pso("oxil_q4_qsa_select_topk", f16));
+      stream.set_pipeline(get_q4_qsa_select_pso("oxil_q4_qsa_select_topk", f16));
       stream.set_buffer(sc.qsa_scores, 0);
       stream.set_buffer(sc.qsa_top_blks, 1);
       stream.set_buffer(sc.qsa_page_ids, 2);
       stream.set_bytes(&sp3, sizeof(sp3), 3);
-      stream.dispatch(MTLSizeMake(1, L, 1), MTLSizeMake(1024, 1, 1));
+      stream.dispatch(MTLSizeMake(1, L, 1), MTLSizeMake(512, 1, 1));
       stream.barrier();
     } else {
       Q4QsaSelectParams sp{
           L, eff_blks, lc.kv_offset, qa.compress_ratio, qa.block_topk, qa.idx_heads, qa.idx_dim,
           0u, 0u, 16u, 0u, inv_sq};
-      stream.set_pipeline(get_q4_qsa_prep_pso("oxil_q4_qsa_score_blocks", f16));
+      stream.set_pipeline(get_q4_qsa_select_pso("oxil_q4_qsa_score_blocks", f16));
       stream.set_buffer(sc.qsa_q_idx, 0);
       stream.set_buffer(BufRef{lc.pooled_buf, lc.pooled_off, 0}, 1);
       stream.set_buffer(sc.qsa_scores, 2);
       stream.set_bytes(&sp, sizeof(sp), 3);
-      stream.dispatch(MTLSizeMake((eff_blks + 3u) / 4u, 1, 1), MTLSizeMake(128, 1, 1));
+      stream.dispatch(MTLSizeMake((eff_blks + 15u) / 16u, 1, 1), MTLSizeMake(128, 1, 1));
       stream.barrier();
 
-      stream.set_pipeline(get_q4_qsa_prep_pso("oxil_q4_qsa_select_topk", f16));
+      stream.set_pipeline(get_q4_qsa_select_pso("oxil_q4_qsa_select_topk", f16));
       stream.set_buffer(sc.qsa_scores, 0);
       stream.set_buffer(sc.qsa_top_blks, 1);
       stream.set_buffer(sc.qsa_top_blks, 2);
       stream.set_bytes(&sp, sizeof(sp), 3);
-      stream.dispatch(MTLSizeMake(1, L, 1), MTLSizeMake(1024, 1, 1));
+      stream.dispatch(MTLSizeMake(1, L, 1), MTLSizeMake(512, 1, 1));
       stream.barrier();
     }
   }
 
   const std::uint32_t eff_kv = has_sparse ? (qa.block_topk * qa.compress_ratio) : (lc.kv_offset + L);
-  const std::int32_t splits = (eff_kv >= 512u) ? ((L <= 2u) ? 8 : 4) : 1;
+  const std::int32_t splits = (eff_kv >= 512u) ? 8 : 1;
+  const std::uint32_t fused_w =
+      (2u * qa.num_heads + 2u * qa.num_kv_heads) * qa.head_dim + (qa.idx_heads + 1u) * qa.idx_dim;
   Q4QsaAttnParams ap{
       L, qa.num_heads, qa.num_kv_heads, qa.head_dim, lc.kv_cap,
       static_cast<std::int32_t>(lc.kv_offset), static_cast<std::int32_t>(trunk_len),
       static_cast<std::int32_t>(fork_idx), static_cast<std::int32_t>(qa.compress_ratio),
       static_cast<std::int32_t>(qa.block_topk), has_sparse ? 1 : 0, splits, qa.scale,
-      lc.kv_is_tq4 ? 1u : 0u, 0u, 0u};
+      lc.kv_is_tq4 ? 1u : 0u, fused_w, 0u};
   if (lc.kv_is_tq4) {
     stream.set_pipeline(get_q4_qsa_attn_pso("oxil_q4_qsa_attn_tq4_p1", f16));
     stream.set_buffer(sc.qsa_q, 0);
@@ -301,11 +316,25 @@ void encode_q4_qsa_branch(
     stream.set_buffer(v_main, 3);
     stream.set_buffer(v_sc, 4);
     stream.set_buffer(sc.qsa_top_blks, 5);
-    stream.set_buffer(sc.qsa_attn, 6);
+    stream.set_buffer(sc.qsa_gated, 6);
     stream.set_buffer(sc.qsa_part_o, 7);
     stream.set_buffer(sc.qsa_part_m, 8);
     stream.set_buffer(sc.qsa_part_l, 9);
     stream.set_bytes(&ap, sizeof(ap), 10);
+    stream.set_buffer(sc.qsa_fused, 11);
+    stream.dispatch(MTLSizeMake(1, qa.num_kv_heads, L * static_cast<std::uint32_t>(splits)), MTLSizeMake(256, 1, 1));
+  } else if (qa.head_dim == 256u && qa.num_heads == qa.num_kv_heads * 8u && qa.compress_ratio == 4u) {
+    stream.set_pipeline(get_q4_qsa_attn_pso("oxil_q4_qsa_attn_dense_gqa8_p1", f16));
+    stream.set_buffer(sc.qsa_q, 0);
+    stream.set_buffer(k_main, 1);
+    stream.set_buffer(v_main, 2);
+    stream.set_buffer(sc.qsa_top_blks, 3);
+    stream.set_buffer(sc.qsa_gated, 4);
+    stream.set_buffer(sc.qsa_part_o, 5);
+    stream.set_buffer(sc.qsa_part_m, 6);
+    stream.set_buffer(sc.qsa_part_l, 7);
+    stream.set_bytes(&ap, sizeof(ap), 8);
+    stream.set_buffer(sc.qsa_fused, 9);
     stream.dispatch(MTLSizeMake(1, qa.num_kv_heads, L * static_cast<std::uint32_t>(splits)), MTLSizeMake(256, 1, 1));
   } else {
     stream.set_pipeline(get_q4_qsa_attn_pso("oxil_q4_qsa_attn_dense_p1", f16));
@@ -313,11 +342,12 @@ void encode_q4_qsa_branch(
     stream.set_buffer(k_main, 1);
     stream.set_buffer(v_main, 2);
     stream.set_buffer(sc.qsa_top_blks, 3);
-    stream.set_buffer(sc.qsa_attn, 4);
+    stream.set_buffer(sc.qsa_gated, 4);
     stream.set_buffer(sc.qsa_part_o, 5);
     stream.set_buffer(sc.qsa_part_m, 6);
     stream.set_buffer(sc.qsa_part_l, 7);
     stream.set_bytes(&ap, sizeof(ap), 8);
+    stream.set_buffer(sc.qsa_fused, 9);
     stream.dispatch(MTLSizeMake(1, qa.num_heads, L * static_cast<std::uint32_t>(splits)), MTLSizeMake(32, 1, 1));
   }
   stream.barrier();
@@ -326,21 +356,17 @@ void encode_q4_qsa_branch(
     stream.set_buffer(sc.qsa_part_o, 0);
     stream.set_buffer(sc.qsa_part_m, 1);
     stream.set_buffer(sc.qsa_part_l, 2);
-    stream.set_buffer(sc.qsa_attn, 3);
+    stream.set_buffer(sc.qsa_gated, 3);
     stream.set_bytes(&ap, sizeof(ap), 4);
+    stream.set_buffer(sc.qsa_fused, 5);
     stream.dispatch(MTLSizeMake(1, qa.num_heads, L), MTLSizeMake(32, 1, 1));
     stream.barrier();
   }
-  stream.set_pipeline(get_q4_qsa_prep_pso("oxil_q4_qsa_gate", f16));
-  stream.set_buffer(sc.qsa_attn, 0);
-  stream.set_buffer(sc.qsa_fused, 1);
-  stream.set_buffer(sc.qsa_gated, 2);
-  stream.set_bytes(&qpp, sizeof(qpp), 3);
-  stream.dispatch(MTLSizeMake(1, qa.num_heads, L), MTLSizeMake(qa.head_dim, 1, 1));
-  stream.barrier();
+  oxil_stage_prof_mark(stream, kProfQsaAttn);
 
   encode_q4_linear(stream, arena, qa.o_proj, sc.qsa_gated, sc.branch_out, L, sc, f16, f16);
   stream.barrier();
+  oxil_stage_prof_mark(stream, kProfQsaOut);
 }
 
 }  // namespace oxil::metal

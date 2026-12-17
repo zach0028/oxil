@@ -47,7 +47,11 @@ struct alignas(16) QgemmParams {
   std::uint32_t bits;
   std::uint32_t prefix_rows; // 0 = full [0..N), >0 = narrow vocab split
   std::uint32_t tail_start;
-  std::uint32_t flags;       // bit 0 = fused RMSNorm, bit 1 = add residual
+  std::uint32_t flags;       // bit 0 = x_f16, bit 1 = w_f16, bit 2 = y_f16
+  std::uint32_t y_stride;    // 0 -> defaults to N; >0 -> row stride of Y in elements
+  std::uint32_t y_col_off;   // column offset inside each Y row
+  std::uint32_t pad0;
+  std::uint32_t pad1;
 };
 
 enum class GpuTier : std::uint32_t {

@@ -29,6 +29,9 @@ use crate::qwen4::spec_verify::VerifyState;
 pub(super) enum PendingTaps {
     Tensor(Tensor),
     OwnedDirect {
+        /// Dropped FIRST (declaration order) so any async Metal 3 commit CB drains BEFORE
+        /// `tensor` returns its backing `MTLBuffer` to MLX's pool on early `Err` / unwind!
+        sync_guard: DirectCommitSyncGuard,
         tensor: Tensor,
         raw: RawBuf,
         is_f16: bool,
@@ -113,15 +116,19 @@ pub(super) fn flush_pending_taps(
             }
         }
         Some(PendingTaps::OwnedDirect {
+            sync_guard,
             tensor,
             raw,
             is_f16,
             n_ctx,
         }) => {
+            // Keep `drop_sync` declared AFTER `tensor` so LIFO drop drains commit_m3 before `tensor`!
+            let drop_sync = sync_guard;
             let scattered =
                 dflash.append_context_raw_direct(model, backend, raw, is_f16, n_ctx, ring)?;
             if scattered < n_ctx {
                 let exact = PendingTaps::OwnedDirect {
+                    sync_guard: drop_sync,
                     tensor,
                     raw,
                     is_f16,
@@ -163,11 +170,14 @@ pub(super) fn propose_block_with_pending(
 ) -> Result<SelectedDraftPath, ModelError> {
     match pending {
         Some(PendingTaps::OwnedDirect {
+            sync_guard,
             tensor,
             raw,
             is_f16,
             n_ctx,
         }) => {
+            // Keep `drop_sync` declared AFTER `tensor` so LIFO drop drains commit_m3 before `tensor`!
+            let drop_sync = sync_guard;
             let (maybe_path, scattered) = dflash.try_propose_block_direct_raw(
                 model,
                 backend,
@@ -182,6 +192,7 @@ pub(super) fn propose_block_with_pending(
             } else {
                 let rem = if scattered < n_ctx {
                     let exact = PendingTaps::OwnedDirect {
+                        sync_guard: drop_sync,
                         tensor,
                         raw,
                         is_f16,
@@ -389,6 +400,7 @@ pub(super) fn commit_block_direct_or_mlx(
                 reuse_taps,
             )?
             .map(|(tensor, raw, is_f16, n_ctx)| PendingTaps::OwnedDirect {
+                sync_guard: DirectCommitSyncGuard,
                 tensor,
                 raw,
                 is_f16,
@@ -468,6 +480,7 @@ pub(super) fn verify_single_direct_or_mlx(
                 false,
             )?
             .map(|(tensor, raw, is_f16, n_ctx)| PendingTaps::OwnedDirect {
+                sync_guard: DirectCommitSyncGuard,
                 tensor,
                 raw,
                 is_f16,

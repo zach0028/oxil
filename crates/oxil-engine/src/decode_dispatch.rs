@@ -117,14 +117,22 @@ pub(crate) fn run_decode_loop(
             _ => {}
         }
     }
+    let fast_greedy = sampling.is_greedy() && !sampling.has_presence_penalty();
     let mut cur_tok = first_tok;
     for _ in 0..remaining {
         if is_cancelled() {
             break;
         }
-        let logits = model.forward(backend, &[cur_tok], cache)?;
-        committed_tokens.push(cur_tok);
-        let next_tok = sampler.sample_logits(backend, &logits)?;
+        let next_tok = if fast_greedy
+            && let Some(tok) = model.forward_greedy_token(backend, cur_tok, cache)?
+        {
+            committed_tokens.push(cur_tok);
+            tok
+        } else {
+            let logits = model.forward(backend, &[cur_tok], cache)?;
+            committed_tokens.push(cur_tok);
+            sampler.sample_logits(backend, &logits)?
+        };
         if !emitter.push_token(next_tok) {
             break;
         }

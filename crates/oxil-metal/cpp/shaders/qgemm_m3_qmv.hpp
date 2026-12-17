@@ -149,6 +149,8 @@ kernel void oxil_qmv_vec_l12(
   const size_t w_row_bytes = size_t(p.K) * size_t(OXIL_BITS) / 8u;
   const size_t n_groups = size_t(p.K / uint(OXIL_GS));
 
+  const size_t y_stride = size_t((p.y_stride != 0u) ? p.y_stride : p.N);
+  const size_t y_col_off = size_t(p.y_col_off);
   if (p.M == 1u) {
 #if OXIL_BITS == 4
     // Dual-row quarter-SIMD (8 lanes/row x 2 rows/quarter x 32 elems/lane = 2x128B uint4 cachelines).
@@ -180,8 +182,8 @@ kernel void oxil_qmv_vec_l12(
       acc0 += simd_shuffle_down(acc0, 4); acc0 += simd_shuffle_down(acc0, 2); acc0 += simd_shuffle_down(acc0, 1);
       acc1 += simd_shuffle_down(acc1, 4); acc1 += simd_shuffle_down(acc1, 2); acc1 += simd_shuffle_down(acc1, 1);
       if (q_lane == 0u) {
-        if (ok0) y[r0] = oxil_st16(acc0, y_f16);
-        if (ok1) y[r0 + 1u] = oxil_st16(acc1, y_f16);
+        if (ok0) y[y_col_off + size_t(r0)] = oxil_st16(acc0, y_f16);
+        if (ok1) y[y_col_off + size_t(r0 + 1u)] = oxil_st16(acc1, y_f16);
       }
       return;
     }
@@ -207,7 +209,7 @@ kernel void oxil_qmv_vec_l12(
         d += simd_shuffle_down(d, 4);
         d += simd_shuffle_down(d, 2);
         d += simd_shuffle_down(d, 1);
-        if (hl == 0u && ok) y[out_r] = oxil_st16(d, y_f16);
+        if (hl == 0u && ok) y[y_col_off + size_t(out_r)] = oxil_st16(d, y_f16);
       }
       return;
     }
@@ -241,10 +243,10 @@ kernel void oxil_qmv_vec_l12(
                               oxil_ld16(sr[d3 * n_groups + g], w_f16), oxil_ld16(br[d3 * n_groups + g], w_f16), sx);
       }
     }
-    a0 = simd_sum(a0); if (lane == 0u) y[r_base] = oxil_st16(a0, y_f16);
-    if (r_base + 1u < p.N) { a1 = simd_sum(a1); if (lane == 0u) y[r_base + 1u] = oxil_st16(a1, y_f16); }
-    if (r_base + 2u < p.N) { a2 = simd_sum(a2); if (lane == 0u) y[r_base + 2u] = oxil_st16(a2, y_f16); }
-    if (r_base + 3u < p.N) { a3 = simd_sum(a3); if (lane == 0u) y[r_base + 3u] = oxil_st16(a3, y_f16); }
+    a0 = simd_sum(a0); if (lane == 0u) y[y_col_off + size_t(r_base)] = oxil_st16(a0, y_f16);
+    if (r_base + 1u < p.N) { a1 = simd_sum(a1); if (lane == 0u) y[y_col_off + size_t(r_base + 1u)] = oxil_st16(a1, y_f16); }
+    if (r_base + 2u < p.N) { a2 = simd_sum(a2); if (lane == 0u) y[y_col_off + size_t(r_base + 2u)] = oxil_st16(a2, y_f16); }
+    if (r_base + 3u < p.N) { a3 = simd_sum(a3); if (lane == 0u) y[y_col_off + size_t(r_base + 3u)] = oxil_st16(a3, y_f16); }
     return;
   }
 
@@ -281,11 +283,11 @@ kernel void oxil_qmv_vec_l12(
       }
     }
   }
-  a0 = simd_sum(a0); if (lane == 0u) y[out_r0] = oxil_st16(a0, y_f16);
-  a1 = simd_sum(a1); if (lane == 0u) y[size_t(p.N) + size_t(out_r0)] = oxil_st16(a1, y_f16);
+  a0 = simd_sum(a0); if (lane == 0u) y[y_col_off + size_t(out_r0)] = oxil_st16(a0, y_f16);
+  a1 = simd_sum(a1); if (lane == 0u) y[y_stride + y_col_off + size_t(out_r0)] = oxil_st16(a1, y_f16);
   if (has_r1) {
-    b0 = simd_sum(b0); if (lane == 0u) y[out_r1] = oxil_st16(b0, y_f16);
-    b1 = simd_sum(b1); if (lane == 0u) y[size_t(p.N) + size_t(out_r1)] = oxil_st16(b1, y_f16);
+    b0 = simd_sum(b0); if (lane == 0u) y[y_col_off + size_t(out_r1)] = oxil_st16(b0, y_f16);
+    b1 = simd_sum(b1); if (lane == 0u) y[y_stride + y_col_off + size_t(out_r1)] = oxil_st16(b1, y_f16);
   }
 }
 
@@ -523,13 +525,15 @@ kernel void oxil_dense_bf16_mma_fast(
   if (m_hi > 0u) simdgroup_store(acc1, red + 256u + sg * 64u, 8u);
 #endif
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  const size_t y_stride = size_t((p.y_stride != 0u) ? p.y_stride : p.N);
+  const size_t y_col_off = size_t(p.y_col_off);
   if (sg == 0u) {
     for (uint e = lane; e < 64u; e += 32u) {
       const uint r = e >> 3u;
       const uint c = e & 7u;
       if (r < m_lo && (n_base + c) < p.N) {
         const float sum = (red[e] + red[64u + e] + red[128u + e] + red[192u + e]) * x_unscale[r];
-        y[size_t(r) * size_t(p.N) + size_t(n_base + c)] = oxil_st16(sum, y_f16);
+        y[size_t(r) * y_stride + y_col_off + size_t(n_base + c)] = oxil_st16(sum, y_f16);
       }
     }
   }
@@ -541,7 +545,7 @@ kernel void oxil_dense_bf16_mma_fast(
       if (r < m_hi && (n_base + c) < p.N) {
         const float sum =
             (red[256u + e] + red[320u + e] + red[384u + e] + red[448u + e]) * x_unscale[8u + r];
-        y[size_t(8u + r) * size_t(p.N) + size_t(n_base + c)] = oxil_st16(sum, y_f16);
+        y[size_t(8u + r) * y_stride + y_col_off + size_t(n_base + c)] = oxil_st16(sum, y_f16);
       }
     }
   }
@@ -635,15 +639,17 @@ kernel void oxil_dense_bf16_mma_wn4(
   if (m_hi > 0u) simdgroup_store(acc1, out_s + 64u, 8u);
 #endif
   simdgroup_barrier(mem_flags::mem_threadgroup);
+  const size_t y_stride = size_t((p.y_stride != 0u) ? p.y_stride : p.N);
+  const size_t y_col_off = size_t(p.y_col_off);
   for (uint e = lane; e < 64u; e += 32u) {
     const uint r = e >> 3u;
     const uint c = e & 7u;
     if (r < m_lo && (n_sg + c) < p.N) {
-      y[size_t(r) * size_t(p.N) + size_t(n_sg + c)] = oxil_st16(out_s[e] * x_unscale[r], y_f16);
+      y[size_t(r) * y_stride + y_col_off + size_t(n_sg + c)] = oxil_st16(out_s[e] * x_unscale[r], y_f16);
     }
 #if OXIL_L16
     if (r < m_hi && (n_sg + c) < p.N) {
-      y[size_t(8u + r) * size_t(p.N) + size_t(n_sg + c)] =
+      y[size_t(8u + r) * y_stride + y_col_off + size_t(n_sg + c)] =
           oxil_st16(out_s[64u + e] * x_unscale[8u + r], y_f16);
     }
 #endif

@@ -63,6 +63,7 @@ class OxilContext {
   void clear_weight_residency();
   std::uint64_t resident_weight_count() const;
   std::uint64_t weight_residency_epoch() const;
+  bool weight_residency_capped() const;
 
   // Attaches static weight residency set to a Metal 3 command buffer (no-op if unsupported).
   void attach_residency_m3(id<MTLCommandBuffer> cb);
@@ -97,6 +98,7 @@ class OxilContext {
   std::uint64_t max_residency_bytes_ = 0;
   std::uint64_t res_epoch_ = 1;
   bool weight_res_dirty_ = false;
+  bool weight_residency_capped_ = false;
 };
 
 #endif

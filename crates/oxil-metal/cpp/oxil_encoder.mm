@@ -17,7 +17,7 @@ constexpr int kMaxM4WaitChunks = 6; // 6 * 5000 ms = 30 s bounded GPU fault guar
 
 OxilCommandStream::OxilCommandStream(bool prefer_metal4) {
   auto& ctx = OxilContext::instance();
-  if (prefer_metal4 && ctx.caps().has_metal4_queue) {
+  if (prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set) {
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
       use_m4_ = true;

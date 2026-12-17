@@ -21,6 +21,10 @@ struct QgemmParams {
   uint prefix_rows;
   uint tail_start;
   uint flags;
+  uint y_stride;
+  uint y_col_off;
+  uint pad0;
+  uint pad1;
 };
 
 // Hardware uint4b_format M=8, N=32, K=64 NAX affine Q4 matmul (group_size == 64, K % 256 == 0).
@@ -64,24 +68,20 @@ kernel void oxil_qgemm_q4_nax_m4(
   threadgroup float x_sum_s[8];
   const uint xr = tid >> 4u;
   const uint xc = (tid & 15u) * 4u;
-  threadgroup float x_part[128];
 
   for (uint g = 0u; g < n_groups; ++g) {
     const uint k = g * BK;
-    // Precompute per-row activation sum for this K=64 group ONCE in SRAM across all 128 threads.
+    // Precompute per-row activation sum for this K=64 group via half-SIMD shuffle (1 barrier vs 2!).
     float ps = 0.0f;
     if (xr < uint(m_rem)) {
       const device bfloat* xp = x + ulong(row0 + xr) * p.K + k + xc;
       ps = (float(xp[0]) + float(xp[1])) + (float(xp[2]) + float(xp[3]));
     }
-    x_part[tid] = ps;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 8u) {
-      float s = 0.0f;
-      const uint base = tid * 16u;
-      for (uint t = 0u; t < 16u; ++t) s += x_part[base + t];
-      x_sum_s[tid] = s;
-    }
+    ps += simd_shuffle_xor(ps, 1);
+    ps += simd_shuffle_xor(ps, 2);
+    ps += simd_shuffle_xor(ps, 4);
+    ps += simd_shuffle_xor(ps, 8);
+    if ((tid & 15u) == 0u) x_sum_s[xr] = ps;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     auto sa = ta.template slice<BK, dynamic_extent>(int(k), 0);
@@ -103,6 +103,8 @@ kernel void oxil_qgemm_q4_nax_m4(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
+  const ulong y_stride = ulong((p.y_stride != 0u) ? p.y_stride : p.N);
+  const ulong y_col_off = ulong(p.y_col_off);
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
     if (!acc.is_valid_element(i)) continue;
@@ -110,7 +112,7 @@ kernel void oxil_qgemm_q4_nax_m4(
     const uint r = row0 + uint(idx[1]);
     const uint c = col0 + uint(idx[0]);
     if (r < p.M && c < p.N) {
-      y[ulong(r) * p.N + c] = bfloat(acc[i]);
+      y[ulong(r) * y_stride + y_col_off + c] = bfloat(acc[i]);
     }
   }
 }
@@ -150,6 +152,8 @@ kernel void oxil_dense_bf16_nax_m4(
     op.run(sa, sb, acc);
     threadgroup_barrier(mem_flags::mem_none);
   }
+  const ulong y_stride = ulong((p.y_stride != 0u) ? p.y_stride : p.N);
+  const ulong y_col_off = ulong(p.y_col_off);
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
     if (!acc.is_valid_element(i)) continue;
@@ -157,7 +161,7 @@ kernel void oxil_dense_bf16_nax_m4(
     const uint r = row0 + uint(idx[1]);
     const uint c = col0 + uint(idx[0]);
     if (r < p.M && c < p.N) {
-      y[ulong(r) * p.N + c] = bfloat(acc[i]);
+      y[ulong(r) * y_stride + y_col_off + c] = bfloat(acc[i]);
     }
   }
 }

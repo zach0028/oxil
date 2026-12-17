@@ -211,7 +211,10 @@ void encode_linear_reused(
     encode_q4_fitq_linear(stream, lin, x, y, m, fitq_x_rot, fitq_partial, x_is_f16, false);
     return;
   }
-  if (m >= 3u || lin.bits == 0u) {
+  const std::uint32_t df = (x_is_f16 ? 1u : 0u) | (lin.is_f16 ? 2u : 0u);
+  if (qgemm_needs_prescale(
+          stream.using_metal4(), m, lin.out_features, lin.in_features,
+          lin.bits, lin.group_size, 0u, df, lin.w_off)) {
     encode_prescale_x(stream, x, x_mma, x_unscale, m, lin.in_features, x_is_f16);
     stream.barrier();
     encode_linear(stream, arena, lin, x, y, m, 0u, 0u, 0u, &x_mma, &x_unscale, x_is_f16);
@@ -267,7 +270,8 @@ struct DFlashRuntime {
   }
 
   OxilCommandStream& ensure_stream(bool prefer_metal4) {
-    if (prefer_metal4 && OxilContext::instance().caps().has_metal4_queue) {
+    auto& ctx = OxilContext::instance();
+    if (prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set && !ctx.weight_residency_capped()) {
       if (!stream_m4) stream_m4 = std::make_unique<OxilCommandStream>(true);
       return *stream_m4;
     }
@@ -314,7 +318,7 @@ struct DFlashRuntime {
         transient_res = [OxilContext::instance().device()
             newResidencySetWithDescriptor:desc error:&err];
       }
-      if (!transient_res) return;
+      if (!transient_res) throw std::runtime_error("oxil-metal: failed to create DFlash M4 residency set");
       [transient_res removeAllAllocations];
       auto add_buf = [&](id<MTLBuffer> buf) {
         if (!buf) return;
@@ -499,6 +503,8 @@ DFlashStepOut oxil_metal_dflash_step(
     std::uint64_t commit_val = 0ULL;
     if (!stream.using_metal4()) {
       qwen4_pending_commit_event(&commit_ev, &commit_val);
+    } else {
+      oxil_metal_qwen4_sync();
     }
     stream.begin(false, commit_ev, commit_val);
     rt.attach_transient_residency(stream, n_ctx > 0u ? ctx_hidden_buf : 0ULL, ring_k_bufs, ring_v_bufs);

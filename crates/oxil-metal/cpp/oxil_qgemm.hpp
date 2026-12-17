@@ -40,7 +40,9 @@ void encode_qgemm_auto(
     std::uint32_t tail_start = 0u,
     const BufRef* prescaled_x = nullptr,
     const BufRef* prescaled_unscale = nullptr,
-    std::uint32_t dtype_flags = 0u);
+    std::uint32_t dtype_flags = 0u,
+    std::uint32_t y_stride = 0u,
+    std::uint32_t y_col_off = 0u);
 
 void encode_dense_bf16_auto(
     OxilCommandStream& stream,
@@ -53,7 +55,29 @@ void encode_dense_bf16_auto(
     std::uint32_t k,
     const BufRef* prescaled_x = nullptr,
     const BufRef* prescaled_unscale = nullptr,
-    std::uint32_t dtype_flags = 0u);
+    std::uint32_t dtype_flags = 0u,
+    std::uint32_t y_stride = 0u,
+    std::uint32_t y_col_off = 0u);
+
+bool qgemm_skinny_eligible(
+    std::uint32_t m, std::uint32_t k, std::uint32_t bits, std::uint32_t gs) noexcept;
+bool dense_router_skinny_eligible(
+    std::uint32_t m, std::uint32_t n, std::uint32_t k) noexcept;
+bool qgemm_needs_prescale(
+    bool using_metal4, std::uint32_t m, std::uint32_t n, std::uint32_t k,
+    std::uint32_t bits, std::uint32_t gs, std::uint32_t prefix_rows,
+    std::uint32_t dtype_flags, std::uint64_t w_off) noexcept;
+void encode_qgemm_skinny(
+    OxilCommandStream& stream, const BufRef& x, const BufRef& w, const BufRef& s,
+    const BufRef& b, const BufRef& y, const QgemmParams& params);
+std::uint32_t encode_lm_head_argmax_skinny_stage1(
+    OxilCommandStream& stream, const BufRef& x, const BufRef& w, const BufRef& s,
+    const BufRef& b, const BufRef& tile_vals, const BufRef& tile_ids,
+    const QgemmParams& params);
+void encode_dense_skinny_router(
+    OxilCommandStream& stream, const BufRef& x, const BufRef& w, const BufRef& y,
+    const QgemmParams& params);
+bool oxil_metal_skinny_selftest();
 
 void encode_lm_head_argmax(
     OxilCommandStream& stream,

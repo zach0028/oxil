@@ -128,7 +128,9 @@ OxilArena& Qwen4Runtime::ensure_arena(std::uint64_t private_need, std::uint64_t 
 }
 
 OxilCommandStream& Qwen4Runtime::ensure_kick(bool prefer_metal4) {
-  if (prefer_metal4 && OxilContext::instance().caps().has_metal4_queue) {
+  auto& ctx = OxilContext::instance();
+  if (prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set
+      && !ctx.weight_residency_capped()) {
     if (!kick_m4) kick_m4 = std::make_unique<OxilCommandStream>(true);
     return *kick_m4;
   }
@@ -137,7 +139,9 @@ OxilCommandStream& Qwen4Runtime::ensure_kick(bool prefer_metal4) {
 }
 
 OxilCommandStream& Qwen4Runtime::ensure_body(bool prefer_metal4) {
-  if (prefer_metal4 && OxilContext::instance().caps().has_metal4_queue) {
+  auto& ctx = OxilContext::instance();
+  if (prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set
+      && !ctx.weight_residency_capped()) {
     if (!body_m4) body_m4 = std::make_unique<OxilCommandStream>(true);
     return *body_m4;
   }
@@ -235,7 +239,9 @@ void Qwen4Runtime::attach_transient_residency(
       transient_res = [OxilContext::instance().device()
           newResidencySetWithDescriptor:desc error:&err];
     }
-    if (!transient_res) return;
+    if (!transient_res) {
+      throw std::runtime_error("oxil-metal: failed to create Metal 4 transient residency set");
+    }
     [transient_res removeAllAllocations];
     auto add_buf = [&](id<MTLBuffer> buf) {
       if (!buf) return;
@@ -319,8 +325,11 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
     const bool used_alt = (trunk_len < rt.snap.L) && (keep > fork_idx + 1u)
         && (commit_indices[fork_idx + 1u] == trunk_len);
 
-    const bool async_m3 = (!prefer_metal4) && (!sync_wait);
-    OxilCommandStream& stream = async_m3 ? rt.ensure_commit_m3() : rt.ensure_body(prefer_metal4);
+    const auto& ctx = OxilContext::instance();
+    const bool use_m4 = prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set
+        && !ctx.weight_residency_capped();
+    const bool async_m3 = (!use_m4) && (!sync_wait);
+    OxilCommandStream& stream = async_m3 ? rt.ensure_commit_m3() : rt.ensure_body(use_m4);
     struct StreamGuard {
       OxilCommandStream* s;
       bool armed = true;

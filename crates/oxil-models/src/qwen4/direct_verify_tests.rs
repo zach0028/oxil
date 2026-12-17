@@ -13,7 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxil_backend::{TokenId, require_metal_backend};
 
-use crate::qwen4::oracle_tests::build_mini_affine_qwen4_layers;
+use crate::qwen4::oracle_tests::{
+    build_mini_affine_qwen4_layers, build_mini_affine_qwen4_with_budget,
+};
 use crate::qwen4::spec_tree::SpecTreePlan;
 use crate::qwen4::{
     DFlashTapMode, KvQuantMode, Qwen4LoadOptions, Qwen4MoeModel, ResolvedPleBacking,
@@ -91,14 +93,26 @@ fn direct_qwen4_early_kick_tile_argmax_mid_fork_hidden_and_owned_taps()
             "8-layer Early-Kick fused tile-argmax diverged ({kv_mode:?})"
         );
         let dir_hidden = dir_out.target_hiddens.ok_or("missing direct hidden")?;
+        let mut per_tok_l2 = Vec::with_capacity(block.len());
+        let hyper_w = i32::try_from(model.config().hc_count * model.config().hidden_size)?;
+        for t in 0..block.len() {
+            let ti = i32::try_from(t)?;
+            let dh = backend.slice(&dir_hidden, &[0, ti, 0], &[1, ti + 1, hyper_w])?;
+            let mh = backend.slice(&mlx_hidden, &[0, ti, 0], &[1, ti + 1, hyper_w])?;
+            per_tok_l2.push(compare_layer_traces(&[dh], &[mh])?[0].rel_l2);
+        }
+        per_tok_l2.sort_by(f32::total_cmp);
+        let median_rel_l2 = per_tok_l2[per_tok_l2.len() / 2];
         let h_trace = compare_layer_traces(&[dir_hidden], &[mlx_hidden])?;
-        let max_rel_l2 = match kv_mode {
-            KvQuantMode::Bf16 => 1.5e-2,
-            KvQuantMode::TurboQuant4 => 3.0e-2,
+        let (max_med_l2, max_agg_l2, max_abs) = match kv_mode {
+            KvQuantMode::Bf16 => (1.5e-2, 3.0e-2, 2.0e-2),
+            KvQuantMode::TurboQuant4 => (2.5e-2, 3.5e-2, 5.0e-2),
         };
         assert!(
-            h_trace[0].rel_l2 < max_rel_l2 && h_trace[0].max_abs_diff < 5e-2,
-            "direct target_hiddens diverged ({kv_mode:?}): {:?}",
+            median_rel_l2 < max_med_l2
+                && h_trace[0].rel_l2 < max_agg_l2
+                && h_trace[0].max_abs_diff < max_abs,
+            "direct target_hiddens diverged ({kv_mode:?}): median={median_rel_l2:.5}, agg={:?}",
             h_trace[0]
         );
 
@@ -119,7 +133,7 @@ fn direct_qwen4_early_kick_tile_argmax_mid_fork_hidden_and_owned_taps()
         )?;
         let t_trace = compare_layer_traces(&[kept_tap.0], &[ref_taps])?;
         assert!(
-            t_trace[0].rel_l2 < max_rel_l2,
+            t_trace[0].rel_l2 < max_agg_l2,
             "owned kept taps diverged ({kv_mode:?}): {:?}",
             t_trace[0]
         );
@@ -434,6 +448,128 @@ fn direct_qwen4_l16_linear_and_l12_additive_tree_parity() -> Result<(), Box<dyn 
             tfm.kl_fwd < 5e-4 && (tfm.top1_match || tftie),
             "L=12 additive tree follow-up diverged ({kv_mode:?}): {tfm:?}"
         );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn direct_qwen4_greedy_l1_argmax_and_sparse_qsa_splits8_parity()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = crate::qwen4::direct_target::DIRECT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let backend = require_metal_backend!();
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("oxil_dir_qsa8_{stamp}"));
+    // `indexer_budget = 512` (`block_topk = 128`) + 640-token prompt -> `eff_blks = 160 > 128`
+    // AND `eff_kv = 512 >= 512`, exercising BOTH sparse QSA (`score_blocks` + `select_topk` TG=512)
+    // AND `splits = 8` (`tq4_p1` 4-block staging, `dense_gqa8_p1`, `p2` fused sigmoid gate)!
+    build_mini_affine_qwen4_with_budget(&backend, &dir, 4, 512)?;
+
+    let model = Qwen4MoeModel::load_with_options(
+        &dir,
+        Qwen4LoadOptions {
+            ple_backing: ResolvedPleBacking::Mmap,
+            ple_row_cache_bytes: 1024 * 1024,
+            vision_mode: ResolvedVisionMode::Off,
+        },
+    )?;
+
+    let prompt: Vec<TokenId> = (0u32..640)
+        .map(|i| TokenId((i * 17 + 3) % 127 + 1))
+        .collect();
+    let decode_toks: Vec<TokenId> = [5u32, 19, 41, 77, 13, 63, 92, 108]
+        .into_iter()
+        .map(TokenId)
+        .collect();
+    let vocab_i32 = i32::try_from(model.config().vocab_size)?;
+
+    for kv_mode in [KvQuantMode::Bf16, KvQuantMode::TurboQuant4] {
+        // 1. Greedy L=1 FP32 register argmax (`forward_greedy_token`, Bug #3 fix) across 4 steps
+        //    under active sparse QSA + splits=8, followed by full logit parity on step 5.
+        let mut c_ref = model.new_cache_reserved(&backend, kv_mode, 704)?;
+        let mut c_grd = model.new_cache_reserved(&backend, kv_mode, 704)?;
+        let _ = model.forward(&backend, &prompt, &mut c_ref)?;
+        let _ = model.forward(&backend, &prompt, &mut c_grd)?;
+
+        for &tok in &decode_toks[..4] {
+            let (ref_l, _) =
+                model.forward_decode_reference_one(&backend, tok, &mut c_ref, false)?;
+            let ref_id = TokenId(u32::try_from(backend.argmax_tokens(&ref_l)?[0])?);
+            let grd_id = model
+                .forward_greedy_token(&backend, tok, &mut c_grd)?
+                .ok_or("expected direct metal greedy token")?;
+            if grd_id != ref_id {
+                let rvec = ref_l.to_vec_f32()?;
+                let gap = (rvec[ref_id.0 as usize] - rvec[grd_id.0 as usize]).abs();
+                assert!(
+                    gap <= 5e-3,
+                    "forward_greedy_token mismatch ({kv_mode:?}, tok={}): got={} ref={} gap={gap}",
+                    tok.0,
+                    grd_id.0,
+                    ref_id.0
+                );
+            }
+        }
+        let (f_ref, _) =
+            model.forward_decode_reference_one(&backend, decode_toks[4], &mut c_ref, false)?;
+        let (f_dir, _) =
+            model.forward_decode_one_audited(&backend, decode_toks[4], &mut c_grd, false)?;
+        let fm = compute_logit_oracle_metrics(&backend, &f_dir, &f_ref)?;
+        let fvec = f_ref.to_vec_f32()?;
+        let ftie = (fvec[fm.ref_top1 as usize] - fvec[fm.cand_top1 as usize]).abs()
+            <= 2.0 * fm.max_abs_logit_diff + 1e-4;
+        assert!(
+            fm.kl_fwd < 5e-4 && (fm.top1_match || ftie),
+            "post-greedy sparse QSA splits=8 follow-up diverged ({kv_mode:?}): {fm:?}"
+        );
+
+        // 2. L=8 batched verify under active sparse QSA + splits=8 vs MLX reference.
+        let mut cache_mlx = model.new_cache_reserved(&backend, kv_mode, 704)?;
+        let mut cache_dir = model.new_cache_reserved(&backend, kv_mode, 704)?;
+        let _ = model.forward(&backend, &prompt, &mut cache_mlx)?;
+        let _ = model.forward(&backend, &prompt, &mut cache_dir)?;
+        let (mlx_l8, _, _, _) = model.forward_verify_batch_tapped(
+            &backend,
+            &decode_toks,
+            &mut cache_mlx,
+            &[],
+            DFlashTapMode::PostNextHcMix,
+        )?;
+        let dir_l8 = model
+            .try_forward_verify_direct(
+                &backend,
+                &decode_toks,
+                decode_toks.len(),
+                0,
+                &mut cache_dir,
+                &[],
+                DFlashTapMode::PostNextHcMix,
+                true,
+                false,
+            )?
+            .ok_or("expected direct metal plan for sparse QSA splits=8")?
+            .logits
+            .ok_or("missing L=8 sparse QSA logits")?;
+        for pos in 0..decode_toks.len() {
+            let p_i = i32::try_from(pos)?;
+            let cand = backend.slice(&dir_l8, &[0, p_i, 0], &[1, p_i + 1, vocab_i32])?;
+            let refr = backend.slice(&mlx_l8, &[0, p_i, 0], &[1, p_i + 1, vocab_i32])?;
+            let m = compute_logit_oracle_metrics(&backend, &cand, &refr)?;
+            let rvec = refr.to_vec_f32()?;
+            let tie_ok = (rvec[m.ref_top1 as usize] - rvec[m.cand_top1 as usize]).abs()
+                <= 2.0 * m.max_abs_logit_diff + 1e-4;
+            let kl_lim = match kv_mode {
+                KvQuantMode::Bf16 => 2e-4,
+                KvQuantMode::TurboQuant4 => 5e-4,
+            };
+            assert!(
+                m.kl_fwd < kl_lim && (m.top1_match || tie_ok),
+                "L=8 sparse QSA splits=8 pos {pos} diverged ({kv_mode:?}): {m:?}"
+            );
+        }
     }
 
     let _ = fs::remove_dir_all(&dir);

@@ -435,5 +435,7 @@ pub(crate) mod raw {
             prefer_metal4: bool,
             variant: u32,
         ) -> Result<f64>;
+
+        fn oxil_metal_verify_v018_kernels() -> Result<()>;
     }
 }

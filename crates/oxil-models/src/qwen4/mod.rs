@@ -470,6 +470,18 @@ impl Qwen4MoeModel {
     ) -> Result<Tensor, ModelError> {
         Ok(self.forward_with_probes(backend, tokens, cache, 0)?.0)
     }
+
+    /// Runs a 1-token direct Metal greedy decode step returning the exact FP32 argmax token ID
+    /// (matching speculative `DFlash2`/`MTP` greedy parity and skipping `[1, V]` logits writes).
+    /// Returns `Ok(None)` when Direct Metal is unavailable and the caller should fall back to `forward`.
+    pub fn forward_greedy_token(
+        &self,
+        backend: &MlxBackend,
+        token: TokenId,
+        cache: &mut Qwen4Cache,
+    ) -> Result<Option<TokenId>, ModelError> {
+        self.try_forward_decode_greedy_direct(backend, token, cache)
+    }
 }
 
 struct Qwen4TensorLayout {

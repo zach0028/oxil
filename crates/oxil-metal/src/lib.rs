@@ -402,6 +402,11 @@ pub fn verify_qgemm_parity(
     )?)
 }
 
+/// Verifies Apple9/10 shader compilation and GPU-vs-CPU parity across v0.1.8 Direct Metal kernels.
+pub fn verify_v018_kernels() -> Result<(), MetalError> {
+    Ok(ffi::raw::oxil_metal_verify_v018_kernels()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,5 +567,61 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn skinny_and_mma_exact_parity_all_shapes() -> Result<(), MetalError> {
+        for &(m, n, k, gs) in &[
+            (1u32, 128u32, 256u32, 64u32),
+            (3, 128, 256, 64),
+            (4, 128, 256, 64),
+            (5, 128, 256, 64),
+            (8, 128, 256, 64),
+            (4, 1024, 512, 64),
+            (8, 1024, 512, 64),
+            (8, 128, 256, 32),
+            (8, 128, 256, 128),
+        ] {
+            for &bits in &[3u32, 4, 5, 8] {
+                let err_auto = verify_qgemm_parity(m, n, k, bits, gs, false, 0)?;
+                let err_wn4 = verify_qgemm_parity(m, n, k, bits, gs, false, 1)?;
+                let err_sk = if m >= 3 {
+                    verify_qgemm_parity(m, n, k, bits, gs, false, 7)?
+                } else {
+                    0.0
+                };
+                if m == 8 && k == 256 && gs == 64 {
+                    eprintln!(
+                        "  Q{bits} m={m} n={n} k={k}: auto={err_auto:.6} wn4={err_wn4:.6} skinny={err_sk:.6}"
+                    );
+                }
+                assert!(
+                    err_auto < 6e-3,
+                    "auto Q{bits} m={m} n={n} k={k} gs={gs}: {err_auto}"
+                );
+                assert!(
+                    err_wn4 < 6e-3,
+                    "wn4 Q{bits} m={m} n={n} k={k} gs={gs}: {err_wn4}"
+                );
+                if m >= 3 {
+                    assert!(
+                        err_sk < 6e-3,
+                        "skinny Q{bits} m={m} n={n} k={k} gs={gs}: {err_sk}"
+                    );
+                }
+            }
+        }
+        // Also verify L=1 FP32 argmax (`var=2`), L=8 MMA argmax (`var=2`), & L=8 skinny argmax (`var=8`).
+        for &bits in &[3u32, 4, 5, 8] {
+            let _ = verify_qgemm_parity(1, 256, 256, bits, 64, false, 2)?;
+            let _ = verify_qgemm_parity(8, 256, 256, bits, 64, false, 2)?;
+            let _ = verify_qgemm_parity(8, 256, 256, bits, 64, false, 8)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v018_apple9_apple10_compile_and_direct_kernel_parity() -> Result<(), MetalError> {
+        verify_v018_kernels()
     }
 }

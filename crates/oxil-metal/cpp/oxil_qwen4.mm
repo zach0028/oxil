@@ -3,12 +3,32 @@
 #include "oxil-metal/src/ffi.rs.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 
 namespace oxil::metal {
 
 namespace {
+
+thread_local OxilStageProf* g_stage_prof = nullptr;
+
+int oxil_profile_stages_mode() noexcept {
+  static const int mode = []() {
+    const char* v = std::getenv("OXIL_PROFILE_STAGES");
+    if (!v || !*v || v[0] == '0') return 0;
+    return (v[0] == '2') ? 2 : 1;
+  }();
+  return mode;
+}
+
+const char* kProfNames[kProfCount] = {
+    "embed", "ple", "hc_attn", "gdn_in", "gdn_rec", "gdn_out",
+    "qsa_qkv", "qsa_attn", "qsa_out", "hc_mlp", "moe_route",
+    "moe_gu_s", "moe_gu_b", "moe_dn_s", "moe_dn_b", "moe_comb",
+    "final_hc", "lm_head",
+};
 
 struct Q4EmbedParams {
   std::uint32_t tok_ids[16];
@@ -69,6 +89,14 @@ kernel void oxil_q4_argmax_rows(
 
 }  // namespace
 
+void oxil_stage_prof_mark(OxilCommandStream& s, OxilProfStage st, int min_mode) {
+  if (!g_stage_prof || g_stage_prof->mode < min_mode) return;
+  s.commit_and_wait();
+  g_stage_prof->ms[st] += s.last_gpu_ms();
+  g_stage_prof->calls[st] += 1u;
+  s.begin();
+}
+
 bool oxil_metal_qwen4_selftest() {
   try {
     @autoreleasepool {
@@ -87,25 +115,29 @@ bool oxil_metal_qwen4_selftest() {
           if (!get_q4_hc_fused_pso("oxil_q4_hc_norm_down_l12", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_hc_fused_pso("oxil_q4_hc_up_mix_l12", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_hc_fused_pso("oxil_q4_hc_down_splitk_mma", f16, 4u, 64u, 4u, 64u)) return false;
-          if (!get_q4_hc_fused_pso("oxil_q4_hc_reduce_silu_mma", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_hc_fused_pso("oxil_q4_hc_up_mix_mma", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_gdn_pso("oxil_q4_gdn_prep", f16)) return false;
+          if (!get_q4_gdn_pso("oxil_q4_gdn_prep_d128", f16)) return false;
           if (!get_q4_gdn_pso("oxil_q4_gdn_verify", f16)) return false;
+          if (!get_q4_gdn_pso("oxil_q4_gdn_verify_l8", f16)) return false;
           if (!get_q4_gdn_pso("oxil_q4_gdn_norm_gate", f16)) return false;
+          if (!get_q4_gdn_pso("oxil_q4_gdn_norm_gate_d128", f16)) return false;
           if (!get_q4_gdn_pso("oxil_q4_gdn_commit_state", f16)) return false;
           if (!get_q4_gdn_pso("oxil_q4_gdn_commit_conv", f16)) return false;
           if (!get_q4_qsa_prep_pso("oxil_q4_qsa_prep_scatter", f16)) return false;
           if (!get_q4_qsa_prep_pso("oxil_q4_qsa_gate", f16)) return false;
           if (!get_q4_qsa_prep_pso("oxil_q4_qsa_pool_step", f16)) return false;
-          if (!get_q4_qsa_prep_pso("oxil_q4_qsa_score_blocks", f16)) return false;
-          if (!get_q4_qsa_prep_pso("oxil_q4_qsa_score_pages", f16)) return false;
-          if (!get_q4_qsa_prep_pso("oxil_q4_qsa_score_cand", f16)) return false;
-          if (!get_q4_qsa_prep_pso("oxil_q4_qsa_select_topk", f16)) return false;
           if (!get_q4_qsa_prep_pso("oxil_q4_qsa_compact_alt", f16)) return false;
+          if (!get_q4_qsa_select_pso("oxil_q4_qsa_score_blocks", f16)) return false;
+          if (!get_q4_qsa_select_pso("oxil_q4_qsa_score_pages", f16)) return false;
+          if (!get_q4_qsa_select_pso("oxil_q4_qsa_score_cand", f16)) return false;
+          if (!get_q4_qsa_select_pso("oxil_q4_qsa_select_topk", f16)) return false;
           if (!get_q4_qsa_attn_pso("oxil_q4_qsa_attn_tq4_p1", f16)) return false;
+          if (!get_q4_qsa_attn_pso("oxil_q4_qsa_attn_dense_gqa8_p1", f16)) return false;
           if (!get_q4_qsa_attn_pso("oxil_q4_qsa_attn_dense_p1", f16)) return false;
           if (!get_q4_qsa_attn_pso("oxil_q4_qsa_attn_p2", f16)) return false;
           if (!get_q4_moe_pso("oxil_q4_moe_route_pack", f16, 4u, 64u, 4u, 64u)) return false;
+          if (!get_q4_moe_pso("oxil_q4_moe_route_pack_256", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_moe_pso("oxil_q4_moe_gu_small", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_moe_pso("oxil_q4_moe_gu_big", f16, 4u, 64u, 4u, 64u)) return false;
           if (!get_q4_moe_pso("oxil_q4_moe_down_small", f16, 4u, 64u, 4u, 64u)) return false;
@@ -234,8 +266,10 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       }
       if (ly.is_full_attn) {
         if (ly.qsa.idx_heads > 8u || ly.qsa.idx_dim != 128u || ly.qsa.compress_ratio != 4u ||
-            ly.qsa.head_dim == 0u || ly.qsa.head_dim > 256u || ly.qsa.block_topk > 512u ||
-            lc.quest_page_topk > 1024u || lc.raw_tail_len >= 4u || lc.kv_offset + L > lc.kv_cap) {
+            ly.qsa.head_dim == 0u || ly.qsa.head_dim > 256u || ly.qsa.block_topk == 0u ||
+            ly.qsa.block_topk > 512u || lc.quest_page_topk > 1024u || lc.raw_tail_len >= 4u ||
+            lc.kv_offset + L > lc.kv_cap ||
+            (lc.kv_is_tq4 && (ly.qsa.head_dim != 256u || ly.qsa.num_heads != ly.qsa.num_kv_heads * 8u))) {
           throw std::invalid_argument("oxil_metal_qwen4_forward_step QSA/Quest bounds exceeded");
         }
         scan_parts(ly.qsa.qkv_idx_proj);
@@ -390,9 +424,19 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     OxilCommandStream& kick_ref = rt.ensure_kick(prefer_metal4);
     OxilCommandStream& body_ref = rt.ensure_body(prefer_metal4);
     const bool both_m4 = kick_ref.using_metal4() && body_ref.using_metal4();
-    const std::uint32_t kick_end = (n_layers >= 8u) ? 4u : 0u;
+    const int prof_mode = oxil_profile_stages_mode();
+    static std::uint64_t s_prof_step = 0;
+    const std::uint64_t prof_step_idx = (prof_mode > 0) ? (s_prof_step++) : 0ULL;
+    const bool prof_split = (prof_mode > 0 && !both_m4 && (prof_step_idx % 4ULL) == 3ULL);
+    const std::uint32_t kick_end = (n_layers >= 8u && !prof_split) ? 4u : 0u;
     OxilCommandStream& kick_stream = both_m4 ? kick_ref : rt.ensure_kick(false);
     OxilCommandStream& body_stream = both_m4 ? body_ref : rt.ensure_body(false);
+    OxilStageProf stage_prof{};
+    stage_prof.mode = prof_split ? prof_mode : 0;
+    struct ProfScope {
+      explicit ProfScope(OxilStageProf* p) { g_stage_prof = p; }
+      ~ProfScope() { g_stage_prof = nullptr; }
+    } prof_scope(prof_split ? &stage_prof : nullptr);
     struct DualStreamGuard {
       OxilCommandStream* k;
       OxilCommandStream* b;
@@ -435,6 +479,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       cur_s->dispatch(MTLSizeMake(1, L, 1), MTLSizeMake(256, 1, 1));
       cur_s->barrier();
     }
+    oxil_stage_prof_mark(*cur_s, kProfEmbed);
 
     auto find_tap_slot = [&](std::uint32_t target_layer) -> std::int32_t {
       for (std::uint32_t i = 0; i < total_taps; ++i) {
@@ -464,6 +509,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
             *cur_s, arena, plan, ly, lc, sc, cur_hyper, alt_hyper, has_pending,
             L, trunk_len, fork_idx, ple_emb_buf, ple_emb_off, ple_emb_is_f16,
             prev_cap, in_place_commit);
+        oxil_stage_prof_mark(*cur_s, kProfPle);
       }
 
       const std::int32_t tap_slot = (li > 0u) ? find_tap_slot(li - 1u) : -1;
@@ -472,6 +518,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
           has_pending ? &sc.mlp_out : nullptr, has_pending ? &sc.inj_b : nullptr,
           alt_hyper, sc.inj_a, L, H, HC, plan.rms_norm_eps,
           f16, true, tap_slot, total_taps, tap_mode, cap_done ? 0xFFFFFFFFu : prev_cap);
+      oxil_stage_prof_mark(*cur_s, kProfHcAttn);
       std::swap(cur_hyper, alt_hyper);
 
       if (!ly.is_full_attn) {
@@ -486,6 +533,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
           *cur_s, arena, ly.mlp_hc, sc, cur_hyper, &sc.branch_out, &sc.inj_a,
           alt_hyper, sc.inj_b, L, H, HC, plan.rms_norm_eps,
           f16, true, -1, total_taps, tap_mode, 0xFFFFFFFFu);
+      oxil_stage_prof_mark(*cur_s, kProfHcMlp);
       std::swap(cur_hyper, alt_hyper);
 
       encode_q4_moe_block(*cur_s, arena, plan, ly, sc, L);
@@ -503,6 +551,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
         has_pending ? &sc.mlp_out : nullptr, has_pending ? &sc.inj_b : nullptr,
         final_hyper_dst, sc.inj_a, L, H, HC, plan.rms_norm_eps,
         f16, emit_final_hyper, last_tap, total_taps, tap_mode, last_cap);
+    oxil_stage_prof_mark(*cur_s, kProfFinalHc);
 
     // 4. Fused lm_head + tile-argmax (32 B shared!) OR full logits when requested.
     const std::uint32_t lm_flags = (f16 ? 1u : 0u) | (plan.lm_head.is_f16 ? 2u : 0u) | (f16 ? 4u : 0u);
@@ -540,6 +589,25 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       kick_stream.wait_and_check_committed();
     }
     stream_guard.armed = false;
+    if (prof_split) {
+      stage_prof.ms[kProfLmHead] += body_stream.last_gpu_ms();
+      stage_prof.calls[kProfLmHead] += 1u;
+      double sum_ms = 0.0;
+      for (std::uint32_t i = 0; i < kProfCount; ++i) sum_ms += stage_prof.ms[i];
+      std::fprintf(stderr, "[oxil-prof] L=%u SPLIT(m=%d) sum=%.2fms |", L, prof_mode, sum_ms);
+      for (std::uint32_t i = 0; i < kProfCount; ++i) {
+        if (stage_prof.calls[i] > 0u) {
+          std::fprintf(stderr, " %s=%.2f(%.1f%%)", kProfNames[i], stage_prof.ms[i],
+                       sum_ms > 0.0 ? (100.0 * stage_prof.ms[i] / sum_ms) : 0.0);
+        }
+      }
+      std::fprintf(stderr, "\n");
+    } else if (prof_mode > 0 && !both_m4) {
+      const double km = (kick_end > 0u) ? kick_stream.last_gpu_ms() : 0.0;
+      const double bm = body_stream.last_gpu_ms();
+      std::fprintf(stderr, "[oxil-prof] L=%u UNSPLIT gpu=%.2fms (kick=%.2f body=%.2f)\n",
+                   L, km + bm, km, bm);
+    }
 
     if (!in_place_commit) {
       rt.snap.gen = rt.next_snap_gen++;
