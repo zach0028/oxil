@@ -558,6 +558,10 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
     if (kick_end > 0u) {
       kick_stream.begin();
       body_stream.begin();
+      if (both_m4) {
+        // Pure GPU-side cross-CB barrier on the shared MTL4CommandQueue (zero MTLSharedEvent round-trip!).
+        body_stream.barrier_queue_dispatch();
+      }
       rt.attach_transient_residency(
           kick_stream, &body_stream, caches, ple_emb_buf, logits_out_buf, oracle_out_buf, hidden_out_buf);
     } else {
@@ -689,7 +693,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
       }
     }
 
-    if (kick_end > 0u) {
+    if (kick_end > 0u && !both_m4) {
       body_stream.wait_for(kick_stream);
     }
     body_stream.commit_and_wait();

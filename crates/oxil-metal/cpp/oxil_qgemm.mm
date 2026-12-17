@@ -115,7 +115,7 @@ void encode_qgemm_impl(
   }
 
   const bool is_l16 = (m > 8u);
-  const bool use_wn4 = (variant == 1u) || (variant == 0u && (n >= 4096u || (n >= 2048u && k >= 2048u)));
+  const bool use_wn4 = (variant == 1u) || (variant == 0u && n >= 4096u);
   const bool raw_bf16 = ctx.caps().has_metal32_bfloat;
   BufRef xm{};
   BufRef xu{};

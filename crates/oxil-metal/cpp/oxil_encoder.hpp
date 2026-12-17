@@ -46,6 +46,8 @@ class OxilCommandStream {
   void dispatch(MTLSize grid_tgs, MTLSize tg_threads);
   void dispatch_indirect(const BufRef& indirect_buf, MTLSize tg_threads);
   void barrier();
+  // Cross-CB Metal 4 GPU barrier waiting on prior compute dispatches on the same queue.
+  void barrier_queue_dispatch();
 
   // Commits the active command buffer asynchronously (for 2-CB Early-Kick pipelining).
   void commit();
@@ -126,6 +128,7 @@ class OxilTransientResidency {
   id<MTLResidencySet> stable_res_ API_AVAILABLE(macos(15.0)) = nil;
   id<MTLResidencySet> step_res_ API_AVAILABLE(macos(15.0)) = nil;
   std::vector<std::pair<std::uintptr_t, std::uint64_t>> stable_sig_;
+  std::vector<std::pair<std::uintptr_t, std::uint64_t>> step_sig_;
 #endif
 };
 
