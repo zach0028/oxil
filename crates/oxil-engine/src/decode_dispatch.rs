@@ -3,10 +3,12 @@
 use oxil_backend::{MlxBackend, Tensor, TokenId};
 use oxil_models::{
     DFlash2DraftModel, DFlashKvRing, HotMtpState, MtpDecodeStats, MtpDraftModel, MtpSampleConfig,
-    Qwen4Cache, Qwen4MoeModel, decode_adaptive_dflash_l1_streaming, decode_adaptive_dual_streaming,
+    Qwen4Cache, Qwen4MoeModel, Qwen4Tokenizer, decode_adaptive_dflash_l1_streaming,
+    decode_adaptive_dual_streaming,
 };
 
 use crate::emitter::StreamEmitter;
+use crate::grammar::ConstrainedDecoder;
 use crate::sampler::{SamplingParams, TokenSampler};
 use crate::types::EngineError;
 
@@ -30,7 +32,7 @@ pub(crate) fn run_decode_loop(
     last_hidden: Tensor,
     remaining: usize,
     committed_tokens: &mut Vec<TokenId>,
-    emitter: &mut StreamEmitter<'_>,
+    mut on_token: impl FnMut(TokenId) -> bool,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<Option<MtpDecodeStats>, EngineError> {
     let need_penalized_or_sampled = !sampling.is_greedy() || sampling.has_presence_penalty();
@@ -59,7 +61,7 @@ pub(crate) fn run_decode_loop(
                 remaining,
                 sample_cfg,
                 committed_tokens,
-                &mut |tok| emitter.push_token(tok),
+                &mut on_token,
             )?;
             return Ok(Some(stats));
         }
@@ -74,7 +76,7 @@ pub(crate) fn run_decode_loop(
                 remaining,
                 sample_cfg,
                 committed_tokens,
-                &mut |tok| emitter.push_token(tok),
+                &mut on_token,
             )?;
             return Ok(Some(stats));
         }
@@ -90,7 +92,7 @@ pub(crate) fn run_decode_loop(
                     remaining,
                     cfg,
                     committed_tokens,
-                    |tok| emitter.push_token(tok),
+                    on_token,
                 )?
             } else {
                 mtp_model.decode_greedy_streaming(
@@ -103,7 +105,7 @@ pub(crate) fn run_decode_loop(
                     remaining,
                     1,
                     committed_tokens,
-                    |tok| emitter.push_token(tok),
+                    on_token,
                 )?
             };
             return Ok(Some(stats));
@@ -126,10 +128,45 @@ pub(crate) fn run_decode_loop(
             committed_tokens.push(cur_tok);
             sampler.sample_logits(backend, &logits)?
         };
-        if !emitter.push_token(next_tok) {
+        if !on_token(next_tok) {
             break;
         }
         cur_tok = next_tok;
     }
     Ok(None)
+}
+
+/// Runs exact Direct Metal 3/4 single-token constrained decode (Phase B post-`</think>` or
+/// `effort=off`) using two-tier GPU top-K / exact full-vocab first-byte-masked sampling.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_constrained_decode_loop(
+    backend: &MlxBackend,
+    model: &Qwen4MoeModel,
+    tokenizer: &Qwen4Tokenizer,
+    cache: &mut Qwen4Cache,
+    sampler: &mut TokenSampler,
+    constrained: &mut ConstrainedDecoder,
+    start_tok: TokenId,
+    remaining: usize,
+    committed_tokens: &mut Vec<TokenId>,
+    emitter: &mut StreamEmitter<'_>,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<usize, EngineError> {
+    let mut cur_tok = start_tok;
+    let mut steps = 0usize;
+    for _ in 0..remaining {
+        if is_cancelled() {
+            break;
+        }
+        let logits = model.forward(backend, &[cur_tok], cache)?;
+        committed_tokens.push(cur_tok);
+        steps += 1;
+        let next_tok = constrained.sample_next_token(backend, &logits, sampler, tokenizer)?;
+        let _ = constrained.advance_token(tokenizer, next_tok);
+        if !emitter.push_token(next_tok) {
+            break;
+        }
+        cur_tok = next_tok;
+    }
+    Ok(steps)
 }

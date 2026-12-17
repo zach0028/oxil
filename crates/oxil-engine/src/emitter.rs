@@ -78,10 +78,16 @@ impl<'a> StreamEmitter<'a> {
         self.completion_tokens += 1;
 
         if self.tokenizer.tool_call_open_id() == Some(tok) && !self.in_tool_call {
-            self.flush_text_buffers();
-            self.in_tool_call = true;
-            self.tool_buf.clear();
-            return true;
+            let think_closed = !self.think.is_in_think() || self.pending_closes_think();
+            if think_closed {
+                self.flush_text_buffers();
+                if self.finish_reason.is_some() {
+                    return false;
+                }
+                self.in_tool_call = true;
+                self.tool_buf.clear();
+                return true;
+            }
         }
         if self.tokenizer.tool_call_close_id() == Some(tok) && self.in_tool_call {
             self.tool_buf.push_str(&self.tool_utf8.finish());
@@ -152,6 +158,14 @@ impl<'a> StreamEmitter<'a> {
         }
         let (r, c) = self.think.finish();
         self.emit_delta(c, r);
+    }
+
+    fn pending_closes_think(&self) -> bool {
+        let mut combined =
+            String::with_capacity(self.think.pending_str().len() + self.stops.pending_str().len());
+        combined.push_str(self.think.pending_str());
+        combined.push_str(self.stops.pending_str());
+        combined.contains("</think>")
     }
 
     fn emit_delta(&mut self, content: String, reasoning: String) {

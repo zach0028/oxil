@@ -14,8 +14,9 @@ use oxil_models::{
 };
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use crate::decode_dispatch::run_decode_loop;
+use crate::decode_dispatch::{run_constrained_decode_loop, run_decode_loop};
 use crate::emitter::StreamEmitter;
+use crate::grammar::{ConstrainedDecoder, ThinkStep};
 use crate::hot_prefill::{run_adaptive_prefill, save_hot_session};
 use crate::media_cache::{prepare_multimodal_inputs, run_multimodal_prefill};
 use crate::media_predecode::predecode_uncached_media;
@@ -332,6 +333,13 @@ fn execute_chat_job(
     let t_start = Instant::now();
     let queue_wait_ms = t_start.duration_since(job.submitted_at).as_secs_f64() * 1_000.0;
 
+    // Validate and compile structured output grammar upfront before touching GPU prefill.
+    let mut constrained = req
+        .constraint
+        .as_ref()
+        .map(|spec| ConstrainedDecoder::new(&rt.tokenizer, spec, req.reasoning_effort))
+        .transpose()?;
+
     let has_req_media = !collect_message_media(&req.messages).is_empty();
     let (gpu_now, phys_now) = (rt.backend.memory_stats().active, current_phys_footprint());
     let pre_level = rt.memory_guard.evaluate(gpu_now, phys_now);
@@ -421,7 +429,14 @@ fn execute_chat_job(
 
     let t_first = Instant::now();
     let mut sampler = TokenSampler::new(req.sampling.clone());
-    let first_tok = sampler.sample_logits(&rt.backend, &prefill.logits)?;
+    let first_tok = if let Some(ref mut dec) = constrained {
+        let tok =
+            dec.sample_next_token(&rt.backend, &prefill.logits, &mut sampler, &rt.tokenizer)?;
+        let _ = dec.advance_token(&rt.tokenizer, tok);
+        tok
+    } else {
+        sampler.sample_logits(&rt.backend, &prefill.logits)?
+    };
     let (first_tok_ms, ttft_ms) = (
         t_first.elapsed().as_secs_f64() * 1_000.0,
         t_start.elapsed().as_secs_f64() * 1_000.0,
@@ -439,7 +454,99 @@ fn execute_chat_job(
     let keep_going = emitter.push_token(first_tok);
     let remaining = max_tokens.saturating_sub(1);
     let t_dec = Instant::now();
-    let mtp_stats = if keep_going && remaining > 0 {
+    let mut constrained_steps = 0usize;
+    let mtp_stats = if let Some(ref mut dec) = constrained {
+        let mut handoff_tok = first_tok;
+        let mut force_close_think = false;
+        let phase_a_stats = if keep_going && remaining > 0 && dec.is_think_phase() {
+            let mut phase_a_emitted = Vec::new();
+            let stats = run_decode_loop(
+                &rt.backend,
+                &rt.model,
+                rt.dflash.as_ref(),
+                prefill.dflash_ring.as_mut(),
+                rt.mtp.as_ref(),
+                prefill.mtp_state.as_mut(),
+                &mut prefill.cache,
+                &req.sampling,
+                &mut sampler,
+                first_tok,
+                prefill.last_hidden,
+                remaining,
+                &mut committed_tokens,
+                |tok| match dec.preview_think_token(&rt.tokenizer, tok) {
+                    ThinkStep::Allow => {
+                        let keep = emitter.push_token(tok);
+                        if !keep {
+                            return false;
+                        }
+                        phase_a_emitted.push(tok);
+                        let _ = dec.advance_token(&rt.tokenizer, tok);
+                        true
+                    }
+                    ThinkStep::TransitionClean => {
+                        let keep = emitter.push_token(tok);
+                        if !keep {
+                            return false;
+                        }
+                        phase_a_emitted.push(tok);
+                        let _ = dec.advance_token(&rt.tokenizer, tok);
+                        handoff_tok = tok;
+                        false
+                    }
+                    ThinkStep::RejectAndForceClose => {
+                        force_close_think = true;
+                        false
+                    }
+                },
+                || req.cancel.is_cancelled(),
+            )?;
+            for tok in phase_a_emitted {
+                sampler.record_external_token(tok);
+            }
+            stats
+        } else {
+            None
+        };
+        // If Phase A tried to emit a prohibited token inside `<think>` (premature EOS, `<tool_call>`,
+        // reserved control token, or invalid post-`</think>` suffix), it was rolled back cleanly
+        // before entering KV cache or `StreamEmitter`; inject `</think>` to enter Phase B cleanly.
+        if force_close_think
+            && keep_going
+            && !req.cancel.is_cancelled()
+            && emitter.finish_reason.is_none()
+            && dec.is_think_phase()
+            && max_tokens > emitter.completion_tokens
+            && let Some(close_tok) = rt.tokenizer.think_close_id()
+            && emitter.push_token(close_tok)
+        {
+            let _ = dec.advance_token(&rt.tokenizer, close_tok);
+            sampler.record_external_token(close_tok);
+            handoff_tok = close_tok;
+        }
+        let remaining_b = max_tokens.saturating_sub(emitter.completion_tokens);
+        if keep_going
+            && !req.cancel.is_cancelled()
+            && emitter.finish_reason.is_none()
+            && !dec.is_think_phase()
+            && remaining_b > 0
+        {
+            constrained_steps = run_constrained_decode_loop(
+                &rt.backend,
+                &rt.model,
+                &rt.tokenizer,
+                &mut prefill.cache,
+                &mut sampler,
+                dec,
+                handoff_tok,
+                remaining_b,
+                &mut committed_tokens,
+                &mut emitter,
+                || req.cancel.is_cancelled(),
+            )?;
+        }
+        phase_a_stats
+    } else if keep_going && remaining > 0 {
         run_decode_loop(
             &rt.backend,
             &rt.model,
@@ -454,7 +561,7 @@ fn execute_chat_job(
             prefill.last_hidden,
             remaining,
             &mut committed_tokens,
-            &mut emitter,
+            |tok| emitter.push_token(tok),
             || req.cancel.is_cancelled(),
         )?
     } else {
@@ -470,7 +577,7 @@ fn execute_chat_job(
     cache_summary.ssd_total_bytes = rt.store.ssd_bytes_approx();
 
     let t_mat = Instant::now();
-    let draft_desynced = mtp_stats.is_none()
+    let draft_desynced = (constrained_steps > 0 || mtp_stats.is_none())
         && (prefill.mtp_state.is_some() || prefill.dflash_ring.is_some())
         && committed_tokens.len() > flat_tokens.len();
     save_hot_session(
@@ -522,6 +629,7 @@ fn execute_chat_job(
         content_chars: emitter.content_chars,
         tool_calls_out: &emitter.tool_names,
         mtp_stats: mtp_stats.as_ref(),
+        constrained_steps,
         finish_reason: &finish_reason,
         cancelled,
     };

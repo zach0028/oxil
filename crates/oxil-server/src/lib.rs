@@ -3,6 +3,7 @@
 mod anthropic;
 mod anthropic_sse;
 mod compat;
+mod constraints;
 mod openai;
 mod routes;
 mod schema;

@@ -2,6 +2,14 @@
 
 mod decode_dispatch;
 mod emitter;
+mod grammar;
+mod grammar_lex;
+mod grammar_schema;
+mod grammar_schema_mask;
+#[cfg(test)]
+mod grammar_tests;
+mod grammar_tool;
+mod grammar_types;
 mod hot_pool;
 mod hot_prefill;
 mod media_cache;
@@ -14,6 +22,8 @@ mod telemetry;
 mod types;
 mod worker;
 
+pub use grammar::validate_constraint;
+pub use grammar_types::{StructuredOutputConstraint, ToolConstraintSpec};
 pub use memory::{
     MemoryGuard, MemoryGuardConfig, MemoryPressureLevel, current_phys_footprint,
     default_hot_checkpoints, default_hot_pool_bytes, default_hot_pool_slots,

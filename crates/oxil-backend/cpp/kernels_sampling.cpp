@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -127,6 +128,7 @@ const std::string kLogitsGatherSplitSrc = R"(
 
   if (t == 0u) {
     const float bw = max(cutoff * (1.0f / 64.0f), 1e-6f);
+    const float eps = max(1e-4f, 1e-4f * fabs(rmax));
     const float coarse_thresh = rmax - cutoff;
     uint cum = 0u;
     float chosen = coarse_thresh;
@@ -134,7 +136,7 @@ const std::string kLogitsGatherSplitSrc = R"(
       for (uint b = 0u; b < 64u; ++b) {
         cum += hsum[b];
         if (cum >= top_k) {
-          chosen = (b == 63u) ? coarse_thresh : (rmax - float(b + 1u) * bw - 1e-4f);
+          chosen = (b == 63u) ? coarse_thresh : (rmax - float(b + 1u) * bw - eps);
           break;
         }
       }
@@ -143,7 +145,7 @@ const std::string kLogitsGatherSplitSrc = R"(
       for (uint b = 0u; b < 64u; ++b) {
         uint next_cum = prev_cum + hsum[b];
         if (next_cum > uint(MAX_CANDS)) {
-          chosen = (b == 0u) ? (rmax - bw - 1e-4f) : (rmax - float(b) * bw - 1e-4f);
+          chosen = (b == 0u) ? (rmax - bw - eps) : (rmax - float(b) * bw - eps);
           break;
         }
         prev_cum = next_cum;
@@ -175,10 +177,12 @@ inline std::uint64_t pack_logit_cand(std::uint32_t id, float val) {
 
 rust::Vec<std::uint64_t> op_logits_topk_gpu(const mx::array& flat, int rows, int vocab, int top_k) {
   int eff_k = std::min(top_k, vocab);
-  mx::array neg = mx::negative(flat);
+  mx::array neg_inf = mx::array(-std::numeric_limits<float>::infinity(), flat.dtype());
+  mx::array finite_flat = mx::where(mx::isfinite(flat), flat, neg_inf);
+  mx::array neg = mx::negative(finite_flat);
   mx::array part = mx::argpartition(neg, eff_k - 1, -1);
   mx::array top_idx = mx::slice(part, {0, 0}, {rows, eff_k});
-  mx::array top_vals = mx::astype(mx::take_along_axis(flat, top_idx, -1), mx::float32);
+  mx::array top_vals = mx::astype(mx::take_along_axis(finite_flat, top_idx, -1), mx::float32);
   mx::array top_u32 = mx::astype(top_idx, mx::uint32);
   mx::eval(std::vector<mx::array>{top_u32, top_vals});
   const auto* ids_ptr = top_u32.data<std::uint32_t>();

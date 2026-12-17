@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::anthropic_sse::{anthropic_stop_reason, build_anthropic_sse};
 use crate::compat::CompatJson;
+use crate::constraints::resolve_anthropic_constraint;
 use crate::routes::{ApiError, AppState};
 use crate::schema::{
     AnthropicContent, AnthropicMessage, AnthropicMessageResponse, AnthropicMessagesRequest,
@@ -32,6 +33,12 @@ pub(crate) async fn messages_handler(
         )));
     }
     let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
+    let (tools, constraint) = resolve_anthropic_constraint(
+        req.tools,
+        req.tool_choice.as_ref(),
+        req.output_config.as_ref().and_then(|c| c.format.as_ref()),
+    )
+    .map_err(ApiError)?;
     let engine = state
         .engine
         .as_ref()
@@ -46,13 +53,6 @@ pub(crate) async fn messages_handler(
     let msg_id = format!("msg_oxil_{}", req_id.0);
     let cancel = CancellationToken::new();
 
-    let disable_tools = req
-        .tool_choice
-        .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(serde_json::Value::as_str)
-        == Some("none");
-    let tools = if disable_tools { Vec::new() } else { req.tools };
     let effort = resolve_anthropic_effort(
         req.thinking.as_ref(),
         req.output_config.as_ref(),
@@ -76,6 +76,7 @@ pub(crate) async fn messages_handler(
             preserve_thinking: true,
             max_tokens: req.max_tokens,
             sampling,
+            constraint,
             cancel: cancel.clone(),
         })
         .await

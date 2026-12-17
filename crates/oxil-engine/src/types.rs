@@ -12,6 +12,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+use crate::grammar_types::StructuredOutputConstraint;
 use crate::memory::MemoryGuard;
 use crate::sampler::SamplingParams;
 
@@ -132,6 +133,8 @@ pub struct ChatInferenceRequest {
     pub max_tokens: usize,
     /// Sampling and stop-sequence configuration.
     pub sampling: SamplingParams,
+    /// Optional structured output constraint (`json_object`, `json_schema`, or forced `<tool_call>`).
+    pub constraint: Option<StructuredOutputConstraint>,
     /// Cooperative cancellation token triggered on HTTP disconnect.
     pub cancel: CancellationToken,
 }

@@ -95,6 +95,46 @@ impl TokenSampler {
         }
     }
 
+    /// Returns the sampler's immutable sampling parameters.
+    #[must_use]
+    pub(crate) const fn params(&self) -> &SamplingParams {
+        &self.params
+    }
+
+    /// Returns the active presence penalty (`0.0` when disabled or no tokens emitted yet).
+    #[must_use]
+    pub(crate) fn current_penalty(&self) -> f32 {
+        self.active_penalty()
+    }
+
+    /// Returns `raw_logit` adjusted by `penalty` if `id` was already generated.
+    #[must_use]
+    pub(crate) fn adjusted_logit(&self, id: u32, raw_logit: f32, penalty: f32) -> f32 {
+        if penalty != 0.0 && self.seen_tokens.contains(&id) {
+            raw_logit - penalty
+        } else {
+            raw_logit
+        }
+    }
+
+    /// Records a token emitted externally (e.g. during speculative Phase A `<think>`).
+    pub(crate) fn record_external_token(&mut self, tok: TokenId) {
+        let _ = self.record_emitted(tok);
+    }
+
+    /// Samples one token from a pre-filtered non-empty set of grammar-valid `(token_id, logit)` pairs,
+    /// applying exact `presence_penalty`, greedy tie-breaking, `temperature`, `top_k`, and `top_p`.
+    pub(crate) fn sample_from_valid_candidates(&mut self, valid: Vec<(u32, f32)>) -> TokenId {
+        let penalty = self.active_penalty();
+        let tok = if self.params.is_greedy() {
+            self.argmax_penalized_candidates(&valid, penalty)
+                .unwrap_or(TokenId(0))
+        } else {
+            self.sample_from_candidates(valid, penalty)
+        };
+        self.record_emitted(tok)
+    }
+
     /// Selects the next [`TokenId`] from `[1, 1, vocab_size]` `logits`.
     pub fn sample_logits(
         &mut self,
@@ -329,6 +369,18 @@ impl ThinkStreamSplitter {
         }
     }
 
+    /// Returns `true` while still inside the `<think>...</think>` reasoning block.
+    #[must_use]
+    pub(crate) const fn is_in_think(&self) -> bool {
+        self.in_think
+    }
+
+    /// Returns any held-back partial `</think>` suffix currently buffered.
+    #[must_use]
+    pub(crate) fn pending_str(&self) -> &str {
+        &self.pending
+    }
+
     /// Consumes a streamed text chunk and returns `(reasoning_delta, content_delta)`.
     pub fn push(&mut self, chunk: &str) -> (String, String) {
         if !self.in_think {
@@ -427,6 +479,12 @@ impl StopSequenceFilter {
         let emit = self.pending[..cut].to_owned();
         self.pending.drain(..cut);
         (emit, None)
+    }
+
+    /// Returns any held-back stop-sequence prefix currently buffered.
+    #[must_use]
+    pub(crate) fn pending_str(&self) -> &str {
+        &self.pending
     }
 
     /// Flushes remaining buffered text when generation ends without matching a stop sequence.
