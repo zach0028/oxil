@@ -154,7 +154,16 @@ impl Qwen4MoeModel {
         });
         let mut report = empty_report(planned_tokens);
         let prefix_end = if prefix_count > 0 {
-            self.restore_exact_prefix(backend, &plan[..prefix_count], store, &mut cache)?
+            let end =
+                self.restore_exact_prefix(backend, &plan[..prefix_count], store, &mut cache)?;
+            if end > 0 {
+                cache.materialize(backend)?;
+                if store.has_ssd_tier() && hydrated > 0 {
+                    let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
+                }
+                backend.clear_cache();
+            }
+            end
         } else {
             0
         };

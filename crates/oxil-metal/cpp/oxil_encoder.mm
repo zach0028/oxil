@@ -28,7 +28,8 @@ bool m4_feedback_enabled() {
 }
 }  // namespace
 
-OxilCommandStream::OxilCommandStream(bool prefer_metal4) {
+OxilCommandStream::OxilCommandStream(bool prefer_metal4, bool attach_weights)
+    : attach_weights_(attach_weights) {
   auto& ctx = OxilContext::instance();
   if (prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set) {
 #if OXIL_HAS_METAL4_SDK
@@ -81,7 +82,7 @@ void OxilCommandStream::begin(bool retained, id<MTLEvent> wait_ev, std::uint64_t
   if (use_m4_) {
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
-      ctx.commit_weight_residency();
+      if (attach_weights_) ctx.ensure_weight_residency_m4();
       ring_slot_ ^= 1u;
       uniform_cursor_ = 0;
       [alloc_m4_[ring_slot_] reset];
@@ -98,13 +99,13 @@ void OxilCommandStream::begin(bool retained, id<MTLEvent> wait_ev, std::uint64_t
     }
 #endif
   }
+  if (attach_weights_) ctx.ensure_weight_residency_m3();
   cb_m3_ = retained
       ? [ctx.queue_m3() commandBuffer]
       : [ctx.queue_m3() commandBufferWithUnretainedReferences];
   if (!cb_m3_) {
     throw std::runtime_error("oxil-metal: failed to create MTLCommandBuffer");
   }
-  ctx.attach_residency_m3(cb_m3_);
   if (wait_ev && wait_val > 0ULL) {
     [cb_m3_ encodeWaitForEvent:wait_ev value:wait_val];
   }

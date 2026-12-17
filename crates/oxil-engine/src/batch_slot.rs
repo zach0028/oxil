@@ -14,7 +14,9 @@ use crate::emitter::StreamEmitter;
 use crate::grammar::{ConstrainedDecoder, ThinkStep};
 use crate::media_cache::{PreparedMultimodal, prepare_multimodal_inputs, run_multimodal_prefill};
 use crate::memory::{MemoryPressureLevel, current_phys_footprint};
-use crate::reclaim::{evict_vision_if_tight_after_encode, reclaim_memory};
+use crate::reclaim::{
+    evaluate_reclaim_pressure, evict_vision_if_tight_after_encode, reclaim_memory,
+};
 use crate::runtime::WorkerRuntime;
 use crate::sampler::{BatchPrunePlan, TokenSampler};
 use crate::telemetry::{CacheSummary, MemorySnapshot, OutputSummary, PhaseTimings, TelemetrySink};
@@ -148,7 +150,7 @@ pub(crate) fn prepare_inflight_prefill(
 
     let has_req_media = !collect_message_media(&job.req.messages).is_empty();
     let (gpu_now, phys_now) = (rt.backend.memory_stats().active, current_phys_footprint());
-    let pre_level = rt.memory_guard.evaluate(gpu_now, phys_now);
+    let pre_level = evaluate_reclaim_pressure(rt, gpu_now, phys_now, 0);
     let pending = rt.reclaim_pending.swap(false, Ordering::AcqRel);
     if pending || pre_level != MemoryPressureLevel::Ok {
         let _ = reclaim_memory(rt, pre_level == MemoryPressureLevel::Hard, has_req_media, 0);

@@ -1,4 +1,5 @@
 #import "oxil_qgemm.hpp"
+#import "oxil_dflash.hpp"
 #import "oxil_qwen4.hpp"
 #import "oxil_arena.hpp"
 #import "oxil_context.hpp"
@@ -405,8 +406,7 @@ void oxil_metal_commit_weights() {
 
 void oxil_metal_clear_weights() {
   @autoreleasepool {
-    oxil_metal_qwen4_clear_all_residency();
-    OxilContext::instance().clear_weight_residency();
+    oxil_metal_dflash_clear_residency_and_run(oxil_metal_qwen4_clear_all_residency);
   }
 }
 
@@ -480,7 +480,7 @@ void oxil_metal_qgemm_raw(
   }
   @autoreleasepool {
     OxilArena arena(OxilContext::instance().device(), 32ULL * k * 2ULL + 4096ULL, 256ULL);
-    OxilCommandStream stream(prefer_metal4);
+    OxilCommandStream stream(prefer_metal4, /*attach_weights=*/false);
     stream.begin();
     __attribute__((objc_precise_lifetime)) id res_guard =
         attach_ephemeral_residency_m4(stream, arena, nullptr, {x_buf, w_buf, s_buf, b_buf, y_buf});
@@ -515,7 +515,7 @@ rust::Vec<std::uint32_t> oxil_metal_lm_head_argmax_raw(
     const std::uint64_t scratch_need =
         32ULL * k * 2ULL + static_cast<std::uint64_t>(m) * n_tiles * 8ULL + 4096ULL;
     OxilArena arena(OxilContext::instance().device(), scratch_need, 4096ULL);
-    OxilCommandStream stream(prefer_metal4);
+    OxilCommandStream stream(prefer_metal4, /*attach_weights=*/false);
     stream.begin();
     __attribute__((objc_precise_lifetime)) id res_guard =
         attach_ephemeral_residency_m4(stream, arena, nullptr, {x_buf, w_buf, s_buf, b_buf});
@@ -566,7 +566,7 @@ QgemmBenchOut oxil_metal_bench_qgemm(
     const std::uint64_t tile_need =
         32ULL * k * 8ULL + static_cast<std::uint64_t>(m) * n_tiles * 8ULL + 65536ULL;
     OxilArena tile_arena(dev, tile_need, 4096ULL);
-    OxilCommandStream stream(prefer_metal4);
+    OxilCommandStream stream(prefer_metal4, /*attach_weights=*/false);
     auto run_once = [&]() {
       tile_arena.reset_scratch();
       stream.begin();
@@ -720,7 +720,7 @@ double oxil_metal_verify_parity(
     }
     std::memset(y_ptr, 0, y_bytes);
 
-    OxilCommandStream stream(prefer_metal4);
+    OxilCommandStream stream(prefer_metal4, /*attach_weights=*/false);
     stream.begin();
     __attribute__((objc_precise_lifetime)) id res_guard =
         attach_ephemeral_residency_m4(stream, arena, nullptr, {});

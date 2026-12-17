@@ -335,12 +335,20 @@ impl Qwen4MoeModel {
             vision_tokens: model_cfg.vision_tokens,
             direct_plan: std::sync::Mutex::new(None),
         };
-        model.register_resident_weights(&backend);
+        // Skip `OxilDetachedResidency` (`"oxil.detached.weights"`, 500 ms `requestResidency` loop)
+        // when Direct Metal (`oxil-metal`) is enabled so `OxilContext`'s sharded weight residency
+        // is the single residency owner. Exotic shapes that decline Direct Metal during warmup
+        // fall back to `register_resident_weights` inside `warmup_direct_metal_path`.
+        if !(direct_plan::direct_qwen4_enabled()
+            && oxil_backend::oxil_metal::probe_caps().has_residency_set)
+        {
+            model.register_resident_weights(&backend);
+        }
         model.warmup_quest_shaders(&backend)?;
         Ok((model, mtp))
     }
 
-    fn register_resident_weights(&self, backend: &MlxBackend) {
+    pub(super) fn register_resident_weights(&self, backend: &MlxBackend) {
         for layer in &self.layers {
             layer.attn_hc.register_resident(backend);
             match &layer.attn_branch {

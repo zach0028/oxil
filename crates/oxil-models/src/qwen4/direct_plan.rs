@@ -183,7 +183,6 @@ impl Qwen4MoeModel {
 
     /// Builds and caches a pinned direct Metal 3/4 execution plan for this model, returning
     /// `Ok(None)` cleanly (and negatively caching once) if any weight uses an unsupported format.
-    #[allow(clippy::too_many_lines)]
     pub(super) fn resolve_direct_plan(
         &self,
         backend: &MlxBackend,
@@ -198,6 +197,20 @@ impl Qwen4MoeModel {
                 None => {}
             }
         }
+        let resolved = self.resolve_direct_plan_inner(backend)?;
+        // Exotic shape declined Direct Metal on the `None -> Unsupported` transition: wire weights
+        // once via libmlx's detached residency fallback since `load_with_options_and_mtp` skipped it.
+        if resolved.is_none() && oxil_backend::oxil_metal::probe_caps().has_residency_set {
+            self.register_resident_weights(backend);
+        }
+        Ok(resolved)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn resolve_direct_plan_inner(
+        &self,
+        backend: &MlxBackend,
+    ) -> Result<Option<Qwen4PlanDesc>, ModelError> {
         if self.config.hidden_size == 0
             || !self.config.hidden_size.is_multiple_of(64)
             || self.config.vocab_size == 0

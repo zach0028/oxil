@@ -7,8 +7,12 @@ use oxil_backend::{ComputeBackend, MlxBackend, QuantArgs, RawDType, Tensor, Tens
 
 use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
-use crate::fitq::{MmapFitqTable, TrellisCode, gather_sharded_fitq_rows};
-use crate::mmap_weights::{MmapQuantizedTable, gather_sharded_rows_shaped};
+use crate::fitq::{
+    MmapFitqTable, TrellisCode, decode_fitq_ram_rows, gather_sharded_fitq_rows_shaped,
+};
+use crate::mmap_weights::{
+    CpuAffineSpec, MmapQuantizedTable, decode_affine_ram_rows, gather_sharded_rows_shaped,
+};
 use crate::qwen4::hypic_probe::concat_axis;
 use crate::qwen4::ple_config::ResolvedPleBacking;
 use crate::row_cache::{QuantizedRowCache, RowCacheStats};
@@ -245,11 +249,15 @@ impl PleBacking {
                         resolve_shard_slot(shard_offsets, tables.len(), global_id)?;
                     lookups.push((tid, local_id));
                 }
-                let flat = {
-                    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-                    gather_sharded_fitq_rows(backend, tables, &lookups, Some(&mut guard))?
-                };
-                Ok(backend.reshape(&flat, &[1, to_i32(seq_len)?, to_i32(ple_embed_dim)?])?)
+                let shape = [1, to_i32(seq_len)?, to_i32(ple_embed_dim)?];
+                let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                gather_sharded_fitq_rows_shaped(
+                    backend,
+                    tables,
+                    &lookups,
+                    Some(&mut guard),
+                    Some(&shape),
+                )
             }
         }
     }
@@ -490,38 +498,24 @@ fn lookup_ram_small_batch_cpu(
             let Some(l) = layout else {
                 return Ok(None);
             };
-            let w_cat = backend.tensor_from_raw_bytes(
-                &w_bytes,
-                &TensorShape::new(vec![n, l.w_cols]),
-                l.w_dt,
-            )?;
-            let s_cat = backend.tensor_from_raw_bytes(
-                &s_bytes,
-                &TensorShape::new(vec![n, l.s_cols]),
-                l.s_dt,
-            )?;
-            let b_cat = if l.has_b {
-                Some(backend.tensor_from_raw_bytes(
-                    &b_bytes,
-                    &TensorShape::new(vec![n, l.s_cols]),
-                    l.s_dt,
-                )?)
+            let out_shape = [1, to_i32(seq_len)?, to_i32(ple_embed_dim)?];
+            let w_row_bytes = if n > 0 && w_bytes.len().is_multiple_of(n) {
+                w_bytes.len() / n
             } else {
-                None
+                0
             };
-            let flat = backend.dequantize_affine(
-                &w_cat,
-                &s_cat,
-                b_cat.as_ref(),
-                QuantArgs {
-                    group_size: l.group_size,
-                    bits: l.bits,
-                    mode: l.mode,
-                },
-            )?;
-            Ok(Some(backend.reshape(
-                &flat,
-                &[1, to_i32(seq_len)?, to_i32(ple_embed_dim)?],
+            let spec = CpuAffineSpec {
+                mode: l.mode,
+                bits: l.bits,
+                group_size: l.group_size,
+                s_dt: l.s_dt,
+                b_dt: l.has_b.then_some(l.s_dt),
+                w_row_bytes,
+                n_groups: l.s_cols,
+                preserve_f16: true,
+            };
+            Ok(Some(decode_affine_ram_rows(
+                backend, &spec, n, l.w_cols, l.w_dt, &w_bytes, &s_bytes, &b_bytes, &out_shape,
             )?))
         }
         Some(EmbeddingWeights::Dense(_)) => {
@@ -551,6 +545,13 @@ fn lookup_ram_small_batch_cpu(
             let Some((cols, w_dt)) = layout else {
                 return Ok(None);
             };
+            if n.saturating_mul(cols) == seq_len.saturating_mul(ple_embed_dim) {
+                return Ok(Some(backend.tensor_from_raw_bytes(
+                    &w_bytes,
+                    &TensorShape::new(vec![1, seq_len, ple_embed_dim]),
+                    w_dt,
+                )?));
+            }
             let flat =
                 backend.tensor_from_raw_bytes(&w_bytes, &TensorShape::new(vec![n, cols]), w_dt)?;
             Ok(Some(backend.reshape(
@@ -602,27 +603,9 @@ fn lookup_ram_small_batch_cpu(
             let Some(l) = layout else {
                 return Ok(None);
             };
-            let d_cat = backend.tensor_from_raw_bytes(
-                &d_bytes,
-                &TensorShape::new(vec![n, l.d_cols]),
-                l.d_dt,
-            )?;
-            let rs_cat = backend.tensor_from_raw_bytes(
-                &rs_bytes,
-                &TensorShape::new(vec![n]),
-                RawDType::F32,
-            )?;
-            let iota: Vec<i32> = (0..n).map(to_i32).collect::<Result<_, _>>()?;
-            let idx_t = backend.tensor_from_i32(&iota, &TensorShape::new(vec![n]))?;
-            let flat = match l.kind {
-                None => backend.fitq_decode_int8row(&d_cat, &rs_cat, &idx_t)?,
-                Some((code, cols)) => {
-                    backend.fitq_decode_packedrow(&d_cat, &rs_cat, &idx_t, cols, code.code_id())?
-                }
-            };
-            Ok(Some(backend.reshape(
-                &flat,
-                &[1, to_i32(seq_len)?, to_i32(ple_embed_dim)?],
+            let out_shape = [1, to_i32(seq_len)?, to_i32(ple_embed_dim)?];
+            Ok(Some(decode_fitq_ram_rows(
+                backend, l.kind, &d_bytes, &rs_bytes, n, l.d_cols, l.d_dt, &out_shape,
             )?))
         }
         None => Ok(None),

@@ -54,6 +54,7 @@ pub(crate) struct WorkerRuntime {
     pub(crate) chunk_tokens: usize,
     pub(crate) max_batch_size: usize,
     pub(crate) next_stream_id: u64,
+    pub(crate) base_gpu_bytes: u64,
     pub(crate) memory_guard: MemoryGuard,
     pub(crate) vision_mode: Option<ResolvedVisionMode>,
     pub(crate) vision_idle_turns: Option<usize>,
@@ -179,9 +180,10 @@ pub(crate) fn init_runtime(
         None => HypicStore::new(planner, drift),
     };
     let telemetry = TelemetrySink::new(cfg.ssd_cache_dir.as_deref());
+    let base_gpu_bytes = backend.memory_stats().active.as_bytes();
     shared
         .gpu_active_bytes
-        .store(backend.memory_stats().active.as_bytes(), Ordering::Relaxed);
+        .store(base_gpu_bytes, Ordering::Relaxed);
     shared
         .vision_resident
         .store(model.vision_resident(), Ordering::Release);
@@ -266,6 +268,7 @@ pub(crate) fn init_runtime(
         chunk_tokens: cfg.chunk_tokens.max(512),
         max_batch_size,
         next_stream_id: 1,
+        base_gpu_bytes,
         memory_guard: cfg.memory_guard,
         vision_mode,
         vision_idle_turns,

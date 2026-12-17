@@ -773,4 +773,14 @@ DFlashStepOut oxil_metal_dflash_step(
   }
 }
 
+void oxil_metal_dflash_clear_residency_and_run(void (*fn)()) {
+  @autoreleasepool {
+    auto& rt = df_runtime();
+    std::lock_guard<std::mutex> lock(rt.mu);
+    rt.transient_res.clear();
+    rt.pinned_epoch = 0;
+    if (fn) fn();
+  }
+}
+
 }  // namespace oxil::metal

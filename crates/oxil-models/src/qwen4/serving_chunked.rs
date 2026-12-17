@@ -152,7 +152,16 @@ impl ChunkedPrefillDriver {
         let reserve_tokens = planned_tokens + max_tokens.min(BATCH_PRE_RESERVE_OUTPUT_CAP);
         let mut cache = model.new_cache_reserved(backend, kv_mode, reserve_tokens)?;
         let prefix_end = if prefix_count > 0 {
-            model.restore_exact_prefix(backend, &plan[..prefix_count], store, &mut cache)?
+            let end =
+                model.restore_exact_prefix(backend, &plan[..prefix_count], store, &mut cache)?;
+            if end > 0 {
+                cache.materialize(backend)?;
+                if store.has_ssd_tier() && ssd_hydrated_chunks > 0 {
+                    let _ = store.evict_ram_to_budget(256 * 1024 * 1024);
+                }
+                backend.clear_cache();
+            }
+            end
         } else {
             0
         };

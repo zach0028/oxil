@@ -26,7 +26,10 @@ pub use container::{
     FitqNames, FitqPartSpan, FitqSourceFile, FitqTensorKind, FitqTensorRecord,
 };
 pub use loader::FitqWeightSource;
-pub use mmap_table::{MmapFitqRowKind, MmapFitqTable, gather_sharded_fitq_rows};
+pub(crate) use mmap_table::decode_fitq_ram_rows;
+pub use mmap_table::{
+    MmapFitqRowKind, MmapFitqTable, gather_sharded_fitq_rows, gather_sharded_fitq_rows_shaped,
+};
 pub use oqh::{
     OqhConfig, OqhTensorSpec, deduce_oqh_v2_spec, dequantize_oqh_v2_dense_cpu,
     validate_no_oqh_v1_keys,

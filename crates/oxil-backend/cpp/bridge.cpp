@@ -4,9 +4,13 @@
 #include "mlx/version.h"
 
 #include <algorithm>
+#ifdef __APPLE__
+#include <Availability.h>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -98,24 +102,27 @@ bool gpu_is_available() {
                                                 ? (512ULL << 20)
                                                 : (1024ULL << 20);
       mx::set_cache_limit(cache_limit);
-      // On macOS 26+ (Darwin >= 25), Direct Metal 4 owns a single MTLResidencySet attached to
-      // MTL4CommandQueue. Leaving libmlx's wired_limit at 0 avoids a second competing 30+ GB
-      // MLX Metal 3 residency set fighting MTL4CommandQueue under tight RAM (which caused a
-      // 250 ms/step cross-queue eviction storm on 35+ GB checkpoints in `--ple-offload ram`).
-      const bool direct_m4_active = []() {
-        const char* no_m4 = std::getenv("OXIL_NO_METAL4");
+      // On macOS 15+ (Darwin >= 24) built with macOS 15+ SDK, Direct Metal (`oxil-metal`,
+      // Metal 3 or Metal 4) owns sharded `MTLResidencySet`s for static weights. Leaving libmlx's
+      // wired_limit at 0 avoids a second competing 30+ GB MLX Metal 3 residency set fighting
+      // `oxil-metal` under tight RAM (which caused a 200-500 ms/step eviction storm in v0.1.8).
+      const bool direct_metal_active = []() {
+#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
         const char* no_dir = std::getenv("OXIL_NO_DIRECT_QWEN4");
-        if ((no_m4 && no_m4[0] != '\0' && no_m4[0] != '0') ||
-            (no_dir && no_dir[0] != '\0' && no_dir[0] != '0')) {
+        if (no_dir && (std::strcmp(no_dir, "1") == 0 || std::strcmp(no_dir, "true") == 0 ||
+                       std::strcmp(no_dir, "TRUE") == 0)) {
           return false;
         }
         struct utsname u{};
         if (uname(&u) != 0) return false;
-        return std::atoi(u.release) >= 25;
+        return std::atoi(u.release) >= 24;
+#else
+        return false;
+#endif
       }();
       const char* no_wired = std::getenv("OXIL_NO_MLX_WIRED");
       const bool skip_wired =
-          direct_m4_active || (no_wired && no_wired[0] != '\0' && no_wired[0] != '0');
+          direct_metal_active || (no_wired && no_wired[0] != '\0' && no_wired[0] != '0');
       if (ws > 0 && !skip_wired) {
         mx::set_wired_limit(static_cast<std::size_t>((ws * 85ULL) / 100ULL));
       }

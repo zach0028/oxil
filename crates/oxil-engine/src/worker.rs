@@ -15,7 +15,9 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use crate::batch_scheduler::{PendingJob, run_batch_until_drained};
 use crate::media_predecode::predecode_uncached_media;
 use crate::memory::{MemoryGuard, MemoryPressureLevel, current_phys_footprint};
-use crate::reclaim::{finish_turn_housekeeping, measure_and_publish, reclaim_memory};
+use crate::reclaim::{
+    evaluate_reclaim_pressure, finish_turn_housekeeping, measure_and_publish, reclaim_memory,
+};
 use crate::runtime::{InitResult, WorkerJoinGuard, WorkerShared, init_runtime};
 use crate::single_turn::{SingleTurnResult, run_single_turn};
 use crate::types::{
@@ -328,7 +330,7 @@ fn worker_main(
             WorkerCmd::Reclaim { hard, reply } => {
                 if reply.is_closed() {
                     let (gpu, phys) = measure_and_publish(&rt);
-                    if rt.memory_guard.evaluate(gpu, phys) == MemoryPressureLevel::Ok {
+                    if evaluate_reclaim_pressure(&rt, gpu, phys, 0) == MemoryPressureLevel::Ok {
                         continue;
                     }
                 }

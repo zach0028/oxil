@@ -16,7 +16,8 @@ use crate::hot_prefill::{run_adaptive_prefill, save_hot_session};
 use crate::media_cache::{prepare_multimodal_inputs, run_multimodal_prefill};
 use crate::memory::{MemoryPressureLevel, current_phys_footprint};
 use crate::reclaim::{
-    evict_vision_if_tight_after_encode, finish_turn_housekeeping, reclaim_memory,
+    evaluate_reclaim_pressure, evict_vision_if_tight_after_encode, finish_turn_housekeeping,
+    reclaim_memory,
 };
 use crate::runtime::WorkerRuntime;
 use crate::sampler::TokenSampler;
@@ -79,7 +80,7 @@ pub(crate) fn run_single_turn(
 
     let has_req_media = !collect_message_media(&job.req.messages).is_empty();
     let (gpu_now, phys_now) = (rt.backend.memory_stats().active, current_phys_footprint());
-    let pre_level = rt.memory_guard.evaluate(gpu_now, phys_now);
+    let pre_level = evaluate_reclaim_pressure(rt, gpu_now, phys_now, 0);
     let pending = rt.reclaim_pending.swap(false, Ordering::AcqRel);
     if pending || pre_level != MemoryPressureLevel::Ok {
         let _ = reclaim_memory(rt, pre_level == MemoryPressureLevel::Hard, has_req_media, 0);

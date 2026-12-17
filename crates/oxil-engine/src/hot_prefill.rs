@@ -156,7 +156,12 @@ pub(crate) fn run_adaptive_prefill(
                 parked_side,
                 reason,
             } => {
-                if !parked_side && hot_pool.evict_for_new_slot(flat_tokens.len()) {
+                let evicted = if parked_side {
+                    hot_pool.evict_lru_for_parked_side(flat_tokens.len(), kv_mode)
+                } else {
+                    hot_pool.evict_for_new_slot(flat_tokens.len(), kv_mode)
+                };
+                if evicted {
                     backend.clear_cache();
                 }
                 (parked_side, reason, diverged_at)

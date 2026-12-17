@@ -21,7 +21,10 @@ use crate::batch_slot::{
 };
 use crate::decode_dispatch::run_decode_loop_yieldable;
 use crate::memory::{MemoryPressureLevel, est_stream_cache_bytes};
-use crate::reclaim::{finish_turn_housekeeping, measure_and_publish, reclaim_memory};
+use crate::reclaim::{
+    effective_soft_ceiling_bytes, evaluate_reclaim_pressure, finish_turn_housekeeping,
+    measure_and_publish, reclaim_memory,
+};
 use crate::runtime::WorkerRuntime;
 use crate::sampler::BatchPrunePlan;
 use crate::types::{EngineError, GenerationEvent};
@@ -276,7 +279,7 @@ fn drain_incoming_cmds(
             WorkerCmd::Reclaim { hard, reply } => {
                 if reply.is_closed() {
                     let (gpu, phys) = measure_and_publish(rt);
-                    if rt.memory_guard.evaluate(gpu, phys) == MemoryPressureLevel::Ok {
+                    if evaluate_reclaim_pressure(rt, gpu, phys, 0) == MemoryPressureLevel::Ok {
                         continue;
                     }
                 }
@@ -347,7 +350,7 @@ fn choose_prefill_tick_budget(rt: &WorkerRuntime, active_empty: bool) -> usize {
     }
     let ceiling = rt.memory_guard.ceiling().as_bytes();
     let (gpu, phys) = measure_and_publish(rt);
-    let pressure = rt.memory_guard.evaluate(gpu, phys);
+    let pressure = evaluate_reclaim_pressure(rt, gpu, phys, 0);
     if (ceiling > 0 && ceiling <= TIGHT_CEILING_BYTES) || pressure != MemoryPressureLevel::Ok {
         PREFILL_BUDGET_TIGHT
     } else {
@@ -440,7 +443,7 @@ fn can_admit_next_pending(
     if !has_active_streams {
         return true;
     }
-    let soft_limit = rt.memory_guard.soft_ceiling_bytes();
+    let soft_limit = effective_soft_ceiling_bytes(rt);
     if soft_limit == u64::MAX {
         return true;
     }

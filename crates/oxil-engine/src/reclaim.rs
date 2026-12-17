@@ -45,6 +45,53 @@ pub(crate) fn measure_and_publish(rt: &WorkerRuntime) -> (ByteBudget, ByteBudget
     (gpu, phys)
 }
 
+/// Minimum GPU working set (`32 GiB`, i.e. 48+ GB Macs) above which Soft reclamation also
+/// enforces Metal's 85% working-set residency ceiling (`40.8 GiB` on 64 GB) so wired GPU usage
+/// cannot sit in the dead zone between Metal's residency cap and `MemoryGuard`'s Soft threshold.
+const RESIDENCY_SOFT_MIN_WS_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// Minimum cache headroom preserved above post-boot resident weights so a 48 GB Mac running a
+/// 34+ GB 6-bit model never thrashes HYPIC/checkpoints on every turn when weights exceed `85% ws`.
+const RESIDENCY_MIN_CACHE_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Returns the effective Soft memory ceiling in bytes (`u64::MAX` when memory guard is disabled).
+#[must_use]
+pub(crate) fn effective_soft_ceiling_bytes(rt: &WorkerRuntime) -> u64 {
+    if rt.memory_guard.ceiling().as_bytes() == 0 {
+        return u64::MAX;
+    }
+    let guard_soft = rt.memory_guard.soft_ceiling_bytes();
+    let ws = rt.backend.recommended_working_set_bytes().as_bytes();
+    if ws >= RESIDENCY_SOFT_MIN_WS_BYTES {
+        let residency_soft = (ws / 100).saturating_mul(85);
+        let base_floor = rt
+            .base_gpu_bytes
+            .saturating_add(RESIDENCY_MIN_CACHE_HEADROOM_BYTES);
+        guard_soft.min(residency_soft.max(base_floor))
+    } else {
+        guard_soft
+    }
+}
+
+pub(crate) fn evaluate_reclaim_pressure(
+    rt: &WorkerRuntime,
+    gpu: ByteBudget,
+    phys: ByteBudget,
+    headroom_bytes: u64,
+) -> MemoryPressureLevel {
+    if rt.memory_guard.ceiling().as_bytes() == 0 {
+        return MemoryPressureLevel::Ok;
+    }
+    let base = eval_with_headroom(rt, gpu, phys, headroom_bytes);
+    if base != MemoryPressureLevel::Ok {
+        return base;
+    }
+    let eff_soft = effective_soft_ceiling_bytes(rt);
+    if gpu.as_bytes().saturating_add(headroom_bytes) > eff_soft {
+        return MemoryPressureLevel::Soft;
+    }
+    MemoryPressureLevel::Ok
+}
+
 fn eval_with_headroom(
     rt: &WorkerRuntime,
     gpu: ByteBudget,
@@ -104,7 +151,7 @@ pub(crate) fn reclaim_memory(
     let mut stats = ReclaimStats::default();
     let is_ok = |rt: &WorkerRuntime| {
         let (gpu, phys) = measure_and_publish(rt);
-        eval_with_headroom(rt, gpu, phys, headroom_bytes) == MemoryPressureLevel::Ok
+        evaluate_reclaim_pressure(rt, gpu, phys, headroom_bytes) == MemoryPressureLevel::Ok
     };
 
     // Step 0: drain completed SSD handles & flush MLX Metal cache before dropping any live cache.
@@ -201,7 +248,7 @@ pub(crate) fn guard_before_vision_load(rt: &mut WorkerRuntime) -> Result<(), Eng
         return Ok(());
     }
     let (gpu, phys) = measure_and_publish(rt);
-    if eval_with_headroom(rt, gpu, phys, VISION_TOWER_EST_BYTES) == MemoryPressureLevel::Ok {
+    if evaluate_reclaim_pressure(rt, gpu, phys, VISION_TOWER_EST_BYTES) == MemoryPressureLevel::Ok {
         return Ok(());
     }
     let stats = reclaim_memory(rt, true, false, VISION_TOWER_EST_BYTES);
@@ -224,7 +271,7 @@ pub(crate) fn evict_vision_if_tight_after_encode(rt: &mut WorkerRuntime) {
         return;
     }
     let (gpu, phys) = measure_and_publish(rt);
-    if rt.memory_guard.evaluate(gpu, phys) != MemoryPressureLevel::Ok
+    if evaluate_reclaim_pressure(rt, gpu, phys, 0) != MemoryPressureLevel::Ok
         && rt.model.evict_vision_tower(&rt.backend)
     {
         rt.vision_resident.store(false, Ordering::Release);
@@ -264,7 +311,7 @@ pub(crate) fn finish_turn_housekeeping(
 
     rt.backend.clear_cache();
     let (gpu, phys) = measure_and_publish(rt);
-    let level = rt.memory_guard.evaluate(gpu, phys);
+    let level = evaluate_reclaim_pressure(rt, gpu, phys, 0);
     let _ = rt.reclaim_pending.swap(false, Ordering::AcqRel);
     if level != MemoryPressureLevel::Ok {
         let _ = reclaim_memory(rt, level == MemoryPressureLevel::Hard, false, 0);

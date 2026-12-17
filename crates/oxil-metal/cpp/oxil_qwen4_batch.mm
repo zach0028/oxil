@@ -39,6 +39,7 @@ void oxil_metal_qwen4_clear_all_residency() {
     rt.wait_commit();
     rt.transient_res.clear();
     rt.batch_res.clear();
+    OxilContext::instance().clear_weight_residency();
   }
 }
 

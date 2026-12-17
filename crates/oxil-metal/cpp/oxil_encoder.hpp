@@ -20,7 +20,7 @@ namespace oxil::metal {
 // and Metal 4 (MTL4CommandBuffer + MTL4ArgumentTable + 256 KiB double-buffered UniformRing).
 class OxilCommandStream {
  public:
-  explicit OxilCommandStream(bool prefer_metal4 = false);
+  explicit OxilCommandStream(bool prefer_metal4 = false, bool attach_weights = true);
   ~OxilCommandStream();
 
   OxilCommandStream(const OxilCommandStream&) = delete;
@@ -88,6 +88,7 @@ class OxilCommandStream {
   void ensure_m4_resources();
 
   bool use_m4_ = false;
+  bool attach_weights_ = true;
   bool cb_open_ = false;
   bool committed_pending_ = false;
   id<MTLCommandBuffer> cb_m3_ = nil;

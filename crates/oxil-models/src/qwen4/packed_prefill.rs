@@ -16,9 +16,19 @@ use crate::qwen4::{AttentionBranch, Qwen4MoeModel};
 
 impl Qwen4MoeModel {
     /// Returns the RAM-tiered maximum packed prefill token count per GPU pass.
+    /// High-RAM Macs (`>= 96 GiB` working set: 128–512 GB Max/Ultra) allow `4,096` tokens so
+    /// 32x 128-token uncached bursts land in a single packed prefill wave.
     #[must_use]
     pub fn prefill_pack_token_cap(&self, backend: &MlxBackend) -> usize {
-        self.live_prefill_step_tokens(backend)
+        const HIGH_RAM_WS: u64 = 96 * 1024 * 1024 * 1024;
+        let base = self.live_prefill_step_tokens(backend);
+        if crate::qwen4::hypic_ops::prefill_step_tokens_override().is_none()
+            && backend.recommended_working_set_bytes().as_bytes() >= HIGH_RAM_WS
+        {
+            base.max(4_096)
+        } else {
+            base
+        }
     }
 
     /// Runs ragged packed prefill across `B` independent streams (`token_slices[b]` advances

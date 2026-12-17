@@ -143,7 +143,7 @@ void verify_dense_skinny_router(id<MTLDevice> dev) {
       for (std::uint32_t i = 0; i < N * K; ++i) wp[i] = f32_to_bf16_v(rng.next_f() * 0.05f);
       std::memset(yp, 0, y_b);
 
-      OxilCommandStream stream(false);
+      OxilCommandStream stream(false, /*attach_weights=*/false);
       stream.begin();
       QgemmParams params{M, N, K, 64u, 16u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
       encode_dense_skinny_router(
@@ -263,7 +263,7 @@ void verify_fused_hc_h2048_mma(id<MTLDevice> dev) {
     Q4HcNormP np{L, H, HC, HC, 1u, 1u, EPS, 0xFFFFFFFFu};
     Q4HcFusedP fp{L, H, HC, 1u, 1u, 1u, 0u, 0u, 0, 1u, 0u, EPS};
 
-    OxilCommandStream stream(false);
+    OxilCommandStream stream(false, /*attach_weights=*/false);
     stream.begin();
     if (L <= 2u) {
       const std::uint32_t ndg = (L == 2u) ? 16u : 4u;
@@ -434,7 +434,7 @@ void verify_moe_route_pack_256(id<MTLDevice> dev) {
       rl[t * (NE + 1u) + 241u] = f32_to_bf16_v(4.0f);
     }
     Q4MoeP mp{L, H, NI, NE, TOPK, 1u, 0u, 0u, 1u, 1u, 1u, 0u};
-    OxilCommandStream stream(false);
+    OxilCommandStream stream(false, /*attach_weights=*/false);
     stream.begin();
     stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_route_pack_256", false, 4u, 64u, 4u, 64u));
     stream.set_buffer(arena.shared_ref(o_rl, 32768ULL), 0);
@@ -540,7 +540,7 @@ void verify_qsa_select_topk_all_paths(id<MTLDevice> dev) {
     Q4QsaSelP sp{
         1u, tc.n_blk, tc.n_blk * 4u, 4u, tc.k_sel, 4u, 128u,
         64u, 64u, page_blk, k_pages, 1.0f / std::sqrt(128.0f)};
-    OxilCommandStream stream(false);
+    OxilCommandStream stream(false, /*attach_weights=*/false);
     stream.begin();
     stream.set_pipeline(get_q4_qsa_select_pso("oxil_q4_qsa_select_topk", false));
     stream.set_buffer(arena.shared_ref(o_sc, 32768ULL), 0);
@@ -656,7 +656,7 @@ void verify_multibit_moe_small_and_hc_l12(id<MTLDevice> dev) {
     sg_p[0] = f32_to_bf16_v(0.5f);
 
     Q4MoeP mp{2u, H, NI, 4u, TOPK, 0u, 0u, 0u, 1u, 1u, 1u, 0u};
-    OxilCommandStream stream(false);
+    OxilCommandStream stream(false, /*attach_weights=*/false);
     stream.begin();
     stream.set_pipeline(get_q4_moe_pso("oxil_q4_moe_gu_small", false, bits, GS, sb, GS));
     stream.set_buffer(arena.shared_ref(o_x, b_x), 0);

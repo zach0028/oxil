@@ -105,16 +105,21 @@ pub(super) fn record_drift(report: &mut HypicPrefillReport, obs: &DriftObservati
     report.drift_gdn_max = report.drift_gdn_max.max(obs.gdn_state_drift_max);
 }
 
+pub(super) fn prefill_step_tokens_override() -> Option<usize> {
+    std::env::var("OXIL_PREFILL_STEP_TOKENS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 128)
+        .map(|n| n.min(MAX_LIVE_STEP_TOKENS))
+}
+
 impl Qwen4MoeModel {
     /// Returns the active GPU prefill micro-step cap (`OXIL_PREFILL_STEP_TOKENS` override or
     /// RAM-aware default from `recommended_working_set_bytes`).
     #[must_use]
     pub(super) fn live_prefill_step_tokens(&self, backend: &MlxBackend) -> usize {
-        if let Ok(raw) = std::env::var("OXIL_PREFILL_STEP_TOKENS")
-            && let Ok(n) = raw.trim().parse::<usize>()
-            && n >= 128
-        {
-            return n.min(MAX_LIVE_STEP_TOKENS);
+        if let Some(n) = prefill_step_tokens_override() {
+            return n;
         }
         let ws = backend.recommended_working_set_bytes().as_bytes();
         let has_trellis = self.layers.iter().any(|l| l.mlp.has_trellis_experts());
@@ -322,6 +327,10 @@ impl Qwen4MoeModel {
         cache: &mut Qwen4Cache,
         entries: &[(&CachedChunkEntry, Option<usize>)],
     ) -> Result<(), ModelError> {
+        let f16_proto = self
+            .act_is_f16(backend)
+            .then(|| backend.zeros_f16(&[1]))
+            .transpose()?;
         let mut q_idx = 0usize;
         for (layer, slot) in self.layers.iter().zip(cache.layers.iter_mut()) {
             if let (AttentionBranch::Full(fa), LayerCache::Attention(attn)) =
@@ -339,6 +348,10 @@ impl Qwen4MoeModel {
                         };
                         let (k_tq, v_tq, raw_idx) =
                             sliced.stitch_to_tq4(backend, attn.offset, rope_theta)?;
+                        let raw_idx = match f16_proto.as_ref() {
+                            Some(proto) => backend.cast_like(&raw_idx, proto)?,
+                            None => raw_idx,
+                        };
                         attn.append_kv_tq4(backend, &k_tq, &v_tq)?;
                         fa.indexer().pool_raw_keys_only(backend, &raw_idx, attn)?;
                     }
@@ -368,6 +381,10 @@ impl Qwen4MoeModel {
                     continue;
                 }
 
+                let stitched_toks: usize = entries
+                    .iter()
+                    .map(|&(e, s)| e.token_len.saturating_sub(s.unwrap_or(0)))
+                    .sum();
                 let mut k_parts = Vec::with_capacity(entries.len());
                 let mut v_parts = Vec::with_capacity(entries.len());
                 let mut idx_parts = Vec::with_capacity(entries.len());
@@ -387,10 +404,47 @@ impl Qwen4MoeModel {
                 let k_cat = concat_axis(backend, &k_parts, 2)?;
                 let v_cat = concat_axis(backend, &v_parts, 2)?;
                 let idx_cat = concat_axis(backend, &idx_parts, 1)?;
-                let k_rot = fa.apply_key_rope(backend, &k_cat, attn.offset)?;
+                let (k_in, v_cat, idx_cat) = match f16_proto.as_ref() {
+                    Some(proto) => (
+                        backend.cast_like(&k_cat, proto)?,
+                        backend.cast_like(&v_cat, proto)?,
+                        backend.cast_like(&idx_cat, proto)?,
+                    ),
+                    None => (k_cat, v_cat, idx_cat),
+                };
+                let k_rot = fa.apply_key_rope(backend, &k_in, attn.offset)?;
 
                 let _ = attn.append_kv(backend, &k_rot, &v_cat)?;
                 fa.pool_raw_index_keys(backend, &idx_cat, attn)?;
+                // Pipeline-eval each restored BF16/F16 layer at >= 2K tokens or >= 4 chunks so
+                // `prefix_restore` never stacks 10 layers of transient KV/RoPE graphs simultaneously.
+                if entries.len() >= 4 || stitched_toks >= 2_048 {
+                    let mut ev = backend.eval_batch();
+                    if let Some(k) = attn.keys.as_ref() {
+                        ev.push(k);
+                    }
+                    if let Some(v) = attn.values.as_ref() {
+                        ev.push(v);
+                    }
+                    if let Some(p) = attn.pooled_index_keys.as_ref() {
+                        ev.push(p);
+                    }
+                    if let Some(b) = attn.quest_bounds.as_ref() {
+                        ev.push(b);
+                    }
+                    if let Some(t) = attn.raw_index_tail.as_ref() {
+                        ev.push(t);
+                    }
+                    ev.eval()?;
+                    drop(k_parts);
+                    drop(v_parts);
+                    drop(idx_parts);
+                    drop(k_in);
+                    drop(v_cat);
+                    drop(idx_cat);
+                    drop(k_rot);
+                    backend.clear_cache();
+                }
                 q_idx += 1;
             }
         }

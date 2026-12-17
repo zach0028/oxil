@@ -199,7 +199,7 @@ void verify_hc_fused_l16_parity(id<MTLDevice> dev) {
       const std::uint32_t m_tiles = (L + bm - 1u) / bm;
       const std::uint32_t l_pad = m_tiles * bm;
       OxilArena arena(dev, 64ULL << 10, 24ULL << 20);
-      OxilCommandStream stream(false);
+      OxilCommandStream stream(false, /*attach_weights=*/false);
       SharedBump shb;
       const std::uint64_t b_hy = std::uint64_t(L) * K * 2u, b_nm = std::uint64_t(K) * 2u;
       const std::uint64_t b_dw = std::uint64_t(PR) * (K * bits / 8u), b_ds = std::uint64_t(PR) * (K / GS) * 2u;
@@ -299,7 +299,7 @@ void verify_moe_3bucket_l16_parity(id<MTLDevice> dev) {
   struct Q4MoeP { std::uint32_t L, H, NI, E, topk, has_packed_sg, rt_f16, sh_f16, norm_topk_prob, gu_q4_fast, dn_q4_fast, pad0; };
   for (std::uint32_t bits : {4u, 8u}) {
     OxilArena arena(dev, 64ULL << 10, 16ULL << 20);
-    OxilCommandStream stream(false);
+    OxilCommandStream stream(false, /*attach_weights=*/false);
     SharedBump shb;
     const std::uint64_t b_x = std::uint64_t(L) * H * 2u;
     const std::uint64_t b_gur = std::uint64_t(E) * 2u * NI * (H * bits / 8u), b_gurs = std::uint64_t(E) * 2u * NI * (H / GS) * 2u;
@@ -472,7 +472,7 @@ void verify_gdn_specialized_and_parallel_prep(id<MTLDevice> dev) {
   for (const auto& c : cases) {
     const std::uint32_t L = static_cast<std::uint32_t>(c.parents.size());
     OxilArena arena(dev, 64ULL << 10, 8ULL << 20);
-    OxilCommandStream stream(false);
+    OxilCommandStream stream(false, /*attach_weights=*/false);
     SharedBump shb;
     const std::uint64_t b_q = std::uint64_t(L) * HK * D * 2u, b_v = std::uint64_t(L) * HV * D * 2u;
     const std::uint64_t b_g = std::uint64_t(L) * HV * 4u, b_b = std::uint64_t(L) * HV * 2u;
@@ -557,7 +557,7 @@ void verify_qsa_score_blocks_l16_and_select_stress(id<MTLDevice> dev) {
   constexpr std::uint32_t N_BLK = 21u, H_IDX = 4u, D_IDX = 128u;
   for (std::uint32_t L : {12u, 16u}) {
     OxilArena arena(dev, 64ULL << 10, 4ULL << 20);
-    OxilCommandStream stream(false);
+    OxilCommandStream stream(false, /*attach_weights=*/false);
     SharedBump shb;
     const std::uint64_t b_q = std::uint64_t(H_IDX) * L * D_IDX * 2u, b_k = std::uint64_t(N_BLK) * D_IDX * 2u;
     const std::uint64_t b_s = std::uint64_t(L) * N_BLK * 4u;
@@ -600,7 +600,7 @@ void verify_qsa_score_blocks_l16_and_select_stress(id<MTLDevice> dev) {
   }
   constexpr std::uint32_t N_RADIX = 3072u, K_SEL = 256u;
   OxilArena arena(dev, 64ULL << 10, 4ULL << 20);
-  OxilCommandStream stream(false);
+  OxilCommandStream stream(false, /*attach_weights=*/false);
   SharedBump shb;
   const auto o_sc = shb.alloc(N_RADIX * 4u), o_id = shb.alloc(K_SEL * 4u);
   auto* sc = static_cast<float*>(arena.shared_ptr(o_sc));
@@ -628,7 +628,7 @@ void verify_qgemm_uint4_unroll_and_dense_l16(id<MTLDevice> dev) {
   struct QCase { std::uint32_t m, n, k, gs; };
   for (const auto& qc : std::vector<QCase>{{8u,2048u,2048u,64u},{12u,2048u,256u,32u},{16u,2048u,256u,128u},{24u,2048u,256u,64u},{32u,2048u,256u,64u},{32u,256u,64u,64u}}) {
     OxilArena arena(dev, 8ULL << 20, 8ULL << 20);
-    OxilCommandStream stream(false);
+    OxilCommandStream stream(false, /*attach_weights=*/false);
     SharedBump shb;
     const std::uint64_t bx = std::uint64_t(qc.m) * qc.k * 2u, bw = std::uint64_t(qc.n) * (qc.k / 2u);
     const std::uint64_t bs = std::uint64_t(qc.n) * (qc.k / qc.gs) * 2u, by = std::uint64_t(qc.m) * qc.n * 2u;
@@ -678,7 +678,7 @@ void verify_qgemm_uint4_unroll_and_dense_l16(id<MTLDevice> dev) {
     for (std::uint32_t n : {257u, 2048u}) {
       constexpr std::uint32_t K = 256u;
       OxilArena arena(dev, 4ULL << 20, 4ULL << 20);
-      OxilCommandStream stream(false);
+      OxilCommandStream stream(false, /*attach_weights=*/false);
       SharedBump shb;
       const std::uint64_t bx = std::uint64_t(m) * K * 2u, bw = std::uint64_t(n) * K * 2u, by = std::uint64_t(m) * n * 2u;
       const auto ox = shb.alloc(bx), ow = shb.alloc(bw), oy = shb.alloc(by);
