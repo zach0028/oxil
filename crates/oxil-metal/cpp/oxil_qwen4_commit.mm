@@ -45,11 +45,12 @@ struct Q4KvCompactParams {
   std::uint32_t NKV;
   std::uint32_t D;
   std::uint32_t kv_cap;
-  std::uint32_t src0;
-  std::uint32_t dst0;
-  std::uint32_t alt_keep;
+  std::uint32_t past_len;
+  std::uint32_t keep;
   std::uint32_t kv_is_tq4;
-  std::uint32_t pad;
+  std::uint32_t pad0;
+  std::uint32_t pad1;
+  std::uint32_t commit_idx[16];
 };
 
 struct Q4GatherTapsParams {
@@ -299,8 +300,6 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
     const Qwen4PlanDesc& plan,
     rust::Slice<const Qwen4LayerCacheDesc> caches,
     rust::Slice<const std::uint32_t> commit_indices,
-    std::uint32_t trunk_len,
-    std::uint32_t fork_idx,
     std::uint64_t expected_snap_gen,
     std::uint64_t taps_out_buf,
     std::uint64_t taps_out_off,
@@ -322,22 +321,23 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
       throw std::runtime_error(
           "oxil_metal_qwen4_commit_step called with stale or missing forward snapshot generation");
     }
-    if (trunk_len == 0u || trunk_len > rt.snap.L || (trunk_len < rt.snap.L && fork_idx >= trunk_len)) {
-      throw std::invalid_argument("oxil_metal_qwen4_commit_step invalid tree fork geometry");
-    }
+    bool needs_compact = false;
     for (std::uint32_t i = 0; i < keep; ++i) {
-      if (commit_indices[i] >= rt.snap.L) {
-        throw std::invalid_argument("oxil_metal_qwen4_commit_step commit_index >= snapshot L");
+      const std::uint32_t idx = commit_indices[i];
+      if (idx >= rt.snap.L ||
+          (i == 0u && idx != 0u) ||
+          (i > 0u && (idx <= commit_indices[i - 1u] ||
+                      rt.snap.parents[idx] != static_cast<std::int8_t>(commit_indices[i - 1u])))) {
+        throw std::invalid_argument("oxil_metal_qwen4_commit_step invalid or non-path commit_indices");
       }
+      if (idx != i) needs_compact = true;
     }
     // Consume the snapshot generation up front so double-commit or partial failure cannot reuse it.
-    rt.wait_commit();
     rt.snap.gen = 0ULL;
     rt.ensure_plan_pinned(plan);
 
     const bool f16 = rt.snap.act_is_f16;
-    const bool used_alt = (trunk_len < rt.snap.L) && (keep > fork_idx + 1u)
-        && (commit_indices[fork_idx + 1u] == trunk_len);
+    const bool used_alt = needs_compact;
 
     const auto& ctx = OxilContext::instance();
     const bool use_m4 = prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set
@@ -394,11 +394,10 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
       } else {
         const auto& qa = ly.qsa;
         if (used_alt) {
-          const std::uint32_t alt_keep = keep - (fork_idx + 1u);
           Q4KvCompactParams cp{
-              qa.num_kv_heads, qa.head_dim, lc.kv_cap,
-              lc.kv_offset + trunk_len, lc.kv_offset + fork_idx + 1u, alt_keep,
-              lc.kv_is_tq4 ? 1u : 0u, 0u};
+              qa.num_kv_heads, qa.head_dim, lc.kv_cap, lc.kv_offset, keep,
+              lc.kv_is_tq4 ? 1u : 0u, 0u, 0u, {}};
+          for (std::uint32_t i = 0u; i < keep; ++i) cp.commit_idx[i] = commit_indices[i];
           stream.set_pipeline(get_q4_qsa_prep_pso("oxil_q4_qsa_compact_alt", f16));
           stream.set_buffer(BufRef{lc.k_main_buf, lc.k_main_off, 0}, 0);
           stream.set_buffer(BufRef{lc.kv_is_tq4 ? lc.k_sc_buf : lc.k_main_buf, lc.kv_is_tq4 ? lc.k_sc_off : lc.k_main_off, 0}, 1);

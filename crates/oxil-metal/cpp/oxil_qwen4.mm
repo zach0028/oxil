@@ -172,12 +172,81 @@ void oxil_metal_qwen4_warmup_sparse(bool act_is_f16) {
   }
 }
 
+Qwen4TreeMeta build_qwen4_tree_meta(rust::Slice<const std::int8_t> parents) {
+  const std::uint32_t L = static_cast<std::uint32_t>(parents.size());
+  if (L == 0u || L > 16u || parents[0] != -1) {
+    throw std::invalid_argument("oxil_metal_qwen4_forward_step invalid tree parent root");
+  }
+  Qwen4TreeMeta m{};
+  m.L = L;
+  std::uint8_t depth[16] = {};
+  std::uint16_t mask[16] = {};
+  std::uint8_t load_s[16], save_s[16], rem_ch[16] = {};
+  std::int8_t slot_of[16];
+  bool slot_busy[4] = {};
+  std::fill(std::begin(load_s), std::end(load_s), std::uint8_t{0xFFu});
+  std::fill(std::begin(save_s), std::end(save_s), std::uint8_t{0xFFu});
+  std::fill(std::begin(slot_of), std::end(slot_of), std::int8_t{-1});
+
+  mask[0] = 1u;
+  for (std::uint32_t i = 1u; i < L; ++i) {
+    const std::int8_t p = parents[i];
+    if (p < 0 || static_cast<std::uint32_t>(p) >= i) {
+      throw std::invalid_argument("oxil_metal_qwen4_forward_step parent must satisfy 0 <= p < i");
+    }
+    const std::uint32_t pu = static_cast<std::uint32_t>(p);
+    if (pu != i - 1u) m.is_tree = true;
+    depth[i] = static_cast<std::uint8_t>(depth[pu] + 1u);
+    mask[i] = static_cast<std::uint16_t>(mask[pu] | (1u << i));
+    ++rem_ch[pu];
+  }
+  for (std::uint32_t i = 0u; i < L; ++i) {
+    if (i > 0u) {
+      const std::uint32_t pu = static_cast<std::uint32_t>(parents[i]);
+      if (pu != i - 1u) {
+        if (slot_of[pu] < 0) {
+          throw std::invalid_argument("oxil_metal_qwen4_forward_step missing fork slot for parent");
+        }
+        load_s[i] = static_cast<std::uint8_t>(slot_of[pu]);
+      }
+      --rem_ch[pu];
+      if (rem_ch[pu] == 0u && slot_of[pu] >= 0) {
+        slot_busy[slot_of[pu]] = false;
+        slot_of[pu] = -1;
+      }
+    }
+    const bool need_save = (rem_ch[i] >= 2u) ||
+        (rem_ch[i] == 1u && (i + 1u >= L || static_cast<std::uint32_t>(parents[i + 1u]) != i));
+    if (need_save) {
+      int chosen = -1;
+      for (int s = 0; s < 4; ++s) {
+        if (!slot_busy[s]) { chosen = s; break; }
+      }
+      if (chosen < 0) {
+        throw std::invalid_argument("oxil_metal_qwen4_forward_step tree exceeds 4 live fork slots");
+      }
+      slot_busy[chosen] = true;
+      slot_of[i] = static_cast<std::int8_t>(chosen);
+      save_s[i] = static_cast<std::uint8_t>(chosen);
+    }
+  }
+  for (std::uint32_t i = 0u; i < 16u; ++i) {
+    const std::uint32_t pv = (i < L) ? static_cast<std::uint8_t>(parents[i]) : 0xFFu;
+    const std::uint32_t sh = (i & 3u) * 8u;
+    m.parent_packed[i >> 2u] |= pv << sh;
+    m.depth_packed[i >> 2u] |= static_cast<std::uint32_t>(depth[i]) << sh;
+    m.load_packed[i >> 2u] |= static_cast<std::uint32_t>(load_s[i]) << sh;
+    m.save_packed[i >> 2u] |= static_cast<std::uint32_t>(save_s[i]) << sh;
+    m.mask_packed[i >> 1u] |= static_cast<std::uint32_t>(mask[i]) << ((i & 1u) * 16u);
+  }
+  return m;
+}
+
 Qwen4StepOut oxil_metal_qwen4_forward_step(
     const Qwen4PlanDesc& plan,
     rust::Slice<const Qwen4LayerCacheDesc> caches,
     rust::Slice<const std::uint32_t> tok_ids,
-    std::uint32_t trunk_len,
-    std::uint32_t fork_idx,
+    rust::Slice<const std::int8_t> parents,
     std::uint64_t ple_emb_buf,
     std::uint64_t ple_emb_off,
     bool ple_emb_is_f16,
@@ -194,11 +263,14 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
   const std::uint32_t n_layers = static_cast<std::uint32_t>(plan.layers.size());
   const std::uint32_t L = static_cast<std::uint32_t>(tok_ids.size());
   if (n_layers == 0 || caches.size() != n_layers || L == 0 || L > 16u ||
-      trunk_len == 0 || trunk_len > L || (trunk_len < L && fork_idx >= trunk_len) ||
-      (in_place_commit && trunk_len < L) ||
+      parents.size() != L ||
       plan.hc_count == 0 || plan.hc_count > 8u ||
       plan.final_hc.hc_lowrank + plan.hc_count > 1024u) {
     throw std::invalid_argument("oxil_metal_qwen4_forward_step invalid layer/batch/tree dimensions");
+  }
+  const Qwen4TreeMeta tree = build_qwen4_tree_meta(parents);
+  if (in_place_commit && tree.is_tree) {
+    throw std::invalid_argument("oxil_metal_qwen4_forward_step in_place_commit requires linear chain");
   }
 
   @autoreleasepool {
@@ -259,8 +331,11 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
         throw std::invalid_argument("oxil_metal_qwen4_forward_step HC lowrank exceeds 1024");
       }
       if (ly.ple.present) {
-        if (ly.ple.state_len > 16u) {
-          throw std::invalid_argument("oxil_metal_qwen4_forward_step PLE state_len > 16");
+        if (ly.ple.state_len > 16u ||
+            (ly.ple.kernel_size > 0u &&
+             static_cast<std::uint64_t>(ly.ple.kernel_size - 1u) * ly.ple.dilation !=
+                 ly.ple.state_len)) {
+          throw std::invalid_argument("oxil_metal_qwen4_forward_step invalid PLE conv geometry");
         }
         scan_parts(ly.ple.kv_proj);
         if (!ly.ple.kv_proj.empty()) {
@@ -284,6 +359,9 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
             ly.qsa.head_dim == 0u || ly.qsa.head_dim > 256u || ly.qsa.block_topk == 0u ||
             ly.qsa.block_topk > 512u || lc.quest_page_topk > 1024u || lc.raw_tail_len >= 4u ||
             lc.kv_offset + L > lc.kv_cap ||
+            (lc.quest_page_topk > 0u && lc.quest_buf != 0ULL && lc.quest_page_blocks == 0u) ||
+            static_cast<std::uint64_t>(lc.pooled_blocks) * ly.qsa.compress_ratio + lc.raw_tail_len !=
+                lc.kv_offset ||
             (lc.kv_is_tq4 && (ly.qsa.head_dim != 256u || ly.qsa.num_heads != ly.qsa.num_kv_heads * 8u))) {
           throw std::invalid_argument("oxil_metal_qwen4_forward_step QSA/Quest bounds exceeded");
         }
@@ -410,6 +488,9 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
 
     rt.snap.gen = 0ULL;
     rt.snap.L = L;
+    for (std::uint32_t i = 0; i < 16u; ++i) {
+      rt.snap.parents[i] = (i < L) ? parents[i] : std::int8_t{-1};
+    }
     rt.snap.total_taps = total_taps;
     rt.snap.H = H;
     rt.snap.act_is_f16 = f16;
@@ -522,7 +603,7 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
         if (has_pending) cap_done = true;
         encode_q4_ple_block(
             *cur_s, arena, plan, ly, lc, sc, cur_hyper, alt_hyper, has_pending,
-            L, trunk_len, fork_idx, ple_emb_buf, ple_emb_off, ple_emb_is_f16,
+            tree, ple_emb_buf, ple_emb_off, ple_emb_is_f16,
             prev_cap, in_place_commit);
         oxil_stage_prof_mark(*cur_s, kProfPle);
       }
@@ -538,10 +619,10 @@ Qwen4StepOut oxil_metal_qwen4_forward_step(
 
       if (!ly.is_full_attn) {
         encode_q4_gdn_branch(
-            *cur_s, arena, plan, ly, lc, rt.snap.gdn[li], sc, L, trunk_len, fork_idx, in_place_commit);
+            *cur_s, arena, plan, ly, lc, rt.snap.gdn[li], sc, tree, in_place_commit);
       } else {
         encode_q4_qsa_branch(
-            *cur_s, arena, plan, ly, lc, rt.snap.qsa_raw_k_idx[li], sc, L, trunk_len, fork_idx, in_place_commit);
+            *cur_s, arena, plan, ly, lc, rt.snap.qsa_raw_k_idx[li], sc, tree, in_place_commit);
       }
 
       encode_q4_hc_block(

@@ -183,12 +183,12 @@ impl Qwen4MoeModel {
             None => (&[][..], DFlashTapMode::PostNextHcMix, 0usize),
         };
         let toks8 = [TokenId(1); 8];
+        let lin8 = [-1i8, 0, 1, 2, 3, 4, 5, 6];
         let mut direct_taps = None;
         if let Some(out) = self.try_forward_verify_direct(
             backend,
             &toks8,
-            8,
-            0,
+            &lin8,
             &mut dc,
             tap_layers,
             tap_mode,
@@ -206,7 +206,7 @@ impl Qwen4MoeModel {
         }
         // Second L=8 call exercises greedy tile-argmax + `pooled_blocks > 0` QSA path.
         if let Some(out) = self.try_forward_verify_direct(
-            backend, &toks8, 8, 0, &mut dc, tap_layers, tap_mode, false, false,
+            backend, &toks8, &lin8, &mut dc, tap_layers, tap_mode, false, false,
         )? {
             let _ =
                 self.commit_verify_direct(backend, &mut dc, &out.state, &[0, 1], tap_w, false)?;

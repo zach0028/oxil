@@ -24,13 +24,12 @@ struct Qwen4LayerCacheDesc;
 struct Qwen4StepOut;
 struct Qwen4CommitOut;
 
-// Direct 2-CB Early-Kick Qwen4-35B-A3B decode/verify executor (`1 <= L <= 16`, linear or 2-branch tree).
+// Direct 2-CB Early-Kick Qwen4-35B-A3B decode/verify executor (`1 <= L <= 16`, linear or arbitrary tree).
 Qwen4StepOut oxil_metal_qwen4_forward_step(
     const Qwen4PlanDesc& plan,
     rust::Slice<const Qwen4LayerCacheDesc> caches,
     rust::Slice<const std::uint32_t> tok_ids,
-    std::uint32_t trunk_len,
-    std::uint32_t fork_idx,
+    rust::Slice<const std::int8_t> parents,
     std::uint64_t ple_emb_buf,
     std::uint64_t ple_emb_off,
     bool ple_emb_is_f16,
@@ -52,8 +51,6 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
     const Qwen4PlanDesc& plan,
     rust::Slice<const Qwen4LayerCacheDesc> caches,
     rust::Slice<const std::uint32_t> commit_indices,
-    std::uint32_t trunk_len,
-    std::uint32_t fork_idx,
     std::uint64_t expected_snap_gen,
     std::uint64_t taps_out_buf,
     std::uint64_t taps_out_off,
@@ -74,6 +71,16 @@ void oxil_metal_verify_v018_kernels();
 
 #ifdef __OBJC__
 
+struct Qwen4TreeMeta {
+  std::uint32_t L = 0;
+  bool is_tree = false;
+  std::uint32_t parent_packed[4] = {};
+  std::uint32_t depth_packed[4] = {};
+  std::uint32_t load_packed[4] = {};
+  std::uint32_t save_packed[4] = {};
+  std::uint32_t mask_packed[8] = {};
+};
+
 struct Qwen4GdnSnapRef {
   BufRef k;
   BufRef v;
@@ -89,6 +96,7 @@ struct Qwen4LastStepSnap {
   std::uint32_t H = 0;
   bool act_is_f16 = false;
   bool has_ple = false;
+  std::int8_t parents[16] = {};
   BufRef ple_normed{};
   BufRef taps_out{};
   BufRef taps_kept{};
@@ -284,9 +292,7 @@ void encode_q4_ple_block(
     BufRef& cur_hyper,
     BufRef& alt_hyper,
     bool& has_pending,
-    std::uint32_t L,
-    std::uint32_t trunk_len,
-    std::uint32_t fork_idx,
+    const Qwen4TreeMeta& tree,
     std::uint64_t ple_emb_buf,
     std::uint64_t ple_emb_off,
     bool ple_emb_is_f16,
@@ -301,9 +307,7 @@ void encode_q4_gdn_branch(
     const Qwen4LayerCacheDesc& lc,
     const Qwen4GdnSnapRef& gs,
     const Qwen4ScratchRefs& sc,
-    std::uint32_t L,
-    std::uint32_t trunk_len,
-    std::uint32_t fork_idx,
+    const Qwen4TreeMeta& tree,
     bool in_place_commit);
 
 void encode_q4_qsa_branch(
@@ -314,9 +318,7 @@ void encode_q4_qsa_branch(
     const Qwen4LayerCacheDesc& lc,
     const BufRef& raw_k_idx,
     const Qwen4ScratchRefs& sc,
-    std::uint32_t L,
-    std::uint32_t trunk_len,
-    std::uint32_t fork_idx,
+    const Qwen4TreeMeta& tree,
     bool in_place_commit);
 
 void encode_q4_moe_block(

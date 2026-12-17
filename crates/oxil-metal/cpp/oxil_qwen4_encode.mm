@@ -69,14 +69,14 @@ struct Q4PleParams {
   std::uint32_t state_len;
   std::uint32_t kernel_size;
   std::uint32_t dilation;
-  std::uint32_t trunk_len;
-  std::uint32_t fork_idx;
   float eps;
   float inv_sqrt_h;
   std::uint32_t nk_groups;
   std::uint32_t nq_groups;
   std::uint32_t nc_groups;
   std::uint32_t pad;
+  std::uint32_t parent_packed[4];
+  std::uint32_t depth_packed[4];
 };
 
 struct Q4CopySliceParams {
@@ -552,14 +552,13 @@ void encode_q4_ple_block(
     BufRef& cur_hyper,
     BufRef& alt_hyper,
     bool& has_pending,
-    std::uint32_t L,
-    std::uint32_t trunk_len,
-    std::uint32_t fork_idx,
+    const Qwen4TreeMeta& tree,
     std::uint64_t ple_emb_buf,
     std::uint64_t ple_emb_off,
     bool ple_emb_is_f16,
     std::uint32_t capture_slot,
     bool in_place_commit) {
+  const std::uint32_t L = tree.L;
   const std::uint32_t H = plan.hidden_size;
   const std::uint32_t HC = plan.hc_count;
   const bool f16 = plan.act_is_f16;
@@ -583,8 +582,10 @@ void encode_q4_ple_block(
   stream.barrier();
   Q4PleParams pp{
       L, H, HC, ly.ple.state_len, ly.ple.kernel_size, ly.ple.dilation,
-      trunk_len, fork_idx, plan.rms_norm_eps, 1.0f / std::sqrt(static_cast<float>(H)),
-      ly.ple.norm_key_groups, ly.ple.norm_query_groups, ly.ple.norm_conv_groups, 0u};
+      plan.rms_norm_eps, 1.0f / std::sqrt(static_cast<float>(H)),
+      ly.ple.norm_key_groups, ly.ple.norm_query_groups, ly.ple.norm_conv_groups, 0u,
+      {tree.parent_packed[0], tree.parent_packed[1], tree.parent_packed[2], tree.parent_packed[3]},
+      {tree.depth_packed[0], tree.depth_packed[1], tree.depth_packed[2], tree.depth_packed[3]}};
   stream.set_pipeline(get_q4_hc_pso("oxil_q4_ple_gate_norm", f16));
   stream.set_buffer(sc.ple_kv, 0);
   stream.set_buffer(cur_hyper, 1);

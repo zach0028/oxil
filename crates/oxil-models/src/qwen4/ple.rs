@@ -419,29 +419,80 @@ impl PleLayer {
         out
     }
 
-    /// Looks up PLE n-gram embeddings for direct Metal execution WITHOUT mutating
-    /// `cache.ple_token_history` (compatible with both `--ple-offload mmap` and `ram`).
+    /// Looks up PLE n-gram embeddings for direct Metal execution along any arbitrary tree
+    /// (`parents[0] == -1`, `0 <= parents[i] < i`) WITHOUT mutating `cache.ple_token_history`.
     pub(super) fn lookup_embeddings_for_direct(
         &self,
         backend: &MlxBackend,
         tokens: &[TokenId],
-        trunk_len: usize,
-        fork_idx: usize,
+        parents: &[i8],
         cache: &GdnLayerCache,
     ) -> Result<Tensor, ModelError> {
-        let mut tmp_cache = GdnLayerCache {
-            conv_state: None,
-            recurrent_state: None,
-            ple_conv_state: None,
-            ple_token_history: cache.ple_token_history.clone(),
-        };
-        let ngram_ids = if trunk_len < tokens.len() {
-            self.compute_ngram_ids_tree(tokens, trunk_len, fork_idx, &mut tmp_cache)
-        } else {
-            self.compute_ngram_ids(tokens, &mut tmp_cache)
-        };
+        let ngram_ids = self.compute_ngram_ids_arbitrary_tree(tokens, parents, cache);
         self.backing
             .lookup(backend, &ngram_ids, tokens.len(), self.ple_embed_dim)
+    }
+
+    fn compute_ngram_ids_arbitrary_tree(
+        &self,
+        tokens: &[TokenId],
+        parents: &[i8],
+        cache: &GdnLayerCache,
+    ) -> Vec<usize> {
+        let context_len = self.ngram_size - 1;
+        let history_prefix: Vec<i64> = if cache.ple_token_history.len() == context_len {
+            cache.ple_token_history.clone()
+        } else {
+            vec![self.eos_token_id; context_len]
+        };
+        let total_heads = context_len * self.heads_per_ngram;
+        let mut out = Vec::with_capacity(tokens.len() * total_heads);
+        let mut shifted = vec![self.eos_token_id; self.ngram_size];
+
+        for (i, tok) in tokens.iter().enumerate() {
+            shifted[0] = i64::from(tok.0);
+            let mut cur = parents
+                .get(i)
+                .map_or_else(|| isize::try_from(i).unwrap_or(0) - 1, |&p| isize::from(p));
+            let mut hist_rem = context_len;
+            let mut hit_eos = false;
+            for slot in shifted.iter_mut().skip(1) {
+                if hit_eos {
+                    *slot = self.eos_token_id;
+                } else if cur >= 0 {
+                    let cu = usize::try_from(cur).unwrap_or(0);
+                    let anc_tok = i64::from(tokens[cu].0);
+                    cur = parents.get(cu).map_or_else(|| cur - 1, |&p| isize::from(p));
+                    if anc_tok == self.eos_token_id {
+                        hit_eos = true;
+                    }
+                    *slot = anc_tok;
+                } else if hist_rem > 0 {
+                    hist_rem -= 1;
+                    let hist_tok = history_prefix[hist_rem];
+                    if hist_tok == self.eos_token_id {
+                        hit_eos = true;
+                    }
+                    *slot = hist_tok;
+                } else {
+                    hit_eos = true;
+                    *slot = self.eos_token_id;
+                }
+            }
+            for ngram in 2..=self.ngram_size {
+                let mut mixed = shifted[0].wrapping_mul(self.layer_multipliers[0]);
+                for p in 1..ngram {
+                    mixed ^= shifted[p].wrapping_mul(self.layer_multipliers[p]);
+                }
+                let head_start = (ngram - 2) * self.heads_per_ngram;
+                for h_idx in head_start..(head_start + self.heads_per_ngram) {
+                    let vocab = self.head_vocab_sizes[h_idx];
+                    let id = mixed.rem_euclid(vocab) + self.head_offsets[h_idx];
+                    out.push(usize::try_from(id).unwrap_or(0));
+                }
+            }
+        }
+        out
     }
 
     /// Commits `commit_indices` into `cache.ple_token_history` after direct Metal execution.

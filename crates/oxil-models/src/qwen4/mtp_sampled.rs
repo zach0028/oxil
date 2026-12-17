@@ -69,6 +69,7 @@ impl SplitMixRng {
 }
 
 /// Sparse filtered probability distribution (`(token_id, prob)` sorted descending by prob).
+#[derive(Debug, Clone)]
 pub(super) struct SparseDist {
     entries: Vec<(u32, f64)>,
 }
@@ -81,6 +82,31 @@ impl SparseDist {
             .map(|(&id, &p)| (id, f64::from(p.max(0.0))))
             .collect();
         Self { entries }
+    }
+
+    /// Builds an exact `f64`-normalized [`SparseDist`] from `(ids, weights)`, dropping non-positive
+    /// or non-finite weights and summing duplicate token IDs so `prob()` and `sample()` match 1:1.
+    pub(super) fn from_f64_pairs(ids: &[u32], weights: &[f64]) -> Option<Self> {
+        let mut entries: Vec<(u32, f64)> = Vec::with_capacity(ids.len().min(weights.len()));
+        let mut total = 0.0_f64;
+        for (&id, &w) in ids.iter().zip(weights.iter()) {
+            if !w.is_finite() || w <= 0.0 {
+                continue;
+            }
+            total += w;
+            if let Some(existing) = entries.iter_mut().find(|(eid, _)| *eid == id) {
+                existing.1 += w;
+            } else {
+                entries.push((id, w));
+            }
+        }
+        if !total.is_finite() || total <= 1e-15 || entries.is_empty() {
+            return None;
+        }
+        for (_, p) in &mut entries {
+            *p /= total;
+        }
+        Some(Self { entries })
     }
 
     fn from_candidates(mut kept: Vec<(u32, f32)>, cfg: MtpSampleConfig) -> Self {
@@ -208,6 +234,87 @@ impl SparseDist {
             .collect())
     }
 
+    /// Arbitrary-tree variant of [`Self::from_tensor_rows_penalized`] where row `u`'s
+    /// `presence_penalty` depends ONLY on `base_seen` plus `u`'s own tree ancestors (`v != 0` on
+    /// path `0 -> ... -> u`), never leaking tokens across unrelated sibling branches.
+    pub(super) fn from_tensor_rows_tree_penalized(
+        backend: &MlxBackend,
+        logits: &Tensor,
+        tokens: &[TokenId],
+        parents: &[i8],
+        cfg: MtpSampleConfig,
+        base_seen: Option<&HashSet<u32>>,
+    ) -> Result<Vec<Self>, ModelError> {
+        let n = tokens.len();
+        let penalty = if cfg.has_presence_penalty() {
+            cfg.presence_penalty
+        } else {
+            0.0
+        };
+        if penalty == 0.0 || (base_seen.map_or(0, HashSet::len) == 0 && n <= 1) {
+            return Self::from_tensor_rows_penalized(backend, logits, n, cfg, None, &[]);
+        }
+        let mut row_ancestors: Vec<Vec<TokenId>> = Vec::with_capacity(n);
+        let mut max_depth = 0usize;
+        for u in 0..n {
+            let mut anc = Vec::new();
+            let mut cur = u;
+            while cur > 0 {
+                anc.push(tokens[cur]);
+                let p = parents.get(cur).copied().unwrap_or(0);
+                let Ok(pu) = usize::try_from(p) else {
+                    break;
+                };
+                if pu >= cur {
+                    break;
+                }
+                cur = pu;
+            }
+            max_depth = max_depth.max(anc.len());
+            row_ancestors.push(anc);
+        }
+        let max_seen_len = base_seen.map_or(0, HashSet::len) + max_depth;
+        let eff_top_k = if cfg.is_greedy() { 1 } else { cfg.top_k };
+        if penalty > 0.0 && eff_top_k > 0 {
+            let padded = eff_top_k.saturating_add(max_seen_len);
+            if padded <= 4096 {
+                let cutoff = if cfg.is_greedy() {
+                    penalty + 1e-3
+                } else {
+                    14.0 * cfg.temperature.max(1e-5) + penalty
+                };
+                let pruned = backend.logits_tail_pruned(logits, cutoff, padded)?;
+                if pruned.len() == n && pruned.iter().all(|r| !r.is_empty()) {
+                    return Ok(pruned
+                        .into_iter()
+                        .zip(row_ancestors.iter())
+                        .map(|(mut row, extra)| {
+                            for (id, v) in &mut row {
+                                if token_seen(*id, base_seen, extra) {
+                                    *v -= penalty;
+                                }
+                            }
+                            Self::from_candidates(row, cfg)
+                        })
+                        .collect());
+                }
+            }
+        }
+        let flat = logits.to_vec_f32()?;
+        let vocab = flat.len() / n.max(1);
+        Ok((0..n)
+            .map(|r| {
+                Self::from_logits_penalized(
+                    &flat[r * vocab..(r + 1) * vocab],
+                    cfg,
+                    penalty,
+                    base_seen,
+                    &row_ancestors[r],
+                )
+            })
+            .collect())
+    }
+
     fn from_logits(logits: &[f32], cfg: MtpSampleConfig) -> Self {
         Self::from_logits_penalized(logits, cfg, 0.0, None, &[])
     }
@@ -304,6 +411,47 @@ impl SparseDist {
             }
         }
         residuals.first().map_or(0, |&(id, _)| id)
+    }
+
+    /// Returns the normalized residual distribution `normalize(max(0, self - draft))`, or `None`
+    /// when `self` has zero residual mass outside `draft` (exact multi-draft Leviathan update).
+    pub(super) fn residual_against(&self, draft: &Self) -> Option<Self> {
+        let mut entries = Vec::with_capacity(self.entries.len());
+        let mut total = 0.0_f64;
+        for &(id, p_t) in &self.entries {
+            let diff = (p_t - draft.prob(id)).max(0.0);
+            if diff > 0.0 {
+                total += diff;
+                entries.push((id, diff));
+            }
+        }
+        if total <= 1e-15 {
+            return None;
+        }
+        for (_, w) in &mut entries {
+            *w /= total;
+        }
+        Some(Self { entries })
+    }
+
+    /// Returns `normalize(p(v) * 1_{v != excluded_id})`, or `None` when `excluded_id` carries all
+    /// probability mass (exact multi-draft update after rejecting a deterministic point-mass draft).
+    pub(super) fn excluding_token(&self, excluded_id: u32) -> Option<Self> {
+        let mut entries = Vec::with_capacity(self.entries.len());
+        let mut total = 0.0_f64;
+        for &(id, p) in &self.entries {
+            if id != excluded_id && p > 0.0 {
+                total += p;
+                entries.push((id, p));
+            }
+        }
+        if total <= 1e-15 {
+            return None;
+        }
+        for (_, w) in &mut entries {
+            *w /= total;
+        }
+        Some(Self { entries })
     }
 
     /// Samples from `normalize(p(v) * 1_{v != excluded_id})` with zero heap allocation for exact

@@ -83,7 +83,7 @@ impl AdaptivePolicy {
             stochastic,
             mtp_ema_al,
             DEFAULT_STEP_TIME_RATIO,
-            (1.10, 2.30),
+            (1.10, 3.00),
         )
     }
 

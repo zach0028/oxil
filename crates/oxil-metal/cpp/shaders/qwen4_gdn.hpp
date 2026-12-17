@@ -15,15 +15,22 @@ struct Q4GdnParams {
   uint HK;
   uint HV;
   uint D;
-  uint trunk_len;
-  uint fork_idx;
+  uint is_tree;
   uint has_state;
   uint use_sigmoid_gate;
   float eps;
   uint a_log_dtype; // 0 = BF16, 1 = F16, 2 = F32
-  uint write_state; // 1 = commit in-place (write next_conv / state_out), 0 = skip dead writes!
+  uint write_state; // 1 = commit in-place (linear only), 0 = skip dead writes!
   uint pad0;
+  uint pad1;
+  uint parent_packed[4];
+  uint load_packed[4];
+  uint save_packed[4];
 };
+
+inline int gdn_parent_of(constant Q4GdnParams& p, uint step) {
+  return int(int8_t((p.parent_packed[step >> 2u] >> ((step & 3u) * 8u)) & 0xFFu));
+}
 
 inline float4 gdn_ld4(const device OxilActT* p) {
   const vec<OxilActT, 4> v = ((const device vec<OxilActT, 4>*)p)[0];
@@ -85,12 +92,9 @@ kernel void oxil_q4_gdn_prep_d128(
   }
 
   const uint c = tg * D_FIX + lane * 4u;
-  const bool has_fork = (p.trunk_len < p.L);
   float4 s0 = gdn_ld4(conv_state + c);
   float4 s1 = gdn_ld4(conv_state + conv_dim + c);
   float4 s2 = gdn_ld4(conv_state + 2u * conv_dim + c);
-  float4 fs0 = 0.0f, fs1 = 0.0f, fs2 = 0.0f;
-  float4 ts0 = 0.0f, ts1 = 0.0f, ts2 = 0.0f;
 
   const device OxilActT* cw = conv_w + size_t(c) * 4u;
   const float4 w0 = float4(act_ld(cw[0]), act_ld(cw[4]), act_ld(cw[8]),  act_ld(cw[12]));
@@ -100,9 +104,17 @@ kernel void oxil_q4_gdn_prep_d128(
   const float inv_sqrt_d = act_ld(act_st(metal::rsqrt(float(D_FIX))));
 
   for (uint step = 0u; step < p.L; ++step) {
-    if (has_fork && step == p.trunk_len) {
-      ts0 = s0; ts1 = s1; ts2 = s2;
-      s0 = fs0; s1 = fs1; s2 = fs2;
+    if (p.is_tree != 0u && step > 0u) {
+      const int p1 = gdn_parent_of(p, step);
+      if (p1 != int(step) - 1) {
+        const int p2 = (p1 >= 0) ? gdn_parent_of(p, uint(p1)) : -1;
+        const int p3 = (p2 >= 0) ? gdn_parent_of(p, uint(p2)) : -1;
+        s2 = (p1 >= 0) ? gdn_ld4(fused + size_t(p1) * f_stride + c) : gdn_ld4(conv_state + 2u * conv_dim + c);
+        s1 = (p2 >= 0) ? gdn_ld4(fused + size_t(p2) * f_stride + c)
+                       : gdn_ld4(conv_state + (p1 >= 0 ? 2u : 1u) * conv_dim + c);
+        s0 = (p3 >= 0) ? gdn_ld4(fused + size_t(p3) * f_stride + c)
+                       : gdn_ld4(conv_state + (p2 >= 0 ? 2u : (p1 >= 0 ? 1u : 0u)) * conv_dim + c);
+      }
     }
     const float4 x3 = gdn_ld4(fused + size_t(step) * f_stride + c);
     const float4 y = gdn_round4(s0 * w0 + s1 * w1 + s2 * w2 + x3 * w3);
@@ -110,7 +122,6 @@ kernel void oxil_q4_gdn_prep_d128(
         y.x * oxil_sigmoid(y.x), y.y * oxil_sigmoid(y.y),
         y.z * oxil_sigmoid(y.z), y.w * oxil_sigmoid(y.w)));
     s0 = s1; s1 = s2; s2 = x3;
-    if (has_fork && step == p.fork_idx) { fs0 = s0; fs1 = s1; fs2 = s2; }
 
     if (tg < p.HK) {
       const float inv = metal::rsqrt(simd_sum(metal::dot(yt, yt)) + 1e-6f);
@@ -125,7 +136,6 @@ kernel void oxil_q4_gdn_prep_d128(
   }
 
   if (p.write_state != 0u) {
-    if (has_fork) { s0 = ts0; s1 = ts1; s2 = ts2; }
     gdn_st4(next_conv_out + c, s0);
     gdn_st4(next_conv_out + conv_dim + c, s1);
     gdn_st4(next_conv_out + 2u * conv_dim + c, s2);
@@ -157,13 +167,10 @@ kernel void oxil_q4_gdn_prep(
   const size_t conv_dim = size_t(2u * p.HK + p.HV) * size_t(p.D);
   const size_t z_dim = size_t(p.HV) * size_t(p.D);
   const size_t f_stride = conv_dim + z_dim + size_t(2u * p.HV);
-  const bool has_fork = (p.trunk_len < p.L);
 
   float s0 = act_ld(conv_state[c]);
   float s1 = act_ld(conv_state[conv_dim + c]);
   float s2 = act_ld(conv_state[2u * conv_dim + c]);
-  float fs0 = 0.0f, fs1 = 0.0f, fs2 = 0.0f;
-  float ts0 = 0.0f, ts1 = 0.0f, ts2 = 0.0f;
 
   const size_t w_off = size_t(c) * 4u;
   const float w0 = act_ld(conv_w[w_off]);
@@ -175,18 +182,23 @@ kernel void oxil_q4_gdn_prep(
   const uint n_sgs = p.D / 32u;
 
   for (uint step = 0u; step < p.L; ++step) {
-    if (has_fork && step == p.trunk_len) {
-      ts0 = s0; ts1 = s1; ts2 = s2;
-      s0 = fs0; s1 = fs1; s2 = fs2;
+    if (p.is_tree != 0u && step > 0u) {
+      const int p1 = gdn_parent_of(p, step);
+      if (p1 != int(step) - 1) {
+        const int p2 = (p1 >= 0) ? gdn_parent_of(p, uint(p1)) : -1;
+        const int p3 = (p2 >= 0) ? gdn_parent_of(p, uint(p2)) : -1;
+        s2 = (p1 >= 0) ? act_ld(fused[size_t(p1) * f_stride + c]) : act_ld(conv_state[2u * conv_dim + c]);
+        s1 = (p2 >= 0) ? act_ld(fused[size_t(p2) * f_stride + c])
+                       : act_ld(conv_state[(p1 >= 0 ? 2u : 1u) * conv_dim + c]);
+        s0 = (p3 >= 0) ? act_ld(fused[size_t(p3) * f_stride + c])
+                       : act_ld(conv_state[(p2 >= 0 ? 2u : (p1 >= 0 ? 1u : 0u)) * conv_dim + c]);
+      }
     }
     const device OxilActT* f_tok = fused + size_t(step) * f_stride;
     const float x3 = act_ld(f_tok[c]);
     const float y = act_ld(act_st(s0 * w0 + s1 * w1 + s2 * w2 + x3 * w3));
     const float yt = act_ld(act_st(y * oxil_sigmoid(y)));
     s0 = s1; s1 = s2; s2 = x3;
-    if (has_fork && step == p.fork_idx) {
-      fs0 = s0; fs1 = s1; fs2 = s2;
-    }
 
     if (tg < p.HK) {
       float ss = simd_sum(yt * yt);
@@ -233,7 +245,6 @@ kernel void oxil_q4_gdn_prep(
   }
 
   if (p.write_state != 0u) {
-    if (has_fork) { s0 = ts0; s1 = ts1; s2 = ts2; }
     next_conv_out[c] = act_st(s0);
     next_conv_out[conv_dim + c] = act_st(s1);
     next_conv_out[2u * conv_dim + c] = act_st(s2);
@@ -358,25 +369,27 @@ kernel void oxil_q4_gdn_verify(
   const uint hv = tgp.y;
   const uint tid = sg * 32u + lane;
   const uint steps = p.L;
-  const bool has_fork = (p.trunk_len < steps);
   const uint dv_base = tile * 16u + sg * ROWS_SG;
   const uint kh = hv / (p.HV / p.HK);
 
-  threadgroup float4 tg_q[16 * 32];
-  threadgroup float4 tg_k[16 * 32];
-  threadgroup float tg_v[16 * 16];
+  // Native 16-bit Q/K/V (8,832 B) + 4-slot per-SG tree save bank (8,192 B) = 17,024 B total TG!
+  // Light-first DFS guarantees <= 3 active fork slots for EVERY arbitrary L <= 16 tree topology.
+  alignas(16) threadgroup vec<OxilActT, 4> tg_q[16 * 32];
+  alignas(16) threadgroup vec<OxilActT, 4> tg_k[16 * 32];
+  threadgroup OxilActT tg_v[16 * 16];
   threadgroup float tg_g[16];
   threadgroup float tg_b[16];
+  alignas(16) threadgroup float4 tg_saved[4 * 4 * 32];
 
   if (sg == 0u) {
     for (uint t = 0u; t < steps; ++t) {
       const size_t qk = (size_t(t) * size_t(p.HK) + size_t(kh)) * D_FIX + size_t(lane) * 4u;
-      tg_q[t * 32u + lane] = float4(act_ld(q[qk]), act_ld(q[qk + 1u]), act_ld(q[qk + 2u]), act_ld(q[qk + 3u]));
+      tg_q[t * 32u + lane] = ((const device vec<OxilActT, 4>*)(q + qk))[0];
     }
   } else if (sg == 1u) {
     for (uint t = 0u; t < steps; ++t) {
       const size_t qk = (size_t(t) * size_t(p.HK) + size_t(kh)) * D_FIX + size_t(lane) * 4u;
-      tg_k[t * 32u + lane] = float4(act_ld(k[qk]), act_ld(k[qk + 1u]), act_ld(k[qk + 2u]), act_ld(k[qk + 3u]));
+      tg_k[t * 32u + lane] = ((const device vec<OxilActT, 4>*)(k + qk))[0];
     }
   } else if (sg == 2u && lane < steps) {
     const size_t gb = size_t(lane) * size_t(p.HV) + size_t(hv);
@@ -386,9 +399,7 @@ kernel void oxil_q4_gdn_verify(
   for (uint idx = tid; idx < steps * 16u; idx += 128u) {
     const uint vt_idx = idx >> 4u;
     const uint dv_loc = idx & 15u;
-    const size_t v_off =
-        (size_t(vt_idx) * size_t(p.HV) + size_t(hv)) * D_FIX + size_t(tile * 16u + dv_loc);
-    tg_v[idx] = act_ld(v[v_off]);
+    tg_v[idx] = v[(size_t(vt_idx) * size_t(p.HV) + size_t(hv)) * D_FIX + size_t(tile * 16u + dv_loc)];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -401,25 +412,26 @@ kernel void oxil_q4_gdn_verify(
     const uint dv_loc = sg * ROWS_SG + r;
     const size_t row_off = size_t(dv) * DK4 + size_t(lane);
     float4 s = (p.has_state != 0u) ? st_in4[row_off] : float4(0.0f);
-    float4 s_fork = float4(0.0f);
-    float4 s_trunk_end = float4(0.0f);
     for (uint t = 0u; t < steps; ++t) {
-      if (has_fork && t == p.trunk_len) {
-        s_trunk_end = s;
-        s = s_fork;
+      if (p.is_tree != 0u) {
+        const uint ls = (p.load_packed[t >> 2u] >> ((t & 3u) * 8u)) & 0xFFu;
+        if (ls < 4u) s = tg_saved[(ls * 4u + sg) * 32u + lane];
       }
-      const float4 kt = tg_k[t * 32u + lane];
+      const float4 kt = gdn_tg_ld4(tg_k[t * 32u + lane]);
       s *= tg_g[t];
       const float kv = simd_sum(metal::dot(s, kt));
-      s += ((tg_v[t * 16u + dv_loc] - kv) * tg_b[t]) * kt;
-      const float o = simd_sum(metal::dot(s, tg_q[t * 32u + lane]));
+      s += ((act_ld(tg_v[t * 16u + dv_loc]) - kv) * tg_b[t]) * kt;
+      const float o = simd_sum(metal::dot(s, gdn_tg_ld4(tg_q[t * 32u + lane])));
       if (lane == 0u) {
         out[(size_t(t) * size_t(p.HV) + size_t(hv)) * D_FIX + size_t(dv)] = act_st(o);
       }
-      if (has_fork && t == p.fork_idx) s_fork = s;
+      if (p.is_tree != 0u) {
+        const uint ss = (p.save_packed[t >> 2u] >> ((t & 3u) * 8u)) & 0xFFu;
+        if (ss < 4u) tg_saved[(ss * 4u + sg) * 32u + lane] = s;
+      }
     }
     if (p.write_state != 0u) {
-      st_out4[row_off] = has_fork ? s_trunk_end : s;
+      st_out4[row_off] = s;
     }
   }
 }

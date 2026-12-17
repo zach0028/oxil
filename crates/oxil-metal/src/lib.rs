@@ -284,16 +284,15 @@ pub fn dflash_step(
     )?)
 }
 
-/// Executes a full direct Metal 3/4 `Qwen4-35B-A3B` decode/verify step (`1 <= L <= 8`, linear or
-/// 2-branch speculative tree) using 2-CB Early-Kick (`CB_0` = Embed + Layers `0..3`, `CB_1` =
-/// Layers `4..39` + Final HC + fused `lm_head + tile-argmax`).
+/// Executes a full direct Metal 3/4 `Qwen4-35B-A3B` decode/verify step (`1 <= L <= 16`, linear or
+/// light-first DFS-ordered speculative tree via `parents`, `<= 4` live fork slots) using 2-CB
+/// Early-Kick (`CB_0` = Embed + Layers `0..3`, `CB_1` = Layers `4..39` + Final HC + lm_head).
 #[allow(clippy::too_many_arguments, clippy::similar_names)]
 pub fn qwen4_forward_step(
     plan: &Qwen4PlanDesc,
     caches: &[Qwen4LayerCacheDesc],
     tok_ids: &[u32],
-    trunk_len: u32,
-    fork_idx: u32,
+    parents: &[i8],
     ple_emb: Option<(RawBuf, bool)>,
     tap_layers: &[u32],
     tap_mode: u32,
@@ -311,8 +310,7 @@ pub fn qwen4_forward_step(
         plan,
         caches,
         tok_ids,
-        trunk_len,
-        fork_idx,
+        parents,
         pe_b,
         pe_o,
         pe_f16,
@@ -336,8 +334,6 @@ pub fn qwen4_commit_step(
     plan: &Qwen4PlanDesc,
     caches: &[Qwen4LayerCacheDesc],
     commit_indices: &[u32],
-    trunk_len: u32,
-    fork_idx: u32,
     expected_snap_gen: u64,
     taps_out: Option<RawBuf>,
     prefer_metal4: bool,
@@ -348,8 +344,6 @@ pub fn qwen4_commit_step(
         plan,
         caches,
         commit_indices,
-        trunk_len,
-        fork_idx,
         expected_snap_gen,
         tp_b,
         tp_o,
