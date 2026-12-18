@@ -482,6 +482,7 @@ pub(crate) mod raw {
         include!("oxil_dflash.hpp");
         include!("oxil_qwen4.hpp");
         include!("oxil_mistral5.hpp");
+        include!("oxil_fitq_encode.hpp");
 
         fn oxil_metal_probe_caps() -> MetalCapsRaw;
         fn oxil_metal_selftest() -> bool;
@@ -655,5 +656,13 @@ pub(crate) mod raw {
         fn oxil_metal_m5_commit_spec(handle: u64, accepted_tokens: &[u32]) -> Result<()>;
         fn oxil_metal_m5_mem_stats(handle: u64) -> Result<M5MemStats>;
         fn oxil_metal_m5_copy_last_hidden(handle: u64, out_hidden: &mut [f32]) -> Result<()>;
+
+        fn oxil_metal_fitq_encode_tiles(
+            code_id: u32,
+            effort_id: u32,
+            targets: &[f32],
+            weights: &[f32],
+            out_words: &mut [u32],
+        ) -> Result<()>;
     }
 }

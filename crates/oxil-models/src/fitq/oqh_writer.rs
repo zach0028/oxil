@@ -210,6 +210,112 @@ impl OqhV2ShardWriter {
         Ok(())
     }
 
+    /// Appends a 3D stacked `oQh` v2 MoE tensor (`[E, N, K]` with `E >= 1`, `N, K % 128 == 0`,
+    /// shared 2D `tq_isign`, and per-expert `tq_osign`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_oqh_moe_3d(
+        &mut self,
+        prefix: &str,
+        code: TrellisCode,
+        n_rows: usize,
+        k_cols: usize,
+        rot_in: usize,
+        isign_words: &[u32],
+        experts: &[EncodedPackedMatrix],
+    ) -> Result<(), ModelError> {
+        let num_experts = experts.len();
+        if num_experts == 0
+            || n_rows == 0
+            || k_cols == 0
+            || !n_rows.is_multiple_of(128)
+            || !k_cols.is_multiple_of(128)
+        {
+            return Err(ModelError::InvalidShape(format!(
+                "{prefix}: oQh v2 3D MoE requires E>=1 and positive N,K divisible by 128"
+            )));
+        }
+        if !matches!(rot_in, 128 | 256 | 512 | 1024 | 2048 | 4096) || !k_cols.is_multiple_of(rot_in)
+        {
+            return Err(ModelError::InvalidShape(format!(
+                "{prefix}: invalid oQh v2 rot_in={rot_in} for K={k_cols}"
+            )));
+        }
+        if isign_words.len() != k_cols / 32 {
+            return Err(ModelError::InvalidShape(format!(
+                "{prefix}: isign_words len {} != K/32",
+                isign_words.len()
+            )));
+        }
+        let wcols = k_cols
+            .checked_mul(code.tile_words())
+            .map(|v| v / 256)
+            .ok_or_else(|| ModelError::InvalidShape(format!("{prefix}: wcols overflow")))?;
+        let mut words_bytes = Vec::with_capacity(num_experts * n_rows * wcols * 4);
+        let mut rscale_bytes = Vec::with_capacity(num_experts * n_rows * 4);
+        let mut osign_bytes = Vec::with_capacity(num_experts * (n_rows / 32) * 4);
+        for (e, enc) in experts.iter().enumerate() {
+            if !enc.unit.is_finite() || enc.unit <= 0.0 || enc.s_row_f16.len() != n_rows {
+                return Err(ModelError::InvalidShape(format!(
+                    "{prefix}[{e}]: invalid unit or s_row_f16 length"
+                )));
+            }
+            if enc
+                .s_row_f16
+                .iter()
+                .any(|&b| !f16_is_finite(b) || f16_is_zero(b))
+            {
+                return Err(ModelError::InvalidShape(format!(
+                    "{prefix}[{e}]: non-finite or zero s_row_f16"
+                )));
+            }
+            let osign = enc.out_signs.as_deref().ok_or_else(|| {
+                ModelError::InvalidShape(format!("{prefix}[{e}]: missing rot_out=128 out_signs"))
+            })?;
+            if osign.len() != n_rows / 32 {
+                return Err(ModelError::InvalidShape(format!(
+                    "{prefix}[{e}]: osign length mismatch"
+                )));
+            }
+            let repacked = repack_tile_words(&enc.streams, n_rows, k_cols, code)?;
+            for w in repacked {
+                words_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            for &bits in &enc.s_row_f16 {
+                rscale_bytes.extend_from_slice(&(f16_to_f32(bits) * enc.unit).to_le_bytes());
+            }
+            for &w in osign {
+                osign_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let isign_bytes: Vec<u8> = isign_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.push_raw(
+            format!("{prefix}.tq_words"),
+            "U32",
+            vec![num_experts, n_rows, wcols],
+            words_bytes,
+        )?;
+        self.push_raw(
+            format!("{prefix}.tq_rscale"),
+            "F32",
+            vec![num_experts, n_rows],
+            rscale_bytes,
+        )?;
+        self.push_raw(
+            format!("{prefix}.tq_isign"),
+            "U32",
+            vec![k_cols / rot_in, rot_in / 32],
+            isign_bytes,
+        )?;
+        self.push_raw(
+            format!("{prefix}.tq_osign"),
+            "U32",
+            vec![num_experts, n_rows / 128, 4],
+            osign_bytes,
+        )?;
+        self.oqh_tensors.insert(prefix.to_owned(), code);
+        Ok(())
+    }
+
     /// Forces flushing the current shard buffer (e.g. to isolate embeddings/MTP into a final shard).
     pub fn flush_shard(&mut self) -> Result<(), ModelError> {
         if self.pending.is_empty() {

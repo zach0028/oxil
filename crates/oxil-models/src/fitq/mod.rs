@@ -37,7 +37,7 @@ pub use encode_bits::{
 };
 pub use encode_matrix::{
     CpuTrellisBackend, EncodedPackedMatrix, EncodedPackedRows, FitqTileBackend,
-    encode_packed_matrix, encode_packedrow_table,
+    MetalTrellisBackend, encode_packed_matrix, encode_packedrow_table,
 };
 pub use encode_trellis::{FitqEffort, TrellisScratch, encode_ring, encode_tile};
 pub use loader::FitqWeightSource;

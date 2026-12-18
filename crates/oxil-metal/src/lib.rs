@@ -455,6 +455,21 @@ pub fn verify_v019_kernels() -> Result<(), MetalError> {
     Ok(ffi::raw::oxil_metal_verify_v019_kernels()?)
 }
 
+/// Encodes a batch of canonical `16x16` FITQ v1.0 trellis tiles (`256` targets, `64` step weights
+/// per tile) directly on Apple Silicon Metal GPU across all 7 codes (`code_id = 0..=6`) and effort
+/// presets (`effort_id = 0` Fast, `1` Standard, `2` High).
+pub fn fitq_encode_tiles(
+    code_id: u32,
+    effort_id: u32,
+    targets: &[f32],
+    weights: &[f32],
+    out_words: &mut [u32],
+) -> Result<(), MetalError> {
+    Ok(ffi::raw::oxil_metal_fitq_encode_tiles(
+        code_id, effort_id, targets, weights, out_words,
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

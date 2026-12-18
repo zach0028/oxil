@@ -32,6 +32,9 @@ fn main() {
         "cpp/oxil_mistral5_residency.mm",
         "cpp/oxil_mistral5_ops.mm",
         "cpp/oxil_mistral5_exec.mm",
+        "cpp/oxil_fitq_encode.hpp",
+        "cpp/oxil_fitq_encode.mm",
+        "cpp/shaders/fitq_encode.hpp",
         "cpp/shaders/mistral5_common.hpp",
         "cpp/shaders/mistral5_linear.hpp",
         "cpp/shaders/mistral5_gdp.hpp",
@@ -85,6 +88,7 @@ fn main() {
         .file("cpp/oxil_mistral5_residency.mm")
         .file("cpp/oxil_mistral5_ops.mm")
         .file("cpp/oxil_mistral5_exec.mm")
+        .file("cpp/oxil_fitq_encode.mm")
         .include("cpp")
         .flag("-fobjc-arc")
         .flag_if_supported("-std=c++20")

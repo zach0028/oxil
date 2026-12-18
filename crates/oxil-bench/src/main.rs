@@ -3,6 +3,7 @@
 mod batch_bench;
 mod dflash_compare;
 mod fitq_bench;
+mod fitq_quant;
 mod hypic_bench;
 mod metrics;
 mod mistral5_bench;
@@ -19,6 +20,7 @@ use std::time::Instant;
 use batch_bench::{BatchBenchOpts, run_batch_bench};
 use clap::{Parser, Subcommand};
 use fitq_bench::run_fitq_bench;
+use fitq_quant::{FitqQuantOpts, run_fitq_quant};
 use hypic_bench::{HypicBenchOpts, run_hypic_bench};
 use metrics::{LatencySummary, QualityGate, SmokeBenchReport};
 use mistral5_bench::{Mistral5BenchOpts, run_mistral5_bench};
@@ -252,6 +254,36 @@ enum Command {
         /// Effort preset (`fast`, `standard`, or `high`).
         #[arg(long, default_value = "standard")]
         effort: String,
+        /// Use Apple Silicon Metal GPU trellis encoder (`MetalTrellisBackend`) instead of CPU.
+        #[arg(long, default_value_t = false)]
+        metal: bool,
+    },
+    /// Quantizes a Mistral 5 or Qwen4 checkpoint into OXIL FITQ v1.0 / `oQh` v2 trellis shards.
+    FitqQuant {
+        /// Target model architecture (`mistral5` or `qwen4`).
+        #[arg(long)]
+        arch: String,
+        /// Input source checkpoint directory.
+        #[arg(long)]
+        input_dir: PathBuf,
+        /// Output `oQh` v2 directory (ignored when `--dry-run` is set).
+        #[arg(long)]
+        output_dir: PathBuf,
+        /// FITQ trellis code (`t2`, `t2p5`, `t3`, `t3p5`, `t4`, `t5`, `t6`).
+        #[arg(long, default_value = "t2p5")]
+        code: String,
+        /// Effort preset (`fast`, `standard`, or `high`).
+        #[arg(long, default_value = "standard")]
+        effort: String,
+        /// Run on CPU instead of Apple Silicon Metal GPU (`MetalTrellisBackend`).
+        #[arg(long, default_value_t = false)]
+        cpu: bool,
+        /// Plan-only mode: report exact tensor inventory, tile count, and estimated output GiB.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Optional cap on number of trellis-quantized matrices (for fast end-to-end smoke checks).
+        #[arg(long)]
+        max_tensors: Option<usize>,
     },
 }
 
@@ -450,8 +482,30 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(Command::FitqBench {
             mistral5_dir,
             effort,
+            metal,
         }) => {
-            run_fitq_bench(mistral5_dir.as_deref(), &effort)?;
+            run_fitq_bench(mistral5_dir.as_deref(), &effort, metal)?;
+        }
+        Some(Command::FitqQuant {
+            arch,
+            input_dir,
+            output_dir,
+            code,
+            effort,
+            cpu,
+            dry_run,
+            max_tensors,
+        }) => {
+            run_fitq_quant(&FitqQuantOpts {
+                arch,
+                input_dir,
+                output_dir,
+                code,
+                effort,
+                use_metal: !cpu,
+                dry_run,
+                max_tensors,
+            })?;
         }
         None => run_smoke(cli.dim, cli.iters)?,
     }

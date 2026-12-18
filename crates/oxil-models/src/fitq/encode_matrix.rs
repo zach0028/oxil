@@ -126,6 +126,59 @@ impl FitqTileBackend for CpuTrellisBackend {
     }
 }
 
+/// Apple Silicon Metal GPU trellis tile-batch encoder (`oxil-metal`).
+///
+/// Runs 1 threadgroup (128 threads) per `16x16` tile with exact 256-element bitonic beam selection,
+/// bidirectional Pass-1 seam anchor discovery, joint `(last_free_t..64)` ring closure, MSB-first
+/// coarse packing, and closed-form optimal planar fine digit packing across all 7 codes (`t2..t6`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MetalTrellisBackend;
+
+impl FitqTileBackend for MetalTrellisBackend {
+    fn encode_tiles_batch(
+        &self,
+        tile_targets: &[[f32; TRELLIS_TILE_VALUES]],
+        tile_weights: &[[f32; TRELLIS_TILE_STEPS]],
+        code: TrellisCode,
+        effort: FitqEffort,
+        out_words: &mut [u32],
+    ) -> Result<(), ModelError> {
+        let n_tiles = tile_targets.len();
+        let w = code.tile_words();
+        if tile_weights.len() != n_tiles || out_words.len() != n_tiles * w {
+            return Err(ModelError::InvalidShape(format!(
+                "MetalTrellisBackend mismatch: tiles={n_tiles}, weights={}, out={}",
+                tile_weights.len(),
+                out_words.len()
+            )));
+        }
+        if n_tiles == 0 {
+            return Ok(());
+        }
+        let flat_t = tile_targets.as_flattened();
+        let flat_w = tile_weights.as_flattened();
+        if flat_t.iter().any(|v| !v.is_finite()) {
+            return Err(ModelError::InvalidShape(
+                "MetalTrellisBackend targets must all be finite".into(),
+            ));
+        }
+        if flat_w.iter().any(|&v| !v.is_finite() || v < 0.0) {
+            return Err(ModelError::InvalidShape(
+                "MetalTrellisBackend weights must be finite and >= 0".into(),
+            ));
+        }
+        let code_id = u32::try_from(code.code_id())
+            .map_err(|_| ModelError::InvalidShape("negative FITQ code_id".into()))?;
+        let effort_id = match effort {
+            FitqEffort::Fast => 0u32,
+            FitqEffort::Standard => 1u32,
+            FitqEffort::High => 2u32,
+        };
+        oxil_metal::fitq_encode_tiles(code_id, effort_id, flat_t, flat_w, out_words)
+            .map_err(|e| ModelError::UnsupportedFormat(format!("Metal FITQ encoder failed: {e}")))
+    }
+}
+
 /// Complete encoded result for a FITQ §5.1 `packed` matrix (`[rows, cols]`).
 #[derive(Debug, Clone)]
 pub struct EncodedPackedMatrix {
@@ -297,9 +350,8 @@ pub fn encode_packed_matrix(
                 }
             }
             if max_w > 0.0 {
-                let inv_mw = 1.0 / max_w;
                 for w in &mut tile_weights[tidx] {
-                    *w *= inv_mw;
+                    *w = (*w / max_w).max(0.0) + 0.0;
                 }
             } else {
                 tile_weights[tidx].fill(1.0);

@@ -9,12 +9,12 @@ use std::path::PathBuf;
 use oxil_models::SafetensorsMmap;
 use oxil_models::fitq::{
     CpuTrellisBackend, DecodedFitqTensor, FITQ_MAX_SCALE_F16, FITQ_MIN_SCALE_F16, FitqEffort,
-    FitqExactDType, FitqFile, FitqNames, FitqTensorKind, FitqWriterBuilder, OqhConfig,
-    OqhV2ShardWriter, TrellisCode, TrellisScratch, best_f16_ls_scale, check_ring_pad_bits,
-    deduce_oqh_v2_spec, dequantize_oqh_v2_dense_cpu, encode_packed_matrix, encode_packedrow_table,
-    encode_plain8_matrix, encode_ring, encode_u8_rows, f16_is_finite, f16_is_zero, f16_to_f32,
-    f32_to_f16_rne, f32_to_fitq_scale_f16, generate_signs, pack_signs, rotate_f64_to_f32,
-    rowwise_ok, unpack_signs, unrotate_f64_to_f32,
+    FitqExactDType, FitqFile, FitqNames, FitqTensorKind, FitqTileBackend, FitqWriterBuilder,
+    MetalTrellisBackend, OqhConfig, OqhV2ShardWriter, TrellisCode, TrellisScratch,
+    best_f16_ls_scale, check_ring_pad_bits, deduce_oqh_v2_spec, dequantize_oqh_v2_dense_cpu,
+    encode_packed_matrix, encode_packedrow_table, encode_plain8_matrix, encode_ring,
+    encode_u8_rows, f16_is_finite, f16_is_zero, f16_to_f32, f32_to_f16_rne, f32_to_fitq_scale_f16,
+    generate_signs, pack_signs, rotate_f64_to_f32, rowwise_ok, unpack_signs, unrotate_f64_to_f32,
 };
 
 struct SplitMix(u64);
@@ -740,5 +740,61 @@ fn oqh_v2_shard_writer_roundtrips_with_oqh_decoder() -> Result<(), Box<dyn Error
         enc.sqnr_db
     );
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn metal_gpu_trellis_backend_matches_sota_sqnr_across_all_seven_codes() -> Result<(), Box<dyn Error>>
+{
+    let mut rng = SplitMix::new(0x51A1_0007);
+    let weights: Vec<f32> = (0..128 * 128)
+        .map(|_| rng.next_normal_f32() * 0.03)
+        .collect();
+    let (sin_f, _) = generate_signs(128, 88, "gpu.in")?;
+    let (sout_f, _) = generate_signs(128, 88, "gpu.out")?;
+    let gpu = MetalTrellisBackend;
+    for (code, floor_db) in [
+        (TrellisCode::T2, 10.6_f64),
+        (TrellisCode::T2p5, 13.4),
+        (TrellisCode::T3, 16.0),
+        (TrellisCode::T3p5, 19.3),
+        (TrellisCode::T4, 22.6),
+        (TrellisCode::T5, 28.5),
+        (TrellisCode::T6, 34.0),
+    ] {
+        let enc = encode_packed_matrix(
+            &weights,
+            128,
+            128,
+            code,
+            128,
+            128,
+            Some(&sin_f),
+            Some(&sout_f),
+            FitqEffort::Standard,
+            &gpu,
+        )?;
+        assert!(
+            enc.sqnr_db >= floor_db,
+            "Metal {}: {:.2} dB",
+            code.as_str(),
+            enc.sqnr_db
+        );
+        assert!(
+            enc.s_row_f16
+                .iter()
+                .all(|&b| f16_is_finite(b) && !f16_is_zero(b))
+        );
+    }
+    let mut w_edge = [[f32::from_bits(1); 64]; 1];
+    w_edge[0][0] = -0.0_f32;
+    let mut out_edge = vec![0u32; TrellisCode::T2.tile_words()];
+    gpu.encode_tiles_batch(
+        &[[TrellisCode::T2.centre(); 256]],
+        &w_edge,
+        TrellisCode::T2,
+        FitqEffort::High,
+        &mut out_edge,
+    )?;
     Ok(())
 }

@@ -12,7 +12,8 @@ use std::time::Instant;
 
 use oxil_models::fitq::{
     CpuTrellisBackend, DecodedFitqTensor, FitqEffort, FitqFile, FitqNames, FitqTensorKind,
-    FitqWriterBuilder, TrellisCode, encode_packed_matrix, generate_signs,
+    FitqTileBackend, FitqWriterBuilder, MetalTrellisBackend, TrellisCode, encode_packed_matrix,
+    generate_signs,
 };
 use oxil_models::mistral5::Mistral5ShardSet;
 use serde::Serialize;
@@ -34,6 +35,7 @@ struct CodeBenchRow {
 
 #[derive(Debug, Serialize)]
 struct FitqBenchReport {
+    backend: String,
     effort: String,
     gaussian_512x512: Vec<CodeBenchRow>,
     mistral5_real_expert_w1_4096x768: Option<Vec<CodeBenchRow>>,
@@ -105,7 +107,7 @@ fn decode_mxfp4_matrix(
     Ok((out, rows, cols))
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
 fn bench_matrix(
     weights: &[f32],
     rows: usize,
@@ -114,10 +116,10 @@ fn bench_matrix(
     rot_out: usize,
     codes: &[TrellisCode],
     effort: FitqEffort,
+    backend: &dyn FitqTileBackend,
 ) -> Result<Vec<CodeBenchRow>, Box<dyn Error>> {
     let (sin_f, _) = generate_signs(cols, 2026, "fitq_bench_in")?;
     let (sout_f, _) = generate_signs(rows, 2026, "fitq_bench_out")?;
-    let backend = CpuTrellisBackend::default();
     let tiles = (rows / 16) * (cols / 16);
     let mut out = Vec::with_capacity(codes.len());
     for &code in codes {
@@ -132,7 +134,7 @@ fn bench_matrix(
             Some(&sin_f),
             Some(&sout_f),
             effort,
-            &backend,
+            backend,
         )?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let rel_l2 = 10.0_f64.powf(-enc.sqnr_db / 20.0);
@@ -154,16 +156,40 @@ fn bench_matrix(
 }
 
 /// Runs the FITQ v1.0 Trellis + Hadamard encoder benchmark and prints a JSON report.
-pub fn run_fitq_bench(mistral5_dir: Option<&Path>, effort_str: &str) -> Result<(), Box<dyn Error>> {
+pub fn run_fitq_bench(
+    mistral5_dir: Option<&Path>,
+    effort_str: &str,
+    use_metal: bool,
+) -> Result<(), Box<dyn Error>> {
     let effort = match effort_str {
         "fast" | "0.5" => FitqEffort::Fast,
         "high" | "2" => FitqEffort::High,
         _ => FitqEffort::Standard,
     };
+    let cpu = CpuTrellisBackend::default();
+    let metal = MetalTrellisBackend;
+    let backend: &dyn FitqTileBackend = if use_metal { &metal } else { &cpu };
+
+    // Warm up Metal PSO compilation before timing if GPU mode is selected.
+    if use_metal {
+        let warm_t = [[0.0_f32; 256]; 1];
+        let warm_w = [[1.0_f32; 64]; 1];
+        let mut warm_o = vec![0u32; TrellisCode::T2.tile_words()];
+        backend.encode_tiles_batch(&warm_t, &warm_w, TrellisCode::T2, effort, &mut warm_o)?;
+    }
 
     let mut rng = Rng::new(0x000F_1709);
     let gauss: Vec<f32> = (0..512 * 512).map(|_| rng.next_normal() * 0.03).collect();
-    let gaussian_rows = bench_matrix(&gauss, 512, 512, 512, 128, &TrellisCode::ALL, effort)?;
+    let gaussian_rows = bench_matrix(
+        &gauss,
+        512,
+        512,
+        512,
+        128,
+        &TrellisCode::ALL,
+        effort,
+        backend,
+    )?;
 
     let (m5_w1, m5_w2) = if let Some(dir) = mistral5_dir {
         let shards = Mistral5ShardSet::open(dir)?;
@@ -177,8 +203,12 @@ pub fn run_fitq_bench(mistral5_dir: Option<&Path>, effort_str: &str) -> Result<(
             TrellisCode::T4,
         ];
         (
-            Some(bench_matrix(&w1, r1, c1, 256, 128, &m5_codes, effort)?),
-            Some(bench_matrix(&w2, r2, c2, 4096, 128, &m5_codes, effort)?),
+            Some(bench_matrix(
+                &w1, r1, c1, 256, 128, &m5_codes, effort, backend,
+            )?),
+            Some(bench_matrix(
+                &w2, r2, c2, 4096, 128, &m5_codes, effort, backend,
+            )?),
         )
     } else {
         (None, None)
@@ -199,7 +229,7 @@ pub fn run_fitq_bench(mistral5_dir: Option<&Path>, effort_str: &str) -> Result<(
         Some(&sin_f),
         Some(&sout_f),
         effort,
-        &CpuTrellisBackend::default(),
+        backend,
     )?;
     let mut wb = FitqWriterBuilder::new(FitqNames {
         embedding: "tok_embeddings.weight".into(),
@@ -265,6 +295,11 @@ pub fn run_fitq_bench(mistral5_dir: Option<&Path>, effort_str: &str) -> Result<(
     let _ = fs::remove_file(&done);
 
     let report = FitqBenchReport {
+        backend: if use_metal {
+            "metal-gpu".into()
+        } else {
+            "cpu".into()
+        },
         effort: effort.as_str().to_owned(),
         gaussian_512x512: gaussian_rows,
         mistral5_real_expert_w1_4096x768: m5_w1,
