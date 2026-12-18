@@ -2,6 +2,7 @@
 
 mod batch_bench;
 mod dflash_compare;
+mod fitq_bench;
 mod hypic_bench;
 mod metrics;
 mod mistral5_bench;
@@ -17,6 +18,7 @@ use std::time::Instant;
 
 use batch_bench::{BatchBenchOpts, run_batch_bench};
 use clap::{Parser, Subcommand};
+use fitq_bench::run_fitq_bench;
 use hypic_bench::{HypicBenchOpts, run_hypic_bench};
 use metrics::{LatencySummary, QualityGate, SmokeBenchReport};
 use mistral5_bench::{Mistral5BenchOpts, run_mistral5_bench};
@@ -242,6 +244,15 @@ enum Command {
         #[arg(long)]
         output_dir: PathBuf,
     },
+    /// Benchmarks OXIL's FITQ v1.0 Trellis + Hadamard offline encoder across all 7 codes (`t2`..`t6`).
+    FitqBench {
+        /// Optional native Mistral 5 checkpoint directory to also benchmark real MXFP4 expert matrices.
+        #[arg(long)]
+        mistral5_dir: Option<PathBuf>,
+        /// Effort preset (`fast`, `standard`, or `high`).
+        #[arg(long, default_value = "standard")]
+        effort: String,
+    },
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -435,6 +446,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             output_dir,
         }) => {
             run_mistral5_quant_q3(&input_dir, &output_dir)?;
+        }
+        Some(Command::FitqBench {
+            mistral5_dir,
+            effort,
+        }) => {
+            run_fitq_bench(mistral5_dir.as_deref(), &effort)?;
         }
         None => run_smoke(cli.dim, cli.iters)?,
     }
