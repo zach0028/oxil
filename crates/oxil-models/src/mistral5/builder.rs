@@ -1,10 +1,12 @@
 //! Builds the zero-copy `M5EngineInitDesc` from parsed `Mistral5Config` and `Mistral5ShardSet`.
 
 use oxil_metal::mistral5::{
-    M5BlockDesc, M5EngineInitDesc, M5ExpertDesc, M5LinearDesc, M5MtpDesc, M5TensorRef,
+    M5BlockDesc, M5EngineInitDesc, M5ExpertDesc, M5FitqExpertDesc, M5LinearDesc, M5MtpDesc,
+    M5TensorRef,
 };
 
 use crate::ModelError;
+use crate::fitq::{OqhConfig, deduce_oqh_v2_spec, validate_no_oqh_v1_keys};
 
 use super::config::{Mistral5Config, Mistral5FfnKind, Mistral5MixerKind};
 use super::loader::{M5DType, M5TensorLoc, Mistral5ShardSet};
@@ -83,11 +85,84 @@ fn linear_desc(shards: &Mistral5ShardSet, prefix: &str) -> Result<M5LinearDesc, 
     })
 }
 
+type CollectedExperts = (u8, Vec<M5ExpertDesc>, Vec<M5FitqExpertDesc>);
+
 fn collect_experts(
     shards: &Mistral5ShardSet,
     prefix: &str,
     num_experts: usize,
-) -> Result<(bool, Vec<M5ExpertDesc>), ModelError> {
+    oqh: Option<&OqhConfig>,
+    latent_dim: usize,
+    inter_dim: usize,
+) -> Result<CollectedExperts, ModelError> {
+    let probe_fitq = format!("{prefix}.experts.0.w1.tq_words");
+    if shards.get(&probe_fitq).is_some() {
+        let mut out = Vec::with_capacity(num_experts);
+        for e in 0..num_experts {
+            let p1 = format!("{prefix}.experts.{e}.w1");
+            let p2 = format!("{prefix}.experts.{e}.w2");
+            let w1_w = shards.require(&format!("{p1}.tq_words"))?;
+            let w1_r = shards.require(&format!("{p1}.tq_rscale"))?;
+            let w1_i = shards.require(&format!("{p1}.tq_isign"))?;
+            let w1_o = shards.require(&format!("{p1}.tq_osign"))?;
+            let s1 = deduce_oqh_v2_spec(
+                &p1,
+                &w1_w.shape,
+                &w1_r.shape,
+                &w1_i.shape,
+                &w1_o.shape,
+                oqh.and_then(|o| o.resolve(&p1)),
+            )?;
+            if s1.out_features != inter_dim || s1.in_features != latent_dim {
+                return Err(ModelError::InvalidShape(format!(
+                    "{p1} FITQ shape ({}, {}) != ({inter_dim}, {latent_dim})",
+                    s1.out_features, s1.in_features
+                )));
+            }
+            let w2_w = shards.require(&format!("{p2}.tq_words"))?;
+            let w2_r = shards.require(&format!("{p2}.tq_rscale"))?;
+            let w2_i = shards.require(&format!("{p2}.tq_isign"))?;
+            let w2_o = shards.require(&format!("{p2}.tq_osign"))?;
+            let s2 = deduce_oqh_v2_spec(
+                &p2,
+                &w2_w.shape,
+                &w2_r.shape,
+                &w2_i.shape,
+                &w2_o.shape,
+                oqh.and_then(|o| o.resolve(&p2)),
+            )?;
+            if s2.out_features != latent_dim || s2.in_features != inter_dim {
+                return Err(ModelError::InvalidShape(format!(
+                    "{p2} FITQ shape ({}, {}) != ({latent_dim}, {inter_dim})",
+                    s2.out_features, s2.in_features
+                )));
+            }
+            out.push(M5FitqExpertDesc {
+                w1_words_shard: to_u32(w1_w.shard_idx, "w1_words_shard")?,
+                w1_words_off: w1_w.file_offset as u64,
+                w1_rscale_shard: to_u32(w1_r.shard_idx, "w1_rscale_shard")?,
+                w1_rscale_off: w1_r.file_offset as u64,
+                w1_isign_shard: to_u32(w1_i.shard_idx, "w1_isign_shard")?,
+                w1_isign_off: w1_i.file_offset as u64,
+                w1_osign_shard: to_u32(w1_o.shard_idx, "w1_osign_shard")?,
+                w1_osign_off: w1_o.file_offset as u64,
+                w1_code: u8::try_from(s1.code.code_id()).unwrap_or(0),
+                w1_rot_in: s1.rot_in,
+                w2_words_shard: to_u32(w2_w.shard_idx, "w2_words_shard")?,
+                w2_words_off: w2_w.file_offset as u64,
+                w2_rscale_shard: to_u32(w2_r.shard_idx, "w2_rscale_shard")?,
+                w2_rscale_off: w2_r.file_offset as u64,
+                w2_isign_shard: to_u32(w2_i.shard_idx, "w2_isign_shard")?,
+                w2_isign_off: w2_i.file_offset as u64,
+                w2_osign_shard: to_u32(w2_o.shard_idx, "w2_osign_shard")?,
+                w2_osign_off: w2_o.file_offset as u64,
+                w2_code: u8::try_from(s2.code.code_id()).unwrap_or(0),
+                w2_rot_in: s2.rot_in,
+            });
+        }
+        return Ok((2u8, Vec::new(), out));
+    }
+
     let probe_q3 = format!("{prefix}.experts.0.w1.qweight");
     let is_q3 = shards.get(&probe_q3).is_some();
     let mut out = Vec::with_capacity(num_experts);
@@ -134,7 +209,7 @@ fn collect_experts(
             });
         }
     }
-    Ok((is_q3, out))
+    Ok((u8::from(is_q3), out, Vec::new()))
 }
 
 /// Constructs a complete zero-copy [`M5EngineInitDesc`] for `oxil-metal`.
@@ -143,6 +218,7 @@ pub fn build_engine_init_desc(
     shards: &Mistral5ShardSet,
     opts: Mistral5LoadOptions,
 ) -> Result<M5EngineInitDesc, ModelError> {
+    validate_no_oqh_v1_keys(shards.tensors.keys().map(String::as_str))?;
     let shard_paths: Vec<String> = shards
         .shard_paths
         .iter()
@@ -264,9 +340,17 @@ pub fn build_engine_init_desc(
                 bd.moe_latent_norm = tref(shards, &format!("{mp}.routed_expert_norm.weight"))?;
                 bd.shared_w1 = linear_desc(shards, &format!("{mp}.shared_experts.w1"))?;
                 bd.shared_w2 = linear_desc(shards, &format!("{mp}.shared_experts.w2"))?;
-                let (is_q3, experts) = collect_experts(shards, &mp, cfg.moe_num_experts)?;
-                bd.experts_is_q3 = is_q3;
+                let (expert_format, experts, fitq_experts) = collect_experts(
+                    shards,
+                    &mp,
+                    cfg.moe_num_experts,
+                    cfg.oqh.as_ref(),
+                    cfg.moe_latent_dim,
+                    cfg.moe_expert_hidden_dim,
+                )?;
+                bd.expert_format = expert_format;
                 bd.experts = experts;
+                bd.fitq_experts = fitq_experts;
             }
         }
         blocks.push(bd);
@@ -274,7 +358,14 @@ pub fn build_engine_init_desc(
 
     let mtp = if opts.enable_mtp && cfg.mtp_depth > 0 && shards.get("mtp_linear.weight").is_some() {
         let p = "mtp_layers.0";
-        let (is_q3, experts) = collect_experts(shards, p, cfg.moe_num_experts)?;
+        let (expert_format, experts, fitq_experts) = collect_experts(
+            shards,
+            p,
+            cfg.moe_num_experts,
+            cfg.oqh.as_ref(),
+            cfg.moe_latent_dim,
+            cfg.moe_expert_hidden_dim,
+        )?;
         M5MtpDesc {
             enabled: true,
             depth: to_u32(cfg.mtp_depth, "mtp_depth")?,
@@ -308,8 +399,9 @@ pub fn build_engine_init_desc(
             moe_latent_norm: tref(shards, &format!("{p}.routed_expert_norm.weight"))?,
             shared_w1: linear_desc(shards, &format!("{p}.shared_experts.w1"))?,
             shared_w2: linear_desc(shards, &format!("{p}.shared_experts.w2"))?,
-            experts_is_q3: is_q3,
+            expert_format,
             experts,
+            fitq_experts,
         }
     } else {
         M5MtpDesc::default()

@@ -168,7 +168,8 @@ M5StepOut oxil_metal_m5_forward(
 
       for (std::uint32_t bi = st.block_begin; bi < st.block_end; ++bi) {
         const auto& b = eng->blocks[bi];
-        if (!prof && T <= 4u && !b.is_dsa && b.ffn_kind == 2u && !b.stream_experts_ondemand) {
+        if (!prof && T <= 4u && !b.is_dsa && b.ffn_kind == 2u && !b.stream_experts_ondemand &&
+            b.expert_format != 2u) {
           m5_encode_gdp_and_moe_concurrent(
               s, psos, *eng, b, eng->gdp_states[b.gdp_idx], L, T, save_spec_snapshots);
           m5_encode_wide_write_read_next(
@@ -236,7 +237,7 @@ M5StepOut oxil_metal_m5_forward(
             m5_encode_moe_routed_tail(
                 s, psos, *eng,
                 b.moe_up, b.moe_latent_norm,
-                b.expert_ptrs_buf, b.experts_is_q3,
+                b.expert_ptrs_buf, b.expert_format, b.fitq_w1_code, b.fitq_w2_code,
                 sc, L.upd1, L, T);
             prof_sync(prof_moe_rt, si);
           } else {
@@ -245,7 +246,7 @@ M5StepOut oxil_metal_m5_forward(
                 b.moe_gate, b.moe_router_bias_f32,
                 b.moe_down, b.moe_up, b.moe_latent_norm,
                 b.shared_w1, b.shared_w2,
-                b.expert_ptrs_buf, b.experts_is_q3,
+                b.expert_ptrs_buf, b.expert_format, b.fitq_w1_code, b.fitq_w2_code,
                 sc, L.norm1, sc, L.norm2,
                 sc, L.upd1, sc, L.upd2,
                 L, T);
@@ -310,7 +311,7 @@ M5StepOut oxil_metal_m5_forward(
           m5_encode_moe_routed_tail(
               s, psos, *eng,
               b.moe_up, b.moe_latent_norm,
-              eng->staged_eptrs_buf, false,
+              eng->staged_eptrs_buf, 0u, -1, -1,
               sc, L.upd1, L, T);
         }
 

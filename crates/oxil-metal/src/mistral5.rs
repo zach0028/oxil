@@ -3,14 +3,70 @@
 use crate::{MetalError, ffi::raw};
 
 pub use raw::{
-    M5BlockDesc, M5DraftOut, M5EngineInitDesc, M5ExpertDesc, M5LinearDesc, M5MemStats, M5MtpDesc,
-    M5StepOut, M5TensorRef,
+    M5BlockDesc, M5DraftOut, M5EngineInitDesc, M5ExpertDesc, M5FitqExpertDesc, M5LinearDesc,
+    M5MemStats, M5MtpDesc, M5StepOut, M5TensorRef,
 };
 
 /// Compiles all 27 Mistral 5 Metal 3/4 shaders into the binary archive and runs the MXFP4 kernel self-test.
 #[must_use]
 pub fn selftest() -> bool {
     raw::oxil_metal_m5_selftest()
+}
+
+/// Runs the real Mistral 5 FITQ MoE Metal 4 pipeline on synthetic packed expert weights for
+/// exact 0-ULP GPU-vs-CPU parity verification across all 7 trellis codes (`t2..t6`) and `T=1,4,16`.
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+pub fn verify_fitq_moe(
+    t: u32,
+    num_experts: u32,
+    top_k: u32,
+    latent_dim: u32,
+    inter_dim: u32,
+    w1_code: u32,
+    w2_code: u32,
+    w1_rot_in: u32,
+    w2_rot_in: u32,
+    force_mixed: bool,
+    clamp_scale: f32,
+    x_bf16: &[u16],
+    topk_ids: &[u32],
+    topk_weights: &[f32],
+    w1_words: &[u32],
+    w1_rscale: &[f32],
+    w1_isign: &[u32],
+    w1_osign: &[u32],
+    w2_words: &[u32],
+    w2_rscale: &[f32],
+    w2_isign: &[u32],
+    w2_osign: &[u32],
+    out_bf16: &mut [u16],
+) -> Result<(), MetalError> {
+    raw::oxil_metal_m5_verify_fitq_moe(
+        t,
+        num_experts,
+        top_k,
+        latent_dim,
+        inter_dim,
+        w1_code,
+        w2_code,
+        w1_rot_in,
+        w2_rot_in,
+        force_mixed,
+        clamp_scale,
+        x_bf16,
+        topk_ids,
+        topk_weights,
+        w1_words,
+        w1_rscale,
+        w1_isign,
+        w1_osign,
+        w2_words,
+        w2_rscale,
+        w2_isign,
+        w2_osign,
+        out_bf16,
+    )?;
+    Ok(())
 }
 
 /// Owned handle to a zero-copy Direct Metal 4 Mistral 5 engine (`Send + Sync`, mutex-guarded in C++).

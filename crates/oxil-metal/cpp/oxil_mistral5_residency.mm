@@ -210,6 +210,16 @@ M5BufRef m5_resolve_buf_ref(
   return M5BufRef{sl.buf, sl.off};
 }
 
+std::uint64_t m5_resolve_nocopy_gpu_addr(
+    Mistral5EngineImpl& eng,
+    id<MTLDevice> dev,
+    std::uint32_t shard_idx,
+    std::uint64_t byte_offset,
+    std::size_t byte_len,
+    std::vector<id<MTLBuffer>>& used_bufs) {
+  return resolve_slice(eng, dev, shard_idx, byte_offset, byte_len, used_bufs, false).gpu_addr;
+}
+
 M5GpuLinear m5_resolve_linear(
     Mistral5EngineImpl& eng,
     id<MTLDevice> dev,
@@ -399,11 +409,13 @@ void m5_build_stages(
   const std::uint32_t n_blocks = static_cast<std::uint32_t>(dense_block_bufs.size());
 
   std::vector<id<MTLBuffer>> all_bufs;
-  bool any_q3 = false;
+  bool any_compact_experts = false;
   for (std::uint32_t bi = 0u; bi < n_blocks; ++bi) {
     all_bufs.insert(all_bufs.end(), dense_block_bufs[bi].begin(), dense_block_bufs[bi].end());
     all_bufs.insert(all_bufs.end(), expert_block_bufs[bi].begin(), expert_block_bufs[bi].end());
-    if (eng.blocks[bi].ffn_kind == 2u && eng.blocks[bi].experts_is_q3) any_q3 = true;
+    if (eng.blocks[bi].ffn_kind == 2u && eng.blocks[bi].expert_format != 0u) {
+      any_compact_experts = true;
+    }
   }
   all_bufs.insert(all_bufs.end(), head_bufs.begin(), head_bufs.end());
   m5_dedup_bufs(all_bufs);
@@ -422,7 +434,7 @@ void m5_build_stages(
   // Zero-thrash on-demand expert staging for native MXFP4 when full 63 GB exceeds working set (e.g. 64 GB Mac):
   // Keep 100% of dense layers + lm_head + as many full MoE layers as fit in `stream_budget` (~37 GiB)
   // permanently resident, and stream ONLY the active top-10 experts (~33 MB/layer) for the ~8-10 tail blocks!
-  if (!any_q3) {
+  if (!any_compact_experts) {
     std::vector<id<MTLBuffer>> cur = head_bufs;
     for (std::uint32_t bi = 0u; bi < n_blocks; ++bi) {
       cur.insert(cur.end(), dense_block_bufs[bi].begin(), dense_block_bufs[bi].end());

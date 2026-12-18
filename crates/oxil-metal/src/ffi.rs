@@ -332,6 +332,30 @@ pub(crate) mod raw {
     }
 
     #[derive(Clone, Default)]
+    struct M5FitqExpertDesc {
+        w1_words_shard: u32,
+        w1_words_off: u64,
+        w1_rscale_shard: u32,
+        w1_rscale_off: u64,
+        w1_isign_shard: u32,
+        w1_isign_off: u64,
+        w1_osign_shard: u32,
+        w1_osign_off: u64,
+        w1_code: u8,
+        w1_rot_in: u16,
+        w2_words_shard: u32,
+        w2_words_off: u64,
+        w2_rscale_shard: u32,
+        w2_rscale_off: u64,
+        w2_isign_shard: u32,
+        w2_isign_off: u64,
+        w2_osign_shard: u32,
+        w2_osign_off: u64,
+        w2_code: u8,
+        w2_rot_in: u16,
+    }
+
+    #[derive(Clone, Default)]
     struct M5BlockDesc {
         block_idx: u32,
         is_dsa: bool,
@@ -381,8 +405,9 @@ pub(crate) mod raw {
         moe_latent_norm: M5TensorRef,
         shared_w1: M5LinearDesc,
         shared_w2: M5LinearDesc,
-        experts_is_q3: bool,
+        expert_format: u8,
         experts: Vec<M5ExpertDesc>,
+        fitq_experts: Vec<M5FitqExpertDesc>,
     }
 
     #[derive(Clone, Default)]
@@ -416,8 +441,9 @@ pub(crate) mod raw {
         moe_latent_norm: M5TensorRef,
         shared_w1: M5LinearDesc,
         shared_w2: M5LinearDesc,
-        experts_is_q3: bool,
+        expert_format: u8,
         experts: Vec<M5ExpertDesc>,
+        fitq_experts: Vec<M5FitqExpertDesc>,
     }
 
     #[derive(Clone)]
@@ -656,6 +682,33 @@ pub(crate) mod raw {
         fn oxil_metal_m5_commit_spec(handle: u64, accepted_tokens: &[u32]) -> Result<()>;
         fn oxil_metal_m5_mem_stats(handle: u64) -> Result<M5MemStats>;
         fn oxil_metal_m5_copy_last_hidden(handle: u64, out_hidden: &mut [f32]) -> Result<()>;
+
+        #[allow(clippy::too_many_arguments)]
+        fn oxil_metal_m5_verify_fitq_moe(
+            t: u32,
+            num_experts: u32,
+            top_k: u32,
+            latent_dim: u32,
+            inter_dim: u32,
+            w1_code: u32,
+            w2_code: u32,
+            w1_rot_in: u32,
+            w2_rot_in: u32,
+            force_mixed: bool,
+            clamp_scale: f32,
+            x_bf16: &[u16],
+            topk_ids: &[u32],
+            topk_weights: &[f32],
+            w1_words: &[u32],
+            w1_rscale: &[f32],
+            w1_isign: &[u32],
+            w1_osign: &[u32],
+            w2_words: &[u32],
+            w2_rscale: &[f32],
+            w2_isign: &[u32],
+            w2_osign: &[u32],
+            out_bf16: &mut [u16],
+        ) -> Result<()>;
 
         fn oxil_metal_fitq_encode_tiles(
             code_id: u32,

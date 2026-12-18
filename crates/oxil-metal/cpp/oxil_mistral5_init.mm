@@ -298,10 +298,16 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
           gb.moe_latent_norm = m5_resolve_buf_ref(*eng, dev, bd.moe_latent_norm, eng->moe_latent_dim * 2u, bbufs);
           gb.shared_w1 = m5_resolve_linear(*eng, dev, bd.shared_w1, q_fp8, bbufs);
           gb.shared_w2 = m5_resolve_linear(*eng, dev, bd.shared_w2, q_fp8, bbufs);
-          gb.experts_is_q3 = bd.experts_is_q3;
-          gb.expert_ptrs_buf = m5_build_expert_ptrs_buf(*eng, dev, bd.experts, bd.experts_is_q3, ebufs);
+          gb.expert_format = bd.expert_format;
+          if (bd.expert_format == 2u) {
+            gb.expert_ptrs_buf = m5_build_fitq_expert_ptrs_buf(
+                *eng, dev, bd.fitq_experts, ebufs, gb.fitq_w1_code, gb.fitq_w2_code);
+          } else {
+            gb.expert_ptrs_buf = m5_build_expert_ptrs_buf(
+                *eng, dev, bd.experts, bd.expert_format == 1u, ebufs);
+          }
           eng->owned_weight_bufs.push_back(gb.expert_ptrs_buf);
-          if (!bd.experts_is_q3) {
+          if (bd.expert_format == 0u) {
             gb.host_mxfp4_experts.reserve(bd.experts.size());
             for (const auto& ex : bd.experts) {
               gb.host_mxfp4_experts.push_back(M5HostExpertLoc{
@@ -353,8 +359,14 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
       m.moe_latent_norm = m5_resolve_buf_ref(*eng, dev, init.mtp.moe_latent_norm, eng->moe_latent_dim * 2u, mb);
       m.shared_w1 = m5_resolve_linear(*eng, dev, init.mtp.shared_w1, q_fp8, mb);
       m.shared_w2 = m5_resolve_linear(*eng, dev, init.mtp.shared_w2, q_fp8, mb);
-      m.experts_is_q3 = init.mtp.experts_is_q3;
-      m.expert_ptrs_buf = m5_build_expert_ptrs_buf(*eng, dev, init.mtp.experts, init.mtp.experts_is_q3, mb);
+      m.expert_format = init.mtp.expert_format;
+      if (init.mtp.expert_format == 2u) {
+        m.expert_ptrs_buf = m5_build_fitq_expert_ptrs_buf(
+            *eng, dev, init.mtp.fitq_experts, mb, m.fitq_w1_code, m.fitq_w2_code);
+      } else {
+        m.expert_ptrs_buf = m5_build_expert_ptrs_buf(
+            *eng, dev, init.mtp.experts, init.mtp.expert_format == 1u, mb);
+      }
       eng->owned_weight_bufs.push_back(m.expert_ptrs_buf);
       m5_dedup_bufs(mb);
     }

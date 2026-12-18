@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::ModelError;
+use crate::fitq::OqhConfig;
 
 /// Mixer kernel type for a Mistral 5 decoder block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +54,8 @@ pub enum Mistral5ExpertFormat {
     Mxfp4,
     /// OXIL `Q3-Mixed` packed 3-bit affine (`group_size=64`) on trunk MoE experts (`MTP` stays MXFP4).
     AffineQ3Gs64,
+    /// FITQ v1.0 / `oQh` v2 Hadamard-rotated trellis experts (`t2..t6`, `rot_out=128`).
+    FitqOqhV2,
 }
 
 /// Parsed `params.json` for Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview` and OXIL quantizations).
@@ -131,8 +134,10 @@ pub struct Mistral5Config {
     pub mtp_is_moe: bool,
     /// Whether MTP uses shortcut residual routing (`true`).
     pub mtp_shortcut_moe: bool,
-    /// Routed expert weight format (`Mxfp4` or `AffineQ3Gs64`).
+    /// Routed expert weight format (`Mxfp4`, `AffineQ3Gs64`, or `FitqOqhV2`).
     pub expert_format: Mistral5ExpertFormat,
+    /// Optional parsed `omlx_oqh` v2 metadata (from `omlx_oqh.json` or `params.json["omlx_oqh"]`).
+    pub oqh: Option<OqhConfig>,
     /// Parsed decoder block specifications (`40` on Nano).
     pub blocks: Vec<Mistral5BlockSpec>,
     /// Raw `hybrid_layer_pattern` string.
@@ -289,16 +294,29 @@ impl Mistral5Config {
         val.get("hybrid_layer_pattern").is_some() && val.get("gdp").is_some()
     }
 
-    /// Loads and validates `params.json` from `model_dir`.
+    /// Loads and validates `params.json` (plus optional standalone `omlx_oqh.json`) from `model_dir`.
     pub fn load(model_dir: &Path) -> Result<Self, ModelError> {
         let path = model_dir.join("params.json");
         let raw =
             fs::read_to_string(&path).map_err(|source| ModelError::ConfigIo { path, source })?;
-        Self::from_json_str(&raw)
+        let mut cfg = Self::from_json_str(&raw)?;
+        let oqh_path = model_dir.join("omlx_oqh.json");
+        if oqh_path.is_file() {
+            let oqh_raw = fs::read_to_string(&oqh_path).map_err(|source| ModelError::ConfigIo {
+                path: oqh_path,
+                source,
+            })?;
+            let val: serde_json::Value = serde_json::from_str(&oqh_raw)?;
+            cfg.oqh = Some(OqhConfig::parse_from_object(&val)?);
+            cfg.expert_format = Mistral5ExpertFormat::FitqOqhV2;
+        }
+        Ok(cfg)
     }
 
     /// Parses a `params.json` payload into a validated [`Mistral5Config`].
     pub fn from_json_str(raw: &str) -> Result<Self, ModelError> {
+        let root_val: serde_json::Value = serde_json::from_str(raw)?;
+        let oqh = OqhConfig::parse_from_root(&root_val)?;
         let r: RawParamsJson = serde_json::from_str(raw)?;
         if r.hybrid_layer_pattern.len() != r.n_layers {
             return Err(ModelError::InvalidShape(format!(
@@ -308,13 +326,18 @@ impl Mistral5Config {
             )));
         }
         let blocks = parse_mistral5_blocks(&r.hybrid_layer_pattern, r.dsa.sharing.as_deref())?;
-        let expert_format = match r
-            .oxil_quant
-            .as_ref()
-            .and_then(|q| q.experts_format.as_deref())
-        {
-            Some("affine_q3_gs64") => Mistral5ExpertFormat::AffineQ3Gs64,
-            _ => Mistral5ExpertFormat::Mxfp4,
+        let expert_format = if oqh.is_some() {
+            Mistral5ExpertFormat::FitqOqhV2
+        } else {
+            match r
+                .oxil_quant
+                .as_ref()
+                .and_then(|q| q.experts_format.as_deref())
+            {
+                Some("affine_q3_gs64") => Mistral5ExpertFormat::AffineQ3Gs64,
+                Some("fitq_oqh_v2") => Mistral5ExpertFormat::FitqOqhV2,
+                _ => Mistral5ExpertFormat::Mxfp4,
+            }
         };
         let mtp = r.mtp.unwrap_or(RawMtp {
             n_layers: 0,
@@ -362,6 +385,7 @@ impl Mistral5Config {
             mtp_is_moe: mtp.is_moe,
             mtp_shortcut_moe: mtp.shortcut_moe,
             expert_format,
+            oqh,
             blocks,
             hybrid_layer_pattern: r.hybrid_layer_pattern,
         })

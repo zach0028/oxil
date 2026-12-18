@@ -108,6 +108,12 @@ M5ScratchLayout compute_scratch_layout(const Mistral5EngineImpl& e, std::uint32_
   L.dedup_offs = alloc((std::size_t(e.moe_num_experts) + 1u) * sizeof(std::uint32_t));
   L.dedup_slots = alloc(std::size_t(T) * e.moe_top_k * sizeof(std::uint32_t));
   L.dedup_ind = alloc(64u);  // 4 x 16-byte aligned indirect dispatch args
+  // FITQ decode FP32 x_rot scratch (T <= 15) + T=1 split-K=4 accumulation buffer (120 KiB).
+  const std::size_t fitq_rot_bytes =
+      (T <= 15u) ? (std::size_t(T) * e.moe_top_k * std::max<std::size_t>(e.moe_inter_dim, e.moe_latent_dim) * 4u)
+                 : 256u;
+  L.fitq_rot = alloc(fitq_rot_bytes);
+  L.fitq_splitk = alloc(std::size_t(e.moe_top_k) * 4u * e.moe_latent_dim * 4u);
   // Dedicated non-aliasing Shortcut MoE scratch for concurrent MoE || Mixer execution (`T <= 4`).
   const std::size_t t_conc = std::min<std::size_t>(T, 4u);
   L.mws_gate = alloc(t_conc * e.moe_num_experts * sizeof(float));
@@ -554,10 +560,17 @@ void m5_encode_moe_routed_tail(
     const Mistral5PsoTable& psos,
     const Mistral5EngineImpl& e,
     const M5GpuLinear& up, const M5BufRef& latent_norm,
-    id<MTLBuffer> expert_ptrs_buf, bool experts_is_q3,
+    id<MTLBuffer> expert_ptrs_buf, std::uint8_t expert_format, int fitq_w1_code, int fitq_w2_code,
     id<MTLBuffer> routed_out_buf, std::size_t routed_out_off,
     const M5ScratchLayout& L,
     std::uint32_t T) {
+  if (expert_format == 2u) {
+    m5_encode_fitq_moe_routed_tail(
+        s, psos, e, up, latent_norm, expert_ptrs_buf, fitq_w1_code, fitq_w2_code,
+        routed_out_buf, routed_out_off, L, T);
+    return;
+  }
+  const bool experts_is_q3 = (expert_format == 1u);
   id<MTLBuffer> sc = e.scratch_buf;
   const M5MoeParamsHost mp{
       T, e.moe_top_k, e.moe_latent_dim, e.moe_inter_dim,
@@ -675,7 +688,7 @@ void m5_encode_moe_core(
     const M5GpuLinear& gate, const M5BufRef& router_bias_f32,
     const M5GpuLinear& down, const M5GpuLinear& up, const M5BufRef& latent_norm,
     const M5GpuLinear& shared_w1, const M5GpuLinear& shared_w2,
-    id<MTLBuffer> expert_ptrs_buf, bool experts_is_q3,
+    id<MTLBuffer> expert_ptrs_buf, std::uint8_t expert_format, int fitq_w1_code, int fitq_w2_code,
     id<MTLBuffer> ffn_in_buf, std::size_t ffn_in_off,
     id<MTLBuffer> shortcut_in_buf, std::size_t shortcut_in_off,
     id<MTLBuffer> routed_out_buf, std::size_t routed_out_off,
@@ -687,7 +700,7 @@ void m5_encode_moe_core(
       ffn_in_buf, ffn_in_off, shortcut_in_buf, shortcut_in_off,
       shared_out_buf, shared_out_off, L, T);
   m5_encode_moe_routed_tail(
-      s, psos, e, up, latent_norm, expert_ptrs_buf, experts_is_q3,
+      s, psos, e, up, latent_norm, expert_ptrs_buf, expert_format, fitq_w1_code, fitq_w2_code,
       routed_out_buf, routed_out_off, L, T);
 }
 
@@ -741,7 +754,7 @@ void m5_encode_mtp_layer(
       m.moe_gate, m.moe_router_bias_f32,
       m.moe_down, m.moe_up, m.moe_latent_norm,
       m.shared_w1, m.shared_w2,
-      m.expert_ptrs_buf, m.experts_is_q3,
+      m.expert_ptrs_buf, m.expert_format, m.fitq_w1_code, m.fitq_w2_code,
       sc, L.norm1, sc, sc_in_off,
       sc, L.upd1, sc, L.upd2,
       L, T);

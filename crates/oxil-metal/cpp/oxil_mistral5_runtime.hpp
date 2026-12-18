@@ -104,8 +104,10 @@ struct M5GpuBlock {
   M5GpuLinear moe_down, moe_up;
   M5BufRef moe_latent_norm;
   M5GpuLinear shared_w1, shared_w2;
-  id<MTLBuffer> expert_ptrs_buf = nil;  // [512] M5Mxfp4ExpertPtrs OR M5Q3ExpertPtrs
-  bool experts_is_q3 = false;
+  id<MTLBuffer> expert_ptrs_buf = nil;  // [512] M5Mxfp4ExpertPtrs / M5Q3ExpertPtrs / M5FitqExpertPtrs
+  std::uint8_t expert_format = 0;       // 0 = MXFP4, 1 = Q3, 2 = FITQ (oQh v2)
+  int fitq_w1_code = -1;                // 0..6 homogeneous, -1 mixed
+  int fitq_w2_code = -1;
   bool stream_experts_ondemand = false;
   std::vector<M5HostExpertLoc> host_mxfp4_experts;
 };
@@ -128,7 +130,9 @@ struct M5GpuMtp {
   M5BufRef moe_latent_norm;
   M5GpuLinear shared_w1, shared_w2;
   id<MTLBuffer> expert_ptrs_buf = nil;
-  bool experts_is_q3 = false;
+  std::uint8_t expert_format = 0;
+  int fitq_w1_code = -1;
+  int fitq_w2_code = -1;
 };
 
 struct M5GdpLayerState {
@@ -313,6 +317,8 @@ struct M5ScratchLayout {
   std::size_t ws0, ws1, ws2, ws3, ws4, ws5, ws6, ws7, ws8, ws9, ws10, ws11, ws12;
   // Compact expert-dedup metadata (used for T = 2..15 & FITQ/Batching).
   std::size_t dedup_eids, dedup_offs, dedup_slots, dedup_ind;
+  // FITQ input-rotation scratch & T=1 split-K accumulation buffer.
+  std::size_t fitq_rot, fitq_splitk;
   // Dedicated non-aliasing Shortcut MoE scratch for concurrent MoE || Mixer execution (T <= 4).
   std::size_t mws_gate, mws_lat, mws_ids, mws_w, mws_mid, mws_slot_out, mws_routed, mws_routed_norm;
   std::size_t total_bytes;
@@ -327,6 +333,32 @@ M5BufRef m5_resolve_buf_ref(
     const M5TensorRef& r,
     std::size_t byte_len,
     std::vector<id<MTLBuffer>>& used_bufs);
+
+std::uint64_t m5_resolve_nocopy_gpu_addr(
+    Mistral5EngineImpl& eng,
+    id<MTLDevice> dev,
+    std::uint32_t shard_idx,
+    std::uint64_t byte_offset,
+    std::size_t byte_len,
+    std::vector<id<MTLBuffer>>& used_bufs);
+
+id<MTLBuffer> m5_build_fitq_expert_ptrs_buf(
+    Mistral5EngineImpl& eng,
+    id<MTLDevice> dev,
+    const rust::Vec<M5FitqExpertDesc>& experts,
+    std::vector<id<MTLBuffer>>& used_bufs,
+    int& out_w1_code,
+    int& out_w2_code);
+
+void m5_encode_fitq_moe_routed_tail(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const Mistral5EngineImpl& e,
+    const M5GpuLinear& up, const M5BufRef& latent_norm,
+    id<MTLBuffer> expert_ptrs_buf, int w1_code, int w2_code,
+    id<MTLBuffer> routed_out_buf, std::size_t routed_out_off,
+    const M5ScratchLayout& L,
+    std::uint32_t T);
 
 M5GpuLinear m5_resolve_linear(
     Mistral5EngineImpl& eng,
@@ -475,7 +507,7 @@ void m5_encode_moe_routed_tail(
     const Mistral5PsoTable& psos,
     const Mistral5EngineImpl& e,
     const M5GpuLinear& up, const M5BufRef& latent_norm,
-    id<MTLBuffer> expert_ptrs_buf, bool experts_is_q3,
+    id<MTLBuffer> expert_ptrs_buf, std::uint8_t expert_format, int fitq_w1_code, int fitq_w2_code,
     id<MTLBuffer> routed_out_buf, std::size_t routed_out_off,
     const M5ScratchLayout& L,
     std::uint32_t T);
@@ -487,7 +519,7 @@ void m5_encode_moe_core(
     const M5GpuLinear& gate, const M5BufRef& router_bias_f32,
     const M5GpuLinear& down, const M5GpuLinear& up, const M5BufRef& latent_norm,
     const M5GpuLinear& shared_w1, const M5GpuLinear& shared_w2,
-    id<MTLBuffer> expert_ptrs_buf, bool experts_is_q3,
+    id<MTLBuffer> expert_ptrs_buf, std::uint8_t expert_format, int fitq_w1_code, int fitq_w2_code,
     id<MTLBuffer> ffn_in_buf, std::size_t ffn_in_off,
     id<MTLBuffer> shortcut_in_buf, std::size_t shortcut_in_off,
     id<MTLBuffer> routed_out_buf, std::size_t routed_out_off,

@@ -7,6 +7,8 @@
 mod builder;
 mod chat_template;
 mod config;
+#[cfg(test)]
+mod fitq_tests;
 mod loader;
 mod tekken;
 
