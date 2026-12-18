@@ -5,7 +5,9 @@
 #include "shaders/mistral5_dsa.hpp"
 #include "shaders/mistral5_gdp.hpp"
 #include "shaders/mistral5_linear.hpp"
+#include "shaders/mistral5_lm_head.hpp"
 #include "shaders/mistral5_moe.hpp"
+#include "shaders/mistral5_moe_dedup.hpp"
 #include "shaders/mistral5_moe_grouped.hpp"
 
 #include <algorithm>
@@ -167,7 +169,8 @@ void populate_residency_set(
   for (id<MTLBuffer> b : weight_bufs) add(b);
   for (const auto& g : eng.gdp_states) {
     add(g.conv_state); add(g.ssm_state);
-    add(g.step_conv_snap); add(g.step_ssm_snap);
+    add(g.step_conv_snap);
+    add(g.spec_k_buf); add(g.spec_v_buf); add(g.spec_g_buf); add(g.spec_beta_buf);
   }
   for (const auto& c : eng.dsa_caches) { add(c.kv_buf); add(c.idx_k_buf); }
   add(eng.mtp_dsa_cache.kv_buf); add(eng.mtp_dsa_cache.idx_k_buf);
@@ -502,9 +505,11 @@ Mistral5PsoTable& mistral5_psos() {
   auto& ctx = OxilContext::instance();
   const std::string c_src = build_mistral5_common_source();
   const std::string l_src = build_mistral5_linear_source();
+  const std::string lh_src = build_mistral5_lm_head_source();
   const std::string g_src = build_mistral5_gdp_source();
   const std::string d_src = build_mistral5_dsa_source();
   const std::string m_src = build_mistral5_moe_source();
+  const std::string md_src = build_mistral5_moe_dedup_source();
   const std::string mg_src = build_mistral5_moe_grouped_source();
 
   auto get = [&](const char* key, const std::string& src, const char* fn) {
@@ -513,37 +518,49 @@ Mistral5PsoTable& mistral5_psos() {
   tbl.embed_init = get("m5_embed_init", c_src, "oxil_m5_embed_init");
   tbl.wide_read_norm = get("m5_wide_read_norm", c_src, "oxil_m5_wide_read_norm");
   tbl.wide_write = get("m5_wide_write", c_src, "oxil_m5_wide_write");
+  tbl.wide_write_read_norm = get("m5_wide_write_read_norm", c_src, "oxil_m5_wide_write_read_norm");
   tbl.rmsnorm = get("m5_rmsnorm", c_src, "oxil_m5_rmsnorm");
   tbl.mtp_concat_norm = get("m5_mtp_concat_norm", c_src, "oxil_m5_mtp_concat_norm");
   tbl.add_bf16 = get("m5_add_bf16", c_src, "oxil_m5_add_bf16");
   tbl.bf16_gemv = get("m5_bf16_gemv", l_src, "oxil_m5_bf16_gemv");
   tbl.bf16_gemv_t4 = get("m5_bf16_gemv_t4", l_src, "oxil_m5_bf16_gemv_t4");
-  tbl.fp8_gemv = get("m5_fp8_gemv", l_src, "oxil_m5_fp8_gemv");
-  tbl.fp8_gemv_t4 = get("m5_fp8_gemv_t4", l_src, "oxil_m5_fp8_gemv_t4");
+  tbl.fp8_gemv = get("m5_fp8_gemv_v2", l_src, "oxil_m5_fp8_gemv");
+  tbl.fp8_gemv_t4 = get("m5_fp8_gemv_t4_v3", l_src, "oxil_m5_fp8_gemv_t4");
   tbl.bf16_gemm_mma = get("m5_bf16_gemm_mma", l_src, "oxil_m5_bf16_gemm_mma");
-  tbl.fp8_gemm_mma = get("m5_fp8_gemm_mma", l_src, "oxil_m5_fp8_gemm_mma");
+  tbl.fp8_gemm_mma = get("m5_fp8_gemm_mma_v2", l_src, "oxil_m5_fp8_gemm_mma");
+  tbl.fp8_lm_head_argmax = get("m5_fp8_lm_head_argmax_v3", lh_src, "oxil_m5_fp8_lm_head_argmax");
+  tbl.bf16_lm_head_argmax = get("m5_bf16_lm_head_argmax_v3", lh_src, "oxil_m5_bf16_lm_head_argmax");
+  tbl.quant_lm_head_q3 = get("m5_quant_lm_head_q3", lh_src, "oxil_m5_quant_lm_head_q3");
+  tbl.q3_lm_head_argmax = get("m5_q3_lm_head_argmax", lh_src, "oxil_m5_q3_lm_head_argmax");
   tbl.argmax_s1 = get("m5_argmax_s1", l_src, "oxil_m5_argmax_s1");
   tbl.argmax_s2 = get("m5_argmax_s2", l_src, "oxil_m5_argmax_s2");
   tbl.gdp_prep = get("m5_gdp_prep", g_src, "oxil_m5_gdp_prep");
-  tbl.gdp_recur_h3 = get("m5_gdp_recur_h3", g_src, "oxil_m5_gdp_recur_h3");
+  tbl.gdp_recur_h3 = get("m5_gdp_recur_h3_v2", g_src, "oxil_m5_gdp_recur_h3");
+  tbl.gdp_commit_replay = get("m5_gdp_commit_replay", g_src, "oxil_m5_gdp_commit_replay");
   tbl.gdp_gated_rmsnorm = get("m5_gdp_gated_rmsnorm", g_src, "oxil_m5_gdp_gated_rmsnorm");
   tbl.layernorm = get("m5_layernorm", d_src, "oxil_m5_layernorm");
   tbl.dsa_idx_k_write = get("m5_dsa_idx_k_write", d_src, "oxil_m5_dsa_idx_k_write");
   tbl.dsa_kv_write = get("m5_dsa_kv_write", d_src, "oxil_m5_dsa_kv_write");
-  tbl.dsa_idx_scores = get("m5_dsa_idx_scores", d_src, "oxil_m5_dsa_idx_scores");
+  tbl.dsa_idx_scores = get("m5_dsa_idx_scores_v2", d_src, "oxil_m5_dsa_idx_scores");
   tbl.dsa_topk_select = get("m5_dsa_topk_select", d_src, "oxil_m5_dsa_topk_select");
-  tbl.dsa_attn_splitk = get("m5_dsa_attn_splitk", d_src, "oxil_m5_dsa_attn_splitk");
+  tbl.dsa_attn_splitk = get("m5_dsa_attn_splitk_v2", d_src, "oxil_m5_dsa_attn_splitk");
   tbl.dsa_attn_reduce = get("m5_dsa_attn_reduce", d_src, "oxil_m5_dsa_attn_reduce");
+  tbl.dsa_attn_mqa_prefill = get("m5_dsa_attn_mqa_prefill", d_src, "oxil_m5_dsa_attn_mqa_prefill");
   tbl.moe_router = get("m5_moe_router", m_src, "oxil_m5_moe_router");
   tbl.moe_w1_mxfp4 = get("m5_moe_w1_mxfp4", m_src, "oxil_m5_moe_w1_mxfp4");
   tbl.moe_w2_mxfp4 = get("m5_moe_w2_mxfp4", m_src, "oxil_m5_moe_w2_mxfp4");
   tbl.moe_w1_q3 = get("m5_moe_w1_q3", m_src, "oxil_m5_moe_w1_q3");
   tbl.moe_w2_q3 = get("m5_moe_w2_q3", m_src, "oxil_m5_moe_w2_q3");
+  tbl.moe_bucket_compact = get("m5_moe_bucket_compact", md_src, "oxil_m5_moe_bucket_compact");
+  tbl.moe_w1_q3_dedup = get("m5_moe_w1_q3_dedup_v3", md_src, "oxil_m5_moe_w1_q3_dedup");
+  tbl.moe_w2_q3_dedup = get("m5_moe_w2_q3_dedup_v3", md_src, "oxil_m5_moe_w2_q3_dedup");
+  tbl.moe_w1_mxfp4_dedup = get("m5_moe_w1_mxfp4_dedup_v3", md_src, "oxil_m5_moe_w1_mxfp4_dedup");
+  tbl.moe_w2_mxfp4_dedup = get("m5_moe_w2_mxfp4_dedup_v3", md_src, "oxil_m5_moe_w2_mxfp4_dedup");
   tbl.moe_bucket_slots = get("m5_moe_bucket_slots", mg_src, "oxil_m5_moe_bucket_slots");
-  tbl.moe_w1_mxfp4_grp = get("m5_moe_w1_mxfp4_grp", mg_src, "oxil_m5_moe_w1_mxfp4_grp");
-  tbl.moe_w2_mxfp4_grp = get("m5_moe_w2_mxfp4_grp", mg_src, "oxil_m5_moe_w2_mxfp4_grp");
-  tbl.moe_w1_q3_grp = get("m5_moe_w1_q3_grp", mg_src, "oxil_m5_moe_w1_q3_grp");
-  tbl.moe_w2_q3_grp = get("m5_moe_w2_q3_grp", mg_src, "oxil_m5_moe_w2_q3_grp");
+  tbl.moe_w1_mxfp4_grp = get("m5_moe_w1_mxfp4_grp_v2", mg_src, "oxil_m5_moe_w1_mxfp4_grp");
+  tbl.moe_w2_mxfp4_grp = get("m5_moe_w2_mxfp4_grp_v2", mg_src, "oxil_m5_moe_w2_mxfp4_grp");
+  tbl.moe_w1_q3_grp = get("m5_moe_w1_q3_grp_v2", mg_src, "oxil_m5_moe_w1_q3_grp");
+  tbl.moe_w2_q3_grp = get("m5_moe_w2_q3_grp_v2", mg_src, "oxil_m5_moe_w2_q3_grp");
   tbl.moe_w2_reduce = get("m5_moe_w2_reduce", mg_src, "oxil_m5_moe_w2_reduce");
   ctx.flush_binary_archive();
   tbl.initialized = true;

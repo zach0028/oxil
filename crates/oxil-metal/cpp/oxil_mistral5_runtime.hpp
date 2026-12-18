@@ -135,7 +135,10 @@ struct M5GdpLayerState {
   id<MTLBuffer> conv_state = nil;      // [3, 16896] BF16
   id<MTLBuffer> ssm_state = nil;       // [24, 64, 128] FP32
   id<MTLBuffer> step_conv_snap = nil;  // [4, 3, 16896] BF16 (speculative verify)
-  id<MTLBuffer> step_ssm_snap = nil;   // [4, 24, 64, 128] FP32 (speculative verify)
+  id<MTLBuffer> spec_k_buf = nil;      // [4, 24, 3, 128] BF16 (73.7 KB, GPU commit replay)
+  id<MTLBuffer> spec_v_buf = nil;      // [4, 24, 3, 64] BF16  (36.9 KB, GPU commit replay)
+  id<MTLBuffer> spec_g_buf = nil;      // [4, 24] FP32         (384 B, GPU commit replay)
+  id<MTLBuffer> spec_beta_buf = nil;   // [4, 24, 3] FP32      (1.15 KB, GPU commit replay)
 };
 
 struct M5DsaLayerCache {
@@ -149,6 +152,7 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> embed_init = nil;
   id<MTLComputePipelineState> wide_read_norm = nil;
   id<MTLComputePipelineState> wide_write = nil;
+  id<MTLComputePipelineState> wide_write_read_norm = nil;
   id<MTLComputePipelineState> rmsnorm = nil;
   id<MTLComputePipelineState> mtp_concat_norm = nil;
   id<MTLComputePipelineState> add_bf16 = nil;
@@ -158,10 +162,15 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> fp8_gemv_t4 = nil;
   id<MTLComputePipelineState> bf16_gemm_mma = nil;
   id<MTLComputePipelineState> fp8_gemm_mma = nil;
+  id<MTLComputePipelineState> fp8_lm_head_argmax = nil;
+  id<MTLComputePipelineState> bf16_lm_head_argmax = nil;
+  id<MTLComputePipelineState> quant_lm_head_q3 = nil;
+  id<MTLComputePipelineState> q3_lm_head_argmax = nil;
   id<MTLComputePipelineState> argmax_s1 = nil;
   id<MTLComputePipelineState> argmax_s2 = nil;
   id<MTLComputePipelineState> gdp_prep = nil;
   id<MTLComputePipelineState> gdp_recur_h3 = nil;
+  id<MTLComputePipelineState> gdp_commit_replay = nil;
   id<MTLComputePipelineState> gdp_gated_rmsnorm = nil;
   id<MTLComputePipelineState> layernorm = nil;
   id<MTLComputePipelineState> dsa_idx_k_write = nil;
@@ -170,11 +179,17 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> dsa_topk_select = nil;
   id<MTLComputePipelineState> dsa_attn_splitk = nil;
   id<MTLComputePipelineState> dsa_attn_reduce = nil;
+  id<MTLComputePipelineState> dsa_attn_mqa_prefill = nil;
   id<MTLComputePipelineState> moe_router = nil;
   id<MTLComputePipelineState> moe_w1_mxfp4 = nil;
   id<MTLComputePipelineState> moe_w2_mxfp4 = nil;
   id<MTLComputePipelineState> moe_w1_q3 = nil;
   id<MTLComputePipelineState> moe_w2_q3 = nil;
+  id<MTLComputePipelineState> moe_bucket_compact = nil;
+  id<MTLComputePipelineState> moe_w1_q3_dedup = nil;
+  id<MTLComputePipelineState> moe_w2_q3_dedup = nil;
+  id<MTLComputePipelineState> moe_w1_mxfp4_dedup = nil;
+  id<MTLComputePipelineState> moe_w2_mxfp4_dedup = nil;
   id<MTLComputePipelineState> moe_bucket_slots = nil;
   id<MTLComputePipelineState> moe_w1_mxfp4_grp = nil;
   id<MTLComputePipelineState> moe_w2_mxfp4_grp = nil;
@@ -229,6 +244,11 @@ struct Mistral5EngineImpl {
   M5BufRef wide_readout_logit;
   M5BufRef final_norm;
   M5GpuLinear lm_head;
+  // Lossless Q3 full-vocab draft shadow of `lm_head` (~336 MiB, attached ONLY to `mtp_res_set`).
+  id<MTLBuffer> draft_lm_q3_w = nil;
+  id<MTLBuffer> draft_lm_q3_s = nil;
+  id<MTLBuffer> draft_lm_q3_b = nil;
+  bool draft_lm_q3_ready = false;
   std::vector<M5GpuBlock> blocks;
   M5GpuMtp mtp;
 
@@ -240,6 +260,7 @@ struct Mistral5EngineImpl {
   std::uint32_t mtp_kv_pos = 0;
   std::uint32_t last_spec_len = 0;
   bool mtp_step0_synced = false;
+  std::uint32_t mtp_recent_high_tok = 0;
 
   // On-demand expert staging for overflow MXFP4 layers on 64 GB Macs (zero SSD thrashing!)
   id<MTLBuffer> staged_experts_buf = nil;
@@ -290,6 +311,10 @@ struct M5ScratchLayout {
   std::size_t final_h_prev;
   std::size_t final_h;
   std::size_t ws0, ws1, ws2, ws3, ws4, ws5, ws6, ws7, ws8, ws9, ws10, ws11, ws12;
+  // Compact expert-dedup metadata (used for T = 2..15 & FITQ/Batching).
+  std::size_t dedup_eids, dedup_offs, dedup_slots, dedup_ind;
+  // Dedicated non-aliasing Shortcut MoE scratch for concurrent MoE || Mixer execution (T <= 4).
+  std::size_t mws_gate, mws_lat, mws_ids, mws_w, mws_mid, mws_slot_out, mws_routed, mws_routed_norm;
   std::size_t total_bytes;
 };
 
@@ -368,6 +393,41 @@ void m5_encode_argmax(
     std::size_t out_ids_off,
     std::uint32_t T,
     std::uint32_t V);
+
+void m5_encode_lm_head_argmax(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    id<MTLBuffer> x_buf, std::size_t x_off,
+    const M5GpuLinear& lm_head,
+    id<MTLBuffer> blk_v,
+    id<MTLBuffer> blk_i,
+    id<MTLBuffer> out_ids,
+    std::size_t out_ids_off,
+    std::uint32_t T,
+    std::uint32_t V_scan);
+
+void m5_encode_gdp_and_moe_concurrent(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const Mistral5EngineImpl& e,
+    const M5GpuBlock& b,
+    const M5GdpLayerState& st,
+    const M5ScratchLayout& L,
+    std::uint32_t T,
+    bool save_snaps);
+
+void m5_encode_wide_write_read_next(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const Mistral5EngineImpl& eng,
+    id<MTLBuffer> sc,
+    const M5ScratchLayout& L,
+    const M5BufRef& write_logit,
+    const M5BufRef& ret_logit,
+    bool has_extra,
+    std::uint32_t T,
+    std::uint32_t bi,
+    const M5ExecStage& st);
 
 void m5_encode_gdp_core(
     OxilCommandStream& s,

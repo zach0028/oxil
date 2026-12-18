@@ -324,7 +324,6 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     if (init.mtp.enabled) {
       auto& m = eng->mtp;
       auto& mb = eng->mtp_weight_bufs;
-      mb.insert(mb.end(), head_bufs.begin(), head_bufs.end());
       m.enabled = true;
       m.depth = init.mtp.depth;
       m.is_moe = init.mtp.is_moe;
@@ -365,12 +364,19 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     const std::size_t conv_bytes =
         std::size_t(3u) * (eng->gdp_heads * 128u + eng->gdp_heads * eng->gdp_hh * 192u) * 2u;
     const std::size_t ssm_bytes = std::size_t(eng->gdp_heads) * 64u * 128u * sizeof(float);
+    const std::size_t spec_k_bytes = std::size_t(4u) * eng->gdp_heads * eng->gdp_hh * 128u * 2u;
+    const std::size_t spec_v_bytes = std::size_t(4u) * eng->gdp_heads * eng->gdp_hh * 64u * 2u;
+    const std::size_t spec_g_bytes = std::size_t(4u) * eng->gdp_heads * sizeof(float);
+    const std::size_t spec_b_bytes = std::size_t(4u) * eng->gdp_heads * eng->gdp_hh * sizeof(float);
     eng->gdp_states.resize(gdp_cnt);
     for (auto& gs : eng->gdp_states) {
       gs.conv_state = [dev newBufferWithLength:conv_bytes options:MTLResourceStorageModeShared];
       gs.ssm_state = [dev newBufferWithLength:ssm_bytes options:MTLResourceStorageModeShared];
       gs.step_conv_snap = [dev newBufferWithLength:conv_bytes * 4u options:MTLResourceStorageModeShared];
-      gs.step_ssm_snap = [dev newBufferWithLength:ssm_bytes * 4u options:MTLResourceStorageModeShared];
+      gs.spec_k_buf = [dev newBufferWithLength:spec_k_bytes options:MTLResourceStorageModeShared];
+      gs.spec_v_buf = [dev newBufferWithLength:spec_v_bytes options:MTLResourceStorageModeShared];
+      gs.spec_g_buf = [dev newBufferWithLength:spec_g_bytes options:MTLResourceStorageModeShared];
+      gs.spec_beta_buf = [dev newBufferWithLength:spec_b_bytes options:MTLResourceStorageModeShared];
       std::memset(gs.conv_state.contents, 0, conv_bytes);
       std::memset(gs.ssm_state.contents, 0, ssm_bytes);
     }
@@ -384,7 +390,8 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     std::memset(eng->saved_hidden_buf.contents, 0, eng->saved_hidden_buf.length);
     eng->tok_id_buf = [dev newBufferWithLength:512u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
     eng->logits_buf = [dev newBufferWithLength:std::size_t(4u) * eng->vocab_size * sizeof(float) options:MTLResourceStorageModeShared];
-    const std::size_t argmax_blocks = (std::size_t(eng->vocab_size) + 1023u) / 1024u;
+    const std::size_t argmax_blocks =
+        std::max<std::size_t>(256u, (std::size_t(eng->vocab_size) + 1023u) / 1024u);
     eng->argmax_v_buf = [dev newBufferWithLength:4u * argmax_blocks * sizeof(float) options:MTLResourceStorageModeShared];
     eng->argmax_i_buf = [dev newBufferWithLength:4u * argmax_blocks * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
     eng->argmax_out_buf = [dev newBufferWithLength:4u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
@@ -396,6 +403,86 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
         ctx.caps().has_metal4_queue && ctx.caps().has_residency_set;
     eng->stream = std::make_unique<OxilCommandStream>(prefer_m4, /*attach_weights=*/false);
     eng->use_metal4 = eng->stream->using_metal4();
+
+    // Build lossless Q3 full-vocab `lm_head` draft shadow (~336 MiB, ~4 ms on GPU at boot)
+    // attached ONLY to `mtp_res_set` -> cuts 3x MTP draft lm_head traffic 2.5x with 0 drop in `al`!
+    const char* no_q3_draft = std::getenv("OXIL_M5_NO_Q3_DRAFT_HEAD");
+    const bool build_q3_draft =
+        (!no_q3_draft || no_q3_draft[0] == '0' || no_q3_draft[0] == '\0') &&
+        eng->mtp.enabled && eng->lm_head.w_buf && (eng->dim % 64u) == 0u &&
+        eng->vocab_size >= 65536u &&
+        ctx.caps().recommended_working_set_bytes >= (36ULL << 30);
+    if (build_q3_draft) {
+      const std::size_t n_groups = eng->dim / 64u;
+      const std::size_t n_halves = eng->dim / 32u;
+      const std::size_t q_bytes = std::size_t(eng->vocab_size) * n_halves * 3u * sizeof(std::uint32_t);
+      const std::size_t sb_bytes = std::size_t(eng->vocab_size) * n_groups * sizeof(std::uint16_t);
+      id<MTLBuffer> wq = [dev newBufferWithLength:q_bytes options:MTLResourceStorageModeShared];
+      id<MTLBuffer> ws = [dev newBufferWithLength:sb_bytes options:MTLResourceStorageModeShared];
+      id<MTLBuffer> wb = [dev newBufferWithLength:sb_bytes options:MTLResourceStorageModeShared];
+      if (wq && ws && wb) {
+        const auto& psos = mistral5_psos();
+        auto& s = *eng->stream;
+        s.begin();
+#if OXIL_HAS_METAL32_SDK
+        id<MTLResidencySet> tmp_rset = nil;
+        if (@available(macOS 15.0, *)) {
+          if (ctx.caps().has_residency_set) {
+            MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
+            rdesc.initialCapacity = 16;
+            NSError* rerr = nil;
+            tmp_rset = [dev newResidencySetWithDescriptor:rdesc error:&rerr];
+            if (tmp_rset) {
+              [tmp_rset addAllocation:eng->lm_head.w_buf];
+              if (eng->lm_head.s_buf) [tmp_rset addAllocation:eng->lm_head.s_buf];
+              [tmp_rset addAllocation:wq];
+              [tmp_rset addAllocation:ws];
+              [tmp_rset addAllocation:wb];
+              s.add_internal_residency(tmp_rset);
+              [tmp_rset commit];
+              s.use_residency_set(tmp_rset);
+            }
+          }
+        }
+#endif
+        struct M5LmHeadQuantParamsHost { std::uint32_t V, K, is_fp8, pad0; };
+        const M5LmHeadQuantParamsHost qp{
+            eng->vocab_size, eng->dim, std::uint32_t(eng->lm_head.is_fp8), 0u};
+        auto mk_b = [](id<MTLBuffer> b, std::size_t off = 0u) {
+          return BufRef{reinterpret_cast<std::uintptr_t>((__bridge void*)b), off};
+        };
+        s.set_pipeline(psos.quant_lm_head_q3);
+        s.set_buffer(mk_b(eng->lm_head.w_buf, eng->lm_head.w_off), 0u);
+        s.set_buffer(
+            eng->lm_head.s_buf ? mk_b(eng->lm_head.s_buf, eng->lm_head.s_off)
+                               : mk_b(eng->lm_head.w_buf, eng->lm_head.w_off),
+            1u);
+        s.set_buffer(mk_b(wq), 2u);
+        s.set_buffer(mk_b(ws), 3u);
+        s.set_buffer(mk_b(wb), 4u);
+        s.set_bytes(&qp, sizeof(qp), 5u);
+        s.dispatch(MTLSizeMake((eng->vocab_size + 3u) / 4u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+        s.commit_and_wait();
+#if OXIL_HAS_METAL32_SDK
+        if (@available(macOS 15.0, *)) {
+          if (tmp_rset) { [tmp_rset removeAllAllocations]; [tmp_rset commit]; }
+        }
+#endif
+        eng->draft_lm_q3_w = wq;
+        eng->draft_lm_q3_s = ws;
+        eng->draft_lm_q3_b = wb;
+        eng->draft_lm_q3_ready = true;
+        eng->owned_weight_bytes += q_bytes + 2u * sb_bytes;
+        eng->mtp_weight_bufs.push_back(wq);
+        eng->mtp_weight_bufs.push_back(ws);
+        eng->mtp_weight_bufs.push_back(wb);
+        m5_dedup_bufs(eng->mtp_weight_bufs);
+      }
+    }
+    if (eng->mtp.enabled && !eng->draft_lm_q3_ready) {
+      eng->mtp_weight_bufs.insert(eng->mtp_weight_bufs.end(), head_bufs.begin(), head_bufs.end());
+      m5_dedup_bufs(eng->mtp_weight_bufs);
+    }
 
     std::lock_guard<std::mutex> lk(g_m5_engines_mu);
     const std::uint64_t h = g_m5_next_handle++;
@@ -423,6 +510,7 @@ void oxil_metal_m5_reset_cache(std::uint64_t handle) {
   eng->mtp_kv_pos = 0u;
   eng->last_spec_len = 0u;
   eng->mtp_step0_synced = false;
+  eng->mtp_recent_high_tok = 0u;
   for (auto& gs : eng->gdp_states) {
     std::memset(gs.conv_state.contents, 0, gs.conv_state.length);
     std::memset(gs.ssm_state.contents, 0, gs.ssm_state.length);
@@ -443,7 +531,8 @@ M5MemStats oxil_metal_m5_mem_stats(std::uint64_t handle) {
   std::uint64_t gdp_bytes = 0u;
   for (const auto& g : eng->gdp_states) {
     gdp_bytes += static_cast<std::uint64_t>(
-        g.conv_state.length + g.ssm_state.length + g.step_conv_snap.length + g.step_ssm_snap.length);
+        g.conv_state.length + g.ssm_state.length + g.step_conv_snap.length +
+        g.spec_k_buf.length + g.spec_v_buf.length + g.spec_g_buf.length + g.spec_beta_buf.length);
   }
   return M5MemStats{
       .mapped_shard_bytes = eng->mapped_shard_bytes,

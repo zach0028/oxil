@@ -7,8 +7,9 @@
 namespace oxil::metal {
 
 // High-throughput `simdgroup_matrix` Grouped Shortcut Latent MoE prefill kernels (`T >= 16`).
-// Tile: BM=16 slots/expert, BN=32 output rows, BK=64 (1 Q3 group or 2 MXFP4 blocks), 4 SGs (128 threads).
-// Row-major `Bs[32][72]` with vectorized `half4` stores + hardware `simdgroup_load(..., true)` transpose!
+// Tile: BM=16 slots/expert, BN=64 output rows (2x wider than BN=32 -> halves `As` traffic & TGs!),
+// BK=64 (1 Q3 group or 2 MXFP4 blocks), 4 SGs (128 threads, each SG owns 2 N-tiles = 16 rows).
+// Union overlays `Cs[16][64]` (4 KB) onto `As[16][72] + Bs[64][72]` = 11.5 KB < 16 KB -> 2 TGs/core!
 inline std::string build_mistral5_moe_grouped_source() {
   std::string src = build_mistral5_preamble();
   src += R"(
@@ -37,6 +38,14 @@ struct M5Q3GrpPtrs {
   uint64_t w2_q;
   uint64_t w2_s;
   uint64_t w2_b;
+};
+
+union M5MoeGrpSmem {
+  struct {
+    half As[16][72];
+    half Bs[64][72];
+  } ab;
+  float Cs[16][64];
 };
 
 // Bucket `T * top_k` router slots by expert ID -> `expert_offsets[513]` & `sorted_slots[T*top_k]`.
@@ -82,12 +91,12 @@ kernel void oxil_m5_moe_bucket_slots(
 }
 
 // Helper: unpack 16 Q3 weights row-major into `Bs[r][q*16..q*16+15]` via vectorized `half4` stores!
-inline void m5_q3_unpack16_rowmajor(
+inline void m5_q3_unpack16_rowmajor64(
     const device uint* wq,
     const device ushort* ws,
     const device ushort* wb,
     uint gn, uint N, uint n_groups, uint g, uint q, uint r,
-    threadgroup half (&Bs)[32][72]) {
+    threadgroup half (&Bs)[64][72]) {
   threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&Bs[r][q << 4u]);
   if (gn >= N) {
     dst[0] = half4(0.0h); dst[1] = half4(0.0h); dst[2] = half4(0.0h); dst[3] = half4(0.0h);
@@ -119,11 +128,11 @@ inline void m5_q3_unpack16_rowmajor(
 }
 
 // Helper: unpack 16 MXFP4 weights row-major into `Bs[r][q*16..q*16+15]` via vectorized `half4` stores!
-inline void m5_mxfp4_unpack16_rowmajor(
+inline void m5_mxfp4_unpack16_rowmajor64(
     const device uint8_t* w,
     const device uint8_t* s,
     uint gn, uint N, uint cols, uint g, uint q, uint r,
-    threadgroup half (&Bs)[32][72]) {
+    threadgroup half (&Bs)[64][72]) {
   threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(&Bs[r][q << 4u]);
   if (gn >= N) {
     dst[0] = half4(0.0h); dst[1] = half4(0.0h); dst[2] = half4(0.0h); dst[3] = half4(0.0h);
@@ -172,7 +181,8 @@ inline void m5_load_as16(
   }
 }
 
-// Grouped MMA Q3 W1 (`768 -> 4096`) + clamped_relu2: BM=16, BN=32, BK=64.
+// Grouped MMA Q3 W1 (`768 -> 4096`) + clamped_relu2: BM=16, BN=64, BK=64.
+// Grid: {ceil(inter_dim / 64), 512, 1}, TG: {128, 1, 1}.
 kernel void oxil_m5_moe_w1_q3_grp(
     const device ushort* latent_in [[buffer(0)]],
     const device uint* expert_offsets [[buffer(1)]],
@@ -186,12 +196,10 @@ kernel void oxil_m5_moe_w1_q3_grp(
   const uint eid = tgp.y;
   const uint s0 = expert_offsets[eid];
   const uint s1 = expert_offsets[eid + 1u];
-  const uint n0 = tgp.x * 32u;
+  const uint n0 = tgp.x * 64u;
   if (s0 >= s1 || n0 >= p.inter_dim) return;
 
-  threadgroup half As[16][72];
-  threadgroup half Bs[32][72];
-  threadgroup float Cs[16][32];
+  threadgroup M5MoeGrpSmem smem;
   threadgroup uint batch_sl[16];
 
   const M5Q3GrpPtrs ep = eptrs[eid];
@@ -199,7 +207,7 @@ kernel void oxil_m5_moe_w1_q3_grp(
   const device ushort* ws = reinterpret_cast<const device ushort*>(ep.w1_s);
   const device ushort* wb = reinterpret_cast<const device ushort*>(ep.w1_b);
   const uint n_groups = p.latent_dim >> 6u;
-  const uint sg_n = sg * 8u;
+  const uint sg_n = sg * 16u;
   const uint b_r = tid >> 2u;
   const uint b_q = tid & 3u;
 
@@ -209,46 +217,56 @@ kernel void oxil_m5_moe_w1_q3_grp(
     if (tid < 16u) batch_sl[tid] = (tid < nb) ? sorted_slots[b + tid] : 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     for (uint g = 0u; g < n_groups; ++g) {
-      m5_load_as16(latent_in, batch_sl, nb, p.latent_dim, g << 6u, p.top_k, tid, As);
-      m5_q3_unpack16_rowmajor(wq, ws, wb, n0 + b_r, p.inter_dim, n_groups, g, b_q, b_r, Bs);
+      m5_load_as16(latent_in, batch_sl, nb, p.latent_dim, g << 6u, p.top_k, tid, smem.ab.As);
+      m5_q3_unpack16_rowmajor64(wq, ws, wb, n0 + b_r, p.inter_dim, n_groups, g, b_q, b_r, smem.ab.Bs);
+      m5_q3_unpack16_rowmajor64(wq, ws, wb, n0 + b_r + 32u, p.inter_dim, n_groups, g, b_q, b_r + 32u, smem.ab.Bs);
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #pragma unroll
       for (uint kk = 0u; kk < 64u; kk += 8u) {
-        simdgroup_half8x8 ma0, mb;
-        simdgroup_load(ma0, &As[0][kk], 72u);
-        simdgroup_load(mb, &Bs[sg_n][kk], 72u, ulong2(0), true);
-        simdgroup_multiply_accumulate(acc0, ma0, mb, acc0);
+        simdgroup_half8x8 ma0, mb0, mb1;
+        simdgroup_load(ma0, &smem.ab.As[0][kk], 72u);
+        simdgroup_load(mb0, &smem.ab.Bs[sg_n][kk], 72u, ulong2(0), true);
+        simdgroup_load(mb1, &smem.ab.Bs[sg_n + 8u][kk], 72u, ulong2(0), true);
+        simdgroup_multiply_accumulate(acc00, ma0, mb0, acc00);
+        simdgroup_multiply_accumulate(acc01, ma0, mb1, acc01);
         if (has_hi) {
           simdgroup_half8x8 ma1;
-          simdgroup_load(ma1, &As[8][kk], 72u);
-          simdgroup_multiply_accumulate(acc1, ma1, mb, acc1);
+          simdgroup_load(ma1, &smem.ab.As[8][kk], 72u);
+          simdgroup_multiply_accumulate(acc10, ma1, mb0, acc10);
+          simdgroup_multiply_accumulate(acc11, ma1, mb1, acc11);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    simdgroup_store(acc0, &Cs[0][sg_n], 32u);
-    if (has_hi) simdgroup_store(acc1, &Cs[8][sg_n], 32u);
+    simdgroup_store(acc00, &smem.Cs[0][sg_n], 64u);
+    simdgroup_store(acc01, &smem.Cs[0][sg_n + 8u], 64u);
+    if (has_hi) {
+      simdgroup_store(acc10, &smem.Cs[8][sg_n], 64u);
+      simdgroup_store(acc11, &smem.Cs[8][sg_n + 8u], 64u);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint idx = tid; idx < nb * 32u; idx += 128u) {
-      const uint r = idx >> 5u;
-      const uint c = idx & 31u;
+    for (uint idx = tid; idx < nb * 64u; idx += 128u) {
+      const uint r = idx >> 6u;
+      const uint c = idx & 63u;
       const uint gn = n0 + c;
       if (gn < p.inter_dim) {
         mid_out[size_t(batch_sl[r]) * size_t(p.inter_dim) + size_t(gn)] =
-            m5_bf16_st(m5_clamped_relu2(Cs[r][c], p.clamp_scale, p.inv_clamp));
+            m5_bf16_st(m5_clamped_relu2(smem.Cs[r][c], p.clamp_scale, p.inv_clamp));
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
-// Grouped MMA MXFP4 W1 (`768 -> 4096`) + clamped_relu2: BM=16, BN=32, BK=64.
+// Grouped MMA MXFP4 W1 (`768 -> 4096`) + clamped_relu2: BM=16, BN=64, BK=64.
 kernel void oxil_m5_moe_w1_mxfp4_grp(
     const device ushort* latent_in [[buffer(0)]],
     const device uint* expert_offsets [[buffer(1)]],
@@ -262,19 +280,17 @@ kernel void oxil_m5_moe_w1_mxfp4_grp(
   const uint eid = tgp.y;
   const uint s0 = expert_offsets[eid];
   const uint s1 = expert_offsets[eid + 1u];
-  const uint n0 = tgp.x * 32u;
+  const uint n0 = tgp.x * 64u;
   if (s0 >= s1 || n0 >= p.inter_dim) return;
 
-  threadgroup half As[16][72];
-  threadgroup half Bs[32][72];
-  threadgroup float Cs[16][32];
+  threadgroup M5MoeGrpSmem smem;
   threadgroup uint batch_sl[16];
 
   const M5Mxfp4GrpPtrs ep = eptrs[eid];
   const device uint8_t* w1 = reinterpret_cast<const device uint8_t*>(ep.w1);
   const device uint8_t* s1p = reinterpret_cast<const device uint8_t*>(ep.s1);
   const uint n_chunks = p.latent_dim >> 6u;
-  const uint sg_n = sg * 8u;
+  const uint sg_n = sg * 16u;
   const uint b_r = tid >> 2u;
   const uint b_q = tid & 3u;
 
@@ -284,46 +300,57 @@ kernel void oxil_m5_moe_w1_mxfp4_grp(
     if (tid < 16u) batch_sl[tid] = (tid < nb) ? sorted_slots[b + tid] : 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     for (uint g = 0u; g < n_chunks; ++g) {
-      m5_load_as16(latent_in, batch_sl, nb, p.latent_dim, g << 6u, p.top_k, tid, As);
-      m5_mxfp4_unpack16_rowmajor(w1, s1p, n0 + b_r, p.inter_dim, p.latent_dim, g, b_q, b_r, Bs);
+      m5_load_as16(latent_in, batch_sl, nb, p.latent_dim, g << 6u, p.top_k, tid, smem.ab.As);
+      m5_mxfp4_unpack16_rowmajor64(w1, s1p, n0 + b_r, p.inter_dim, p.latent_dim, g, b_q, b_r, smem.ab.Bs);
+      m5_mxfp4_unpack16_rowmajor64(w1, s1p, n0 + b_r + 32u, p.inter_dim, p.latent_dim, g, b_q, b_r + 32u, smem.ab.Bs);
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #pragma unroll
       for (uint kk = 0u; kk < 64u; kk += 8u) {
-        simdgroup_half8x8 ma0, mb;
-        simdgroup_load(ma0, &As[0][kk], 72u);
-        simdgroup_load(mb, &Bs[sg_n][kk], 72u, ulong2(0), true);
-        simdgroup_multiply_accumulate(acc0, ma0, mb, acc0);
+        simdgroup_half8x8 ma0, mb0, mb1;
+        simdgroup_load(ma0, &smem.ab.As[0][kk], 72u);
+        simdgroup_load(mb0, &smem.ab.Bs[sg_n][kk], 72u, ulong2(0), true);
+        simdgroup_load(mb1, &smem.ab.Bs[sg_n + 8u][kk], 72u, ulong2(0), true);
+        simdgroup_multiply_accumulate(acc00, ma0, mb0, acc00);
+        simdgroup_multiply_accumulate(acc01, ma0, mb1, acc01);
         if (has_hi) {
           simdgroup_half8x8 ma1;
-          simdgroup_load(ma1, &As[8][kk], 72u);
-          simdgroup_multiply_accumulate(acc1, ma1, mb, acc1);
+          simdgroup_load(ma1, &smem.ab.As[8][kk], 72u);
+          simdgroup_multiply_accumulate(acc10, ma1, mb0, acc10);
+          simdgroup_multiply_accumulate(acc11, ma1, mb1, acc11);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    simdgroup_store(acc0, &Cs[0][sg_n], 32u);
-    if (has_hi) simdgroup_store(acc1, &Cs[8][sg_n], 32u);
+    simdgroup_store(acc00, &smem.Cs[0][sg_n], 64u);
+    simdgroup_store(acc01, &smem.Cs[0][sg_n + 8u], 64u);
+    if (has_hi) {
+      simdgroup_store(acc10, &smem.Cs[8][sg_n], 64u);
+      simdgroup_store(acc11, &smem.Cs[8][sg_n + 8u], 64u);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint idx = tid; idx < nb * 32u; idx += 128u) {
-      const uint r = idx >> 5u;
-      const uint c = idx & 31u;
+    for (uint idx = tid; idx < nb * 64u; idx += 128u) {
+      const uint r = idx >> 6u;
+      const uint c = idx & 63u;
       const uint gn = n0 + c;
       if (gn < p.inter_dim) {
         mid_out[size_t(batch_sl[r]) * size_t(p.inter_dim) + size_t(gn)] =
-            m5_bf16_st(m5_clamped_relu2(Cs[r][c], p.clamp_scale, p.inv_clamp));
+            m5_bf16_st(m5_clamped_relu2(smem.Cs[r][c], p.clamp_scale, p.inv_clamp));
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
-// Grouped MMA Q3 W2 (`4096 -> 768`): BM=16, BN=32, BK=64.
+// Grouped MMA Q3 W2 (`4096 -> 768`): BM=16, BN=64, BK=64.
+// Grid: {ceil(latent_dim / 64), 512, 1}, TG: {128, 1, 1}.
 kernel void oxil_m5_moe_w2_q3_grp(
     const device ushort* mid_in [[buffer(0)]],
     const device float* topk_weights [[buffer(1)]],
@@ -338,12 +365,10 @@ kernel void oxil_m5_moe_w2_q3_grp(
   const uint eid = tgp.y;
   const uint s0 = expert_offsets[eid];
   const uint s1 = expert_offsets[eid + 1u];
-  const uint n0 = tgp.x * 32u;
+  const uint n0 = tgp.x * 64u;
   if (s0 >= s1 || n0 >= p.latent_dim) return;
 
-  threadgroup half As[16][72];
-  threadgroup half Bs[32][72];
-  threadgroup float Cs[16][32];
+  threadgroup M5MoeGrpSmem smem;
   threadgroup uint batch_sl[16];
   threadgroup float batch_rw[16];
 
@@ -352,7 +377,7 @@ kernel void oxil_m5_moe_w2_q3_grp(
   const device ushort* ws = reinterpret_cast<const device ushort*>(ep.w2_s);
   const device ushort* wb = reinterpret_cast<const device ushort*>(ep.w2_b);
   const uint n_groups = p.inter_dim >> 6u;
-  const uint sg_n = sg * 8u;
+  const uint sg_n = sg * 16u;
   const uint b_r = tid >> 2u;
   const uint b_q = tid & 3u;
 
@@ -366,46 +391,56 @@ kernel void oxil_m5_moe_w2_q3_grp(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     for (uint g = 0u; g < n_groups; ++g) {
-      m5_load_as16(mid_in, batch_sl, nb, p.inter_dim, g << 6u, 0u, tid, As);
-      m5_q3_unpack16_rowmajor(wq, ws, wb, n0 + b_r, p.latent_dim, n_groups, g, b_q, b_r, Bs);
+      m5_load_as16(mid_in, batch_sl, nb, p.inter_dim, g << 6u, 0u, tid, smem.ab.As);
+      m5_q3_unpack16_rowmajor64(wq, ws, wb, n0 + b_r, p.latent_dim, n_groups, g, b_q, b_r, smem.ab.Bs);
+      m5_q3_unpack16_rowmajor64(wq, ws, wb, n0 + b_r + 32u, p.latent_dim, n_groups, g, b_q, b_r + 32u, smem.ab.Bs);
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #pragma unroll
       for (uint kk = 0u; kk < 64u; kk += 8u) {
-        simdgroup_half8x8 ma0, mb;
-        simdgroup_load(ma0, &As[0][kk], 72u);
-        simdgroup_load(mb, &Bs[sg_n][kk], 72u, ulong2(0), true);
-        simdgroup_multiply_accumulate(acc0, ma0, mb, acc0);
+        simdgroup_half8x8 ma0, mb0, mb1;
+        simdgroup_load(ma0, &smem.ab.As[0][kk], 72u);
+        simdgroup_load(mb0, &smem.ab.Bs[sg_n][kk], 72u, ulong2(0), true);
+        simdgroup_load(mb1, &smem.ab.Bs[sg_n + 8u][kk], 72u, ulong2(0), true);
+        simdgroup_multiply_accumulate(acc00, ma0, mb0, acc00);
+        simdgroup_multiply_accumulate(acc01, ma0, mb1, acc01);
         if (has_hi) {
           simdgroup_half8x8 ma1;
-          simdgroup_load(ma1, &As[8][kk], 72u);
-          simdgroup_multiply_accumulate(acc1, ma1, mb, acc1);
+          simdgroup_load(ma1, &smem.ab.As[8][kk], 72u);
+          simdgroup_multiply_accumulate(acc10, ma1, mb0, acc10);
+          simdgroup_multiply_accumulate(acc11, ma1, mb1, acc11);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    simdgroup_store(acc0, &Cs[0][sg_n], 32u);
-    if (has_hi) simdgroup_store(acc1, &Cs[8][sg_n], 32u);
+    simdgroup_store(acc00, &smem.Cs[0][sg_n], 64u);
+    simdgroup_store(acc01, &smem.Cs[0][sg_n + 8u], 64u);
+    if (has_hi) {
+      simdgroup_store(acc10, &smem.Cs[8][sg_n], 64u);
+      simdgroup_store(acc11, &smem.Cs[8][sg_n + 8u], 64u);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint idx = tid; idx < nb * 32u; idx += 128u) {
-      const uint r = idx >> 5u;
-      const uint c = idx & 31u;
+    for (uint idx = tid; idx < nb * 64u; idx += 128u) {
+      const uint r = idx >> 6u;
+      const uint c = idx & 63u;
       const uint gn = n0 + c;
       if (gn < p.latent_dim) {
         slot_out[size_t(batch_sl[r]) * size_t(p.latent_dim) + size_t(gn)] =
-            m5_bf16_st(Cs[r][c] * batch_rw[r]);
+            m5_bf16_st(smem.Cs[r][c] * batch_rw[r]);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
-// Grouped MMA MXFP4 W2 (`4096 -> 768`): BM=16, BN=32, BK=64.
+// Grouped MMA MXFP4 W2 (`4096 -> 768`): BM=16, BN=64, BK=64.
 kernel void oxil_m5_moe_w2_mxfp4_grp(
     const device ushort* mid_in [[buffer(0)]],
     const device float* topk_weights [[buffer(1)]],
@@ -420,12 +455,10 @@ kernel void oxil_m5_moe_w2_mxfp4_grp(
   const uint eid = tgp.y;
   const uint s0 = expert_offsets[eid];
   const uint s1 = expert_offsets[eid + 1u];
-  const uint n0 = tgp.x * 32u;
+  const uint n0 = tgp.x * 64u;
   if (s0 >= s1 || n0 >= p.latent_dim) return;
 
-  threadgroup half As[16][72];
-  threadgroup half Bs[32][72];
-  threadgroup float Cs[16][32];
+  threadgroup M5MoeGrpSmem smem;
   threadgroup uint batch_sl[16];
   threadgroup float batch_rw[16];
 
@@ -433,7 +466,7 @@ kernel void oxil_m5_moe_w2_mxfp4_grp(
   const device uint8_t* w2 = reinterpret_cast<const device uint8_t*>(ep.w2);
   const device uint8_t* s2 = reinterpret_cast<const device uint8_t*>(ep.s2);
   const uint n_chunks = p.inter_dim >> 6u;
-  const uint sg_n = sg * 8u;
+  const uint sg_n = sg * 16u;
   const uint b_r = tid >> 2u;
   const uint b_q = tid & 3u;
 
@@ -447,39 +480,49 @@ kernel void oxil_m5_moe_w2_mxfp4_grp(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     for (uint g = 0u; g < n_chunks; ++g) {
-      m5_load_as16(mid_in, batch_sl, nb, p.inter_dim, g << 6u, 0u, tid, As);
-      m5_mxfp4_unpack16_rowmajor(w2, s2, n0 + b_r, p.latent_dim, p.inter_dim, g, b_q, b_r, Bs);
+      m5_load_as16(mid_in, batch_sl, nb, p.inter_dim, g << 6u, 0u, tid, smem.ab.As);
+      m5_mxfp4_unpack16_rowmajor64(w2, s2, n0 + b_r, p.latent_dim, p.inter_dim, g, b_q, b_r, smem.ab.Bs);
+      m5_mxfp4_unpack16_rowmajor64(w2, s2, n0 + b_r + 32u, p.latent_dim, p.inter_dim, g, b_q, b_r + 32u, smem.ab.Bs);
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #pragma unroll
       for (uint kk = 0u; kk < 64u; kk += 8u) {
-        simdgroup_half8x8 ma0, mb;
-        simdgroup_load(ma0, &As[0][kk], 72u);
-        simdgroup_load(mb, &Bs[sg_n][kk], 72u, ulong2(0), true);
-        simdgroup_multiply_accumulate(acc0, ma0, mb, acc0);
+        simdgroup_half8x8 ma0, mb0, mb1;
+        simdgroup_load(ma0, &smem.ab.As[0][kk], 72u);
+        simdgroup_load(mb0, &smem.ab.Bs[sg_n][kk], 72u, ulong2(0), true);
+        simdgroup_load(mb1, &smem.ab.Bs[sg_n + 8u][kk], 72u, ulong2(0), true);
+        simdgroup_multiply_accumulate(acc00, ma0, mb0, acc00);
+        simdgroup_multiply_accumulate(acc01, ma0, mb1, acc01);
         if (has_hi) {
           simdgroup_half8x8 ma1;
-          simdgroup_load(ma1, &As[8][kk], 72u);
-          simdgroup_multiply_accumulate(acc1, ma1, mb, acc1);
+          simdgroup_load(ma1, &smem.ab.As[8][kk], 72u);
+          simdgroup_multiply_accumulate(acc10, ma1, mb0, acc10);
+          simdgroup_multiply_accumulate(acc11, ma1, mb1, acc11);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    simdgroup_store(acc0, &Cs[0][sg_n], 32u);
-    if (has_hi) simdgroup_store(acc1, &Cs[8][sg_n], 32u);
+    simdgroup_store(acc00, &smem.Cs[0][sg_n], 64u);
+    simdgroup_store(acc01, &smem.Cs[0][sg_n + 8u], 64u);
+    if (has_hi) {
+      simdgroup_store(acc10, &smem.Cs[8][sg_n], 64u);
+      simdgroup_store(acc11, &smem.Cs[8][sg_n + 8u], 64u);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint idx = tid; idx < nb * 32u; idx += 128u) {
-      const uint r = idx >> 5u;
-      const uint c = idx & 31u;
+    for (uint idx = tid; idx < nb * 64u; idx += 128u) {
+      const uint r = idx >> 6u;
+      const uint c = idx & 63u;
       const uint gn = n0 + c;
       if (gn < p.latent_dim) {
         slot_out[size_t(batch_sl[r]) * size_t(p.latent_dim) + size_t(gn)] =
-            m5_bf16_st(Cs[r][c] * batch_rw[r]);
+            m5_bf16_st(smem.Cs[r][c] * batch_rw[r]);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

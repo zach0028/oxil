@@ -47,9 +47,15 @@ struct M5WideReadParamsHost {
   float eps, pad0;
 };
 
-struct M5WideWriteParamsHost {
-  std::uint32_t T, D, num_streams, has_extra;
-  float max_forget, pad0;
+struct M5WideFusedParamsHost {
+  std::uint32_t T, D, num_streams, has_extra, has_read2, pad0;
+  float max_forget, eps;
+};
+
+struct M5GdpCommitParamsHost {
+  std::uint32_t T, n_heads, qk_dim, v_dim, num_householder, write_state, has_lower_bound;
+  float lower_bound, eps;
+  std::uint32_t save_step_states, pad0, pad1;
 };
 
 struct M5MoeParamsHost {
@@ -134,27 +140,41 @@ M5StepOut oxil_metal_m5_forward(
     const bool score_all = (T <= 4u) && (save_spec_snapshots || copy_all_logits);
     const std::uint32_t T_lm = score_all ? T : 1u;
 
+    const bool need_logits_buf =
+        (copy_last_logits || copy_all_logits) && !out_logits.empty();
+
     for (std::size_t si = 0u; si < eng->stages.size(); ++si) {
       const auto& st = eng->stages[si];
       s.begin();
       eng->sync_residency_and_attach_stage(s, si);
 
-      for (std::uint32_t bi = st.block_begin; bi < st.block_end; ++bi) {
-        const auto& b = eng->blocks[bi];
-        const bool has_sc_moe = (b.ffn_kind == 2u);
-        const M5WideReadParamsHost wrp{
-            T, eng->dim, eng->num_residuals, has_sc_moe ? 1u : 0u, eng->norm_eps, 0.0f};
+      if (st.block_begin < st.block_end) {
+        const auto& b0 = eng->blocks[st.block_begin];
+        const bool has_sc0 = (b0.ffn_kind == 2u);
+        const M5WideReadParamsHost wrp0{
+            T, eng->dim, eng->num_residuals, has_sc0 ? 1u : 0u, eng->norm_eps, 0.0f};
         s.set_pipeline(psos.wide_read_norm);
         s.set_buffer(mk_buf(sc, L.streams), 0u);
-        s.set_buffer(mk_ref(b.attn_read_logit), 1u);
-        s.set_buffer(mk_ref(b.attn_norm), 2u);
+        s.set_buffer(mk_ref(b0.attn_read_logit), 1u);
+        s.set_buffer(mk_ref(b0.attn_norm), 2u);
         s.set_buffer(mk_buf(sc, L.norm1), 3u);
-        s.set_buffer(has_sc_moe ? mk_ref(b.shortcut_read_logit) : mk_ref(b.attn_read_logit), 4u);
-        s.set_buffer(has_sc_moe ? mk_ref(b.shortcut_norm) : mk_ref(b.attn_norm), 5u);
+        s.set_buffer(has_sc0 ? mk_ref(b0.shortcut_read_logit) : mk_ref(b0.attn_read_logit), 4u);
+        s.set_buffer(has_sc0 ? mk_ref(b0.shortcut_norm) : mk_ref(b0.attn_norm), 5u);
         s.set_buffer(mk_buf(sc, L.norm2), 6u);
-        s.set_bytes(&wrp, sizeof(wrp), 7u);
+        s.set_bytes(&wrp0, sizeof(wrp0), 7u);
         s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
         s.barrier();
+      }
+
+      for (std::uint32_t bi = st.block_begin; bi < st.block_end; ++bi) {
+        const auto& b = eng->blocks[bi];
+        if (!prof && T <= 4u && !b.is_dsa && b.ffn_kind == 2u && !b.stream_experts_ondemand) {
+          m5_encode_gdp_and_moe_concurrent(
+              s, psos, *eng, b, eng->gdp_states[b.gdp_idx], L, T, save_spec_snapshots);
+          m5_encode_wide_write_read_next(
+              s, psos, *eng, sc, L, b.ffn_write_logit, b.ffn_ret_logit, true, T, bi, st);
+          continue;
+        }
 
         if (!b.is_dsa) {
           m5_encode_gdp_core(
@@ -173,32 +193,31 @@ M5StepOut oxil_metal_m5_forward(
           prof_sync(prof_dsa, si);
         }
 
-        const M5WideWriteParamsHost wwp_m{
-            T, eng->dim, eng->num_residuals, 0u, eng->wide_max_forget, 0.0f};
-        s.set_pipeline(psos.wide_write);
-        s.set_buffer(mk_buf(sc, L.streams), 0u);
-        s.set_buffer(mk_buf(sc, L.upd1), 1u);
-        s.set_buffer(mk_buf(sc, L.upd1), 2u);
-        s.set_buffer(mk_ref(b.attn_write_logit), 3u);
-        s.set_buffer(mk_ref(b.attn_ret_logit), 4u);
-        s.set_bytes(&wwp_m, sizeof(wwp_m), 5u);
-        s.dispatch(MTLSizeMake((eng->dim + 255u) / 256u, T, 1u), MTLSizeMake(256u, 1u, 1u));
-        s.barrier();
+        if (b.ffn_kind == 0u) {
+          m5_encode_wide_write_read_next(
+              s, psos, *eng, sc, L, b.attn_write_logit, b.attn_ret_logit, false, T, bi, st);
+          continue;
+        }
 
-        if (b.ffn_kind == 0u) continue;
-
-        const M5WideReadParamsHost wrp_f{T, eng->dim, eng->num_residuals, 0u, eng->norm_eps, 0.0f};
-        s.set_pipeline(psos.wide_read_norm);
-        s.set_buffer(mk_buf(sc, L.streams), 0u);
-        s.set_buffer(mk_ref(b.ffn_read_logit), 1u);
-        s.set_buffer(mk_ref(b.ffn_norm), 2u);
-        s.set_buffer(mk_buf(sc, L.norm1), 3u);
-        s.set_buffer(mk_ref(b.ffn_read_logit), 4u);
-        s.set_buffer(mk_ref(b.ffn_norm), 5u);
-        s.set_buffer(mk_buf(sc, L.upd2), 6u);
-        s.set_bytes(&wrp_f, sizeof(wrp_f), 7u);
-        s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
-        s.barrier();
+        {
+          const M5WideFusedParamsHost wfp{
+              T, eng->dim, eng->num_residuals, 0u, 0u, 0u, eng->wide_max_forget, eng->norm_eps};
+          s.set_pipeline(psos.wide_write_read_norm);
+          s.set_buffer(mk_buf(sc, L.streams), 0u);
+          s.set_buffer(mk_buf(sc, L.upd1), 1u);
+          s.set_buffer(mk_buf(sc, L.upd1), 2u);
+          s.set_buffer(mk_ref(b.attn_write_logit), 3u);
+          s.set_buffer(mk_ref(b.attn_ret_logit), 4u);
+          s.set_buffer(mk_ref(b.ffn_read_logit), 5u);
+          s.set_buffer(mk_ref(b.ffn_norm), 6u);
+          s.set_buffer(mk_buf(sc, L.norm1), 7u);
+          s.set_buffer(mk_ref(b.ffn_read_logit), 8u);
+          s.set_buffer(mk_ref(b.ffn_norm), 9u);
+          s.set_buffer(mk_buf(sc, L.upd2), 10u);
+          s.set_bytes(&wfp, sizeof(wfp), 11u);
+          s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
+          s.barrier();
+        }
 
         if (b.ffn_kind == 1u) {
           m5_encode_linear(s, psos, sc, L.norm1, b.dense_w1, sc, L.ws1, T, true, false, eng->relu2_clamp);
@@ -295,40 +314,40 @@ M5StepOut oxil_metal_m5_forward(
               sc, L.upd1, L, T);
         }
 
-        const M5WideWriteParamsHost wwp_f{
-            T, eng->dim, eng->num_residuals, (b.ffn_kind == 2u) ? 1u : 0u, eng->wide_max_forget, 0.0f};
-        s.set_pipeline(psos.wide_write);
-        s.set_buffer(mk_buf(sc, L.streams), 0u);
-        s.set_buffer(mk_buf(sc, L.upd1), 1u);
-        s.set_buffer(mk_buf(sc, (b.ffn_kind == 2u) ? L.upd2 : L.upd1), 2u);
-        s.set_buffer(mk_ref(b.ffn_write_logit), 3u);
-        s.set_buffer(mk_ref(b.ffn_ret_logit), 4u);
-        s.set_bytes(&wwp_f, sizeof(wwp_f), 5u);
-        s.dispatch(MTLSizeMake((eng->dim + 255u) / 256u, T, 1u), MTLSizeMake(256u, 1u, 1u));
-        s.barrier();
+        m5_encode_wide_write_read_next(
+            s, psos, *eng, sc, L, b.ffn_write_logit, b.ffn_ret_logit, (b.ffn_kind == 2u), T, bi, st);
       }
 
       if (st.includes_head) {
-        const M5WideReadParamsHost wrp_out{T, eng->dim, eng->num_residuals, 0u, eng->norm_eps, 0.0f};
-        s.set_pipeline(psos.wide_read_norm);
-        s.set_buffer(mk_buf(sc, L.streams), 0u);
-        s.set_buffer(mk_ref(eng->wide_readout_logit), 1u);
-        s.set_buffer(mk_ref(eng->final_norm), 2u);
-        s.set_buffer(mk_buf(sc, L.final_h), 3u);
-        s.set_buffer(mk_ref(eng->wide_readout_logit), 4u);
-        s.set_buffer(mk_ref(eng->final_norm), 5u);
-        s.set_buffer(mk_buf(sc, L.upd2), 6u);
-        s.set_bytes(&wrp_out, sizeof(wrp_out), 7u);
-        s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
-        s.barrier();
+        if (st.block_begin == st.block_end) {
+          const M5WideReadParamsHost wrp_out{T, eng->dim, eng->num_residuals, 0u, eng->norm_eps, 0.0f};
+          s.set_pipeline(psos.wide_read_norm);
+          s.set_buffer(mk_buf(sc, L.streams), 0u);
+          s.set_buffer(mk_ref(eng->wide_readout_logit), 1u);
+          s.set_buffer(mk_ref(eng->final_norm), 2u);
+          s.set_buffer(mk_buf(sc, L.final_h), 3u);
+          s.set_buffer(mk_ref(eng->wide_readout_logit), 4u);
+          s.set_buffer(mk_ref(eng->final_norm), 5u);
+          s.set_buffer(mk_buf(sc, L.upd2), 6u);
+          s.set_bytes(&wrp_out, sizeof(wrp_out), 7u);
+          s.dispatch(MTLSizeMake(T, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
+          s.barrier();
+        }
 
         const std::size_t lm_x_off =
             score_all ? L.final_h : (L.final_h + std::size_t(T - 1u) * eng->dim * 2u);
-        m5_encode_linear(s, psos, sc, lm_x_off, eng->lm_head, eng->logits_buf, 0u, T_lm, false, true, eng->relu2_clamp);
-        s.barrier();
-        m5_encode_argmax(
-            s, psos, eng->logits_buf, eng->argmax_v_buf, eng->argmax_i_buf,
-            eng->argmax_out_buf, 0u, T_lm, eng->vocab_size);
+        if (!need_logits_buf) {
+          m5_encode_lm_head_argmax(
+              s, psos, sc, lm_x_off, eng->lm_head,
+              eng->argmax_v_buf, eng->argmax_i_buf, eng->argmax_out_buf, 0u,
+              T_lm, eng->vocab_size);
+        } else {
+          m5_encode_linear(s, psos, sc, lm_x_off, eng->lm_head, eng->logits_buf, 0u, T_lm, false, true, eng->relu2_clamp);
+          s.barrier();
+          m5_encode_argmax(
+              s, psos, eng->logits_buf, eng->argmax_v_buf, eng->argmax_i_buf,
+              eng->argmax_out_buf, 0u, T_lm, eng->vocab_size);
+        }
       }
 
       s.commit_and_wait();
@@ -420,7 +439,16 @@ M5StepOut oxil_metal_m5_forward(
     rust::Vec<std::uint32_t> argmax_out;
     argmax_out.reserve(T_lm);
     const auto* am = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents);
-    for (std::uint32_t i = 0u; i < T_lm; ++i) argmax_out.push_back(am[i]);
+    bool saw_high = false;
+    for (std::uint32_t i = 0u; i < T_lm; ++i) {
+      argmax_out.push_back(am[i]);
+      if (am[i] >= 65536u) saw_high = true;
+    }
+    if (saw_high) {
+      eng->mtp_recent_high_tok = 8u;
+    } else if (eng->mtp_recent_high_tok > 0u) {
+      eng->mtp_recent_high_tok -= 1u;
+    }
 
     if (!out_logits.empty()) {
       const auto* lg = static_cast<const float*>(eng->logits_buf.contents);
@@ -479,14 +507,34 @@ M5DraftOut oxil_metal_m5_mtp_draft(
           h_src, 0u,
           eng->mtp_work_hidden, 0u,
           L, 1u, eng->mtp_kv_pos + step);
-      m5_encode_linear(
-          s, psos, eng->mtp_work_hidden, 0u, eng->lm_head,
-          eng->logits_buf, 0u, 1u, false, true, eng->relu2_clamp);
-      s.barrier();
-      m5_encode_argmax(
-          s, psos, eng->logits_buf, eng->argmax_v_buf, eng->argmax_i_buf,
-          eng->argmax_out_buf, 0u,
-          1u, eng->vocab_size);
+      if (eng->draft_lm_q3_ready) {
+        struct M5LmHeadArgmaxHost { std::uint32_t T, V, K, n_blocks; };
+        const M5LmHeadArgmaxHost lhp{1u, eng->vocab_size, eng->dim, 256u};
+        s.set_pipeline(psos.q3_lm_head_argmax);
+        s.set_buffer(mk_buf(eng->mtp_work_hidden), 0u);
+        s.set_buffer(mk_buf(eng->draft_lm_q3_w), 1u);
+        s.set_buffer(mk_buf(eng->draft_lm_q3_s), 2u);
+        s.set_buffer(mk_buf(eng->draft_lm_q3_b), 3u);
+        s.set_buffer(mk_buf(eng->argmax_v_buf), 4u);
+        s.set_buffer(mk_buf(eng->argmax_i_buf), 5u);
+        s.set_bytes(&lhp, sizeof(lhp), 6u);
+        s.dispatch(MTLSizeMake(256u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+        s.barrier();
+        struct M5ArgmaxHost { std::uint32_t T, V, n_blocks, pad0; };
+        const M5ArgmaxHost ap{1u, eng->vocab_size, 256u, 0u};
+        s.set_pipeline(psos.argmax_s2);
+        s.set_buffer(mk_buf(eng->argmax_v_buf), 0u);
+        s.set_buffer(mk_buf(eng->argmax_i_buf), 1u);
+        s.set_buffer(mk_buf(eng->argmax_out_buf), 2u);
+        s.set_bytes(&ap, sizeof(ap), 3u);
+        s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
+        s.barrier();
+      } else {
+        m5_encode_lm_head_argmax(
+            s, psos, eng->mtp_work_hidden, 0u, eng->lm_head,
+            eng->argmax_v_buf, eng->argmax_i_buf, eng->argmax_out_buf, 0u,
+            1u, eng->vocab_size);
+      }
       s.commit_and_wait();
       cur_tok = static_cast<const std::uint32_t*>(eng->argmax_out_buf.contents)[0];
       drafts.push_back(cur_tok);
@@ -515,54 +563,67 @@ void oxil_metal_m5_commit_spec(
     }
 
     const std::size_t snap_idx = static_cast<std::size_t>(k - 1u);
-    for (auto& g : eng->gdp_states) {
-      const std::size_t c_bytes = g.conv_state.length;
-      const std::size_t s_bytes = g.ssm_state.length;
-      std::memcpy(
-          g.conv_state.contents,
-          static_cast<const std::uint8_t*>(g.step_conv_snap.contents) + snap_idx * c_bytes,
-          c_bytes);
-      std::memcpy(
-          g.ssm_state.contents,
-          static_cast<const std::uint8_t*>(g.step_ssm_snap.contents) + snap_idx * s_bytes,
-          s_bytes);
+    const std::size_t row_bytes = std::size_t(eng->dim) * 2u;
+    const std::uint32_t start_i = (eng->mtp.enabled && eng->mtp_step0_synced) ? 1u : 0u;
+    const std::uint32_t rem = (eng->mtp.enabled && k > start_i) ? (k - start_i) : 0u;
+
+    M5ScratchLayout L{};
+    if (rem > 0u) {
+      m5_ensure_exact_scratch(*eng, rem, eng->mtp_kv_pos + k, L);
+      m5_fill_cpu_embeds(
+          *eng,
+          accepted_tokens.data() + start_i,
+          rem,
+          static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L.ws3);
+      auto* h_dst = static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L.final_h;
+      if (start_i == 0u) {
+        std::memcpy(h_dst, eng->saved_hidden_buf.contents, row_bytes);
+        if (rem > 1u) {
+          std::memcpy(h_dst + row_bytes, eng->last_hidden_buf.contents, std::size_t(rem - 1u) * row_bytes);
+        }
+      } else {
+        std::memcpy(h_dst, eng->last_hidden_buf.contents, std::size_t(rem) * row_bytes);
+      }
     }
 
-    const std::size_t row_bytes = std::size_t(eng->dim) * 2u;
-    if (eng->mtp.enabled) {
-      // Position `mtp_kv_pos` (`accepted[0]`, `saved_hidden_buf`) was ALREADY computed identically by
-      // `mtp_draft` step 0 when `mtp_step0_synced` is true -> skip redundant step 0!
-      const std::uint32_t start_i = eng->mtp_step0_synced ? 1u : 0u;
-      const std::uint32_t rem = (k > start_i) ? (k - start_i) : 0u;
-      if (rem > 0u) {
-        M5ScratchLayout L{};
-        m5_ensure_exact_scratch(*eng, rem, eng->mtp_kv_pos + k, L);
-        m5_fill_cpu_embeds(
-            *eng,
-            accepted_tokens.data() + start_i,
-            rem,
-            static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L.ws3);
-        auto* h_dst = static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L.final_h;
-        if (start_i == 0u) {
-          std::memcpy(h_dst, eng->saved_hidden_buf.contents, row_bytes);
-          if (rem > 1u) {
-            std::memcpy(h_dst + row_bytes, eng->last_hidden_buf.contents, std::size_t(rem - 1u) * row_bytes);
-          }
-        } else {
-          std::memcpy(h_dst, eng->last_hidden_buf.contents, std::size_t(rem) * row_bytes);
-        }
-        auto& s = *eng->stream;
-        const auto& psos = mistral5_psos();
-        s.begin();
+    // Single GPU-only Metal 4 CB: replays all 32 GDP layers' `k` accepted tokens + copies
+    // `step_conv_snap[k-1] -> conv_state` IN PARALLEL alongside MTP KV sync (ZERO 28.4 MB CPU memcpy!).
+    if (!eng->gdp_states.empty() || rem > 0u) {
+      auto& s = *eng->stream;
+      const auto& psos = mistral5_psos();
+      s.begin();
+      if (eng->mtp.enabled) {
         eng->sync_residency_and_attach_mtp(s);
+      } else if (!eng->stages.empty()) {
+        eng->sync_residency_and_attach_stage(s, 0u);
+      }
+      const M5GdpCommitParamsHost gp{
+          k, eng->gdp_heads, 128u, 64u, eng->gdp_hh, 1u, 0u, 0.0f, eng->norm_eps, 0u, 0u, 0u};
+      s.set_pipeline(psos.gdp_commit_replay);
+      for (auto& g : eng->gdp_states) {
+        const std::size_t conv_off = snap_idx * g.conv_state.length;
+        s.set_buffer(mk_buf(g.spec_k_buf), 0u);
+        s.set_buffer(mk_buf(g.spec_v_buf), 1u);
+        s.set_buffer(mk_buf(g.spec_g_buf), 2u);
+        s.set_buffer(mk_buf(g.spec_beta_buf), 3u);
+        s.set_buffer(mk_buf(g.ssm_state), 4u);
+        s.set_buffer(mk_buf(g.step_conv_snap, conv_off), 5u);
+        s.set_buffer(mk_buf(g.conv_state), 6u);
+        s.set_bytes(&gp, sizeof(gp), 7u);
+        s.dispatch(MTLSizeMake(4u, eng->gdp_heads, 1u), MTLSizeMake(128u, 1u, 1u));
+      }
+      if (rem > 0u) {
         m5_encode_mtp_layer(
             s, psos, *eng,
             eng->scratch_buf, L.ws3,
             eng->scratch_buf, L.final_h,
             eng->mtp_work_hidden, 0u,
             L, rem, eng->mtp_kv_pos + start_i);
-        s.commit_and_wait();
       }
+      s.commit_and_wait();
+    }
+
+    if (eng->mtp.enabled) {
       eng->mtp_kv_pos += k;
       eng->mtp_step0_synced = false;
     }
@@ -592,16 +653,22 @@ void oxil_metal_m5_copy_last_hidden(std::uint64_t handle, rust::Slice<float> out
 bool oxil_metal_m5_selftest() {
   @autoreleasepool {
     const auto& psos = mistral5_psos();
-    if (!psos.embed_init || !psos.wide_read_norm || !psos.wide_write || !psos.rmsnorm ||
-        !psos.mtp_concat_norm || !psos.add_bf16 || !psos.bf16_gemv || !psos.bf16_gemv_t4 ||
-        !psos.fp8_gemv || !psos.fp8_gemv_t4 ||
-        !psos.bf16_gemm_mma || !psos.fp8_gemm_mma || !psos.argmax_s1 || !psos.argmax_s2 ||
-        !psos.gdp_prep || !psos.gdp_recur_h3 || !psos.gdp_gated_rmsnorm || !psos.layernorm ||
-        !psos.dsa_idx_k_write || !psos.dsa_kv_write || !psos.dsa_idx_scores ||
+    if (!psos.embed_init || !psos.wide_read_norm || !psos.wide_write || !psos.wide_write_read_norm ||
+        !psos.rmsnorm || !psos.mtp_concat_norm || !psos.add_bf16 ||
+        !psos.bf16_gemv || !psos.bf16_gemv_t4 || !psos.fp8_gemv || !psos.fp8_gemv_t4 ||
+        !psos.bf16_gemm_mma || !psos.fp8_gemm_mma ||
+        !psos.fp8_lm_head_argmax || !psos.bf16_lm_head_argmax ||
+        !psos.quant_lm_head_q3 || !psos.q3_lm_head_argmax ||
+        !psos.argmax_s1 || !psos.argmax_s2 ||
+        !psos.gdp_prep || !psos.gdp_recur_h3 || !psos.gdp_commit_replay || !psos.gdp_gated_rmsnorm ||
+        !psos.layernorm || !psos.dsa_idx_k_write || !psos.dsa_kv_write || !psos.dsa_idx_scores ||
         !psos.dsa_topk_select || !psos.dsa_attn_splitk || !psos.dsa_attn_reduce ||
+        !psos.dsa_attn_mqa_prefill ||
         !psos.moe_router || !psos.moe_w1_mxfp4 || !psos.moe_w2_mxfp4 ||
-        !psos.moe_w1_q3 || !psos.moe_w2_q3 || !psos.moe_bucket_slots ||
-        !psos.moe_w1_mxfp4_grp || !psos.moe_w2_mxfp4_grp ||
+        !psos.moe_w1_q3 || !psos.moe_w2_q3 || !psos.moe_bucket_compact ||
+        !psos.moe_w1_q3_dedup || !psos.moe_w2_q3_dedup ||
+        !psos.moe_w1_mxfp4_dedup || !psos.moe_w2_mxfp4_dedup ||
+        !psos.moe_bucket_slots || !psos.moe_w1_mxfp4_grp || !psos.moe_w2_mxfp4_grp ||
         !psos.moe_w1_q3_grp || !psos.moe_w2_q3_grp || !psos.moe_w2_reduce) {
       return false;
     }
