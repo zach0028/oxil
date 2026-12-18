@@ -249,9 +249,10 @@ fn build_ai_sdk_model_entry(ep: &ServerEndpoint) -> Value {
     let is_m5 = lower.contains("nemochonk") || lower.contains("mistral5");
     let variants = if is_m5 {
         json!({
-            "low":  { "reasoningEffort": "low",  "reasoning_effort": "low",  "enable_thinking": true, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 },
-            "high": { "reasoningEffort": "high", "reasoning_effort": "high", "enable_thinking": true, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 },
-            "max":  { "reasoningEffort": "max",  "reasoning_effort": "max",  "enable_thinking": true, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 }
+            "off":  { "reasoningEffort": "none", "reasoning_effort": "off",  "enable_thinking": false, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 },
+            "low":  { "reasoningEffort": "low",  "reasoning_effort": "low",  "enable_thinking": true,  "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 },
+            "high": { "reasoningEffort": "high", "reasoning_effort": "high", "enable_thinking": true,  "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 },
+            "max":  { "reasoningEffort": "max",  "reasoning_effort": "max",  "enable_thinking": true,  "temperature": 1.0, "top_p": 1.0, "min_p": 0.005 }
         })
     } else {
         json!({

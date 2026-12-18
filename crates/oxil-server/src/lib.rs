@@ -357,6 +357,24 @@ mod tests {
             ),
             ReasoningEffort::Off
         );
+        for (budget, want) in [
+            (1024usize, ReasoningEffort::Low),
+            (8192, ReasoningEffort::High),
+            (32_000, ReasoningEffort::XHigh),
+        ] {
+            let body = format!(
+                r#"{{"messages":[{{"role":"user","content":"hi"}}],"thinking":{{"type":"enabled","budget_tokens":{budget}}}}}"#
+            );
+            let req_b: AnthropicMessagesRequest = serde_json::from_str(&body)?;
+            assert_eq!(
+                crate::anthropic::resolve_anthropic_effort(
+                    req_b.thinking.as_ref(),
+                    req_b.output_config.as_ref(),
+                    None
+                ),
+                want
+            );
+        }
         Ok(())
     }
 

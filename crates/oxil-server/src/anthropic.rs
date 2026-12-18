@@ -178,7 +178,14 @@ pub(crate) fn resolve_anthropic_effort(
     {
         return ReasoningEffort::Off;
     }
-    explicit_effort.unwrap_or(ReasoningEffort::High)
+    if let Some(explicit) = explicit_effort {
+        return explicit;
+    }
+    match th.budget_tokens {
+        Some(1..=2_048) => ReasoningEffort::Low,
+        Some(b) if b > 16_384 => ReasoningEffort::XHigh,
+        _ => ReasoningEffort::High,
+    }
 }
 
 fn push_anthropic_system_msg(out: &mut Vec<ChatMessage>, content: &AnthropicContent) {

@@ -46,19 +46,48 @@ fn pseudo_weight(seed: u64, rows: usize, cols: usize) -> Vec<f32> {
     out
 }
 
-#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
-fn run_fitq_moe_parity_case(
-    t: usize,
+fn pseudo_u32_streams(seed: u64, rows: usize, cols: usize, code: TrellisCode) -> Vec<u32> {
+    let n_words = (rows / 16) * (cols / 16) * code.tile_words();
+    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut out = Vec::with_capacity(n_words);
+    for _ in 0..n_words {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push((state >> 16) as u32);
+    }
+    out
+}
+
+struct PreparedFitqExperts {
     num_experts: usize,
-    top_k: usize,
     latent_dim: usize,
     inter_dim: usize,
     code: TrellisCode,
     w1_rot_in: usize,
     w2_rot_in: usize,
-    force_mixed: bool,
-) {
-    let clamp_scale = 16.0_f32;
+    w1_words: Vec<u32>,
+    w1_rscale: Vec<f32>,
+    w1_isign: Vec<u32>,
+    w1_osign: Vec<u32>,
+    w2_words: Vec<u32>,
+    w2_rscale: Vec<f32>,
+    w2_isign: Vec<u32>,
+    w2_osign: Vec<u32>,
+    w1_ref: Vec<Vec<f32>>,
+    w2_ref: Vec<Vec<f32>>,
+}
+
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+fn prepare_fitq_experts(
+    num_experts: usize,
+    latent_dim: usize,
+    inter_dim: usize,
+    code: TrellisCode,
+    w1_rot_in: usize,
+    w2_rot_in: usize,
+    use_viterbi_encode: bool,
+) -> PreparedFitqExperts {
     let backend = CpuTrellisBackend { max_threads: 0 };
     let code_u32 = u32::try_from(code.code_id()).expect("code_id >= 0");
 
@@ -74,82 +103,147 @@ fn run_fitq_moe_parity_case(
     let mut w2_ref = Vec::with_capacity(num_experts);
 
     for e in 0..num_experts {
-        let raw1 = pseudo_weight(
-            100 + e as u64 * 17 + u64::from(code_u32),
-            inter_dim,
-            latent_dim,
-        );
         let (s1_in_f, s1_in_w) =
             generate_signs(latent_dim, 2026 + e as u64, "w1.in").expect("signs");
-        let (s1_out_f, _) = generate_signs(inter_dim, 2026 + e as u64, "w1.out").expect("signs");
-        let enc1 = encode_packed_matrix(
-            &raw1,
-            inter_dim,
-            latent_dim,
-            code,
-            w1_rot_in,
-            128,
-            Some(&s1_in_f),
-            Some(&s1_out_f),
-            FitqEffort::Fast,
-            &backend,
-        )
-        .expect("encode w1");
-        let rep1 = repack_tile_words(&enc1.streams, inter_dim, latent_dim, code).expect("repack");
-        let rs1: Vec<f32> = enc1
-            .s_row_f16
-            .iter()
-            .map(|&b| f16_to_f32(b) * enc1.unit)
-            .collect();
-        let os1 = enc1.out_signs.as_deref().expect("out_signs");
+        let (s1_out_f, s1_out_w) =
+            generate_signs(inter_dim, 2026 + e as u64, "w1.out").expect("signs");
+        let (rep1, rs1, os1) = if use_viterbi_encode {
+            let raw1 = pseudo_weight(
+                100 + e as u64 * 17 + u64::from(code_u32),
+                inter_dim,
+                latent_dim,
+            );
+            let enc1 = encode_packed_matrix(
+                &raw1,
+                inter_dim,
+                latent_dim,
+                code,
+                w1_rot_in,
+                128,
+                Some(&s1_in_f),
+                Some(&s1_out_f),
+                FitqEffort::Fast,
+                &backend,
+            )
+            .expect("encode w1");
+            let rep =
+                repack_tile_words(&enc1.streams, inter_dim, latent_dim, code).expect("repack");
+            let rs: Vec<f32> = enc1
+                .s_row_f16
+                .iter()
+                .map(|&b| f16_to_f32(b) * enc1.unit)
+                .collect();
+            let os = enc1.out_signs.expect("out_signs");
+            (rep, rs, os)
+        } else {
+            let streams = pseudo_u32_streams(
+                100 + e as u64 * 17 + u64::from(code_u32),
+                inter_dim,
+                latent_dim,
+                code,
+            );
+            let rep = repack_tile_words(&streams, inter_dim, latent_dim, code).expect("repack");
+            let rs: Vec<f32> = (0..inter_dim)
+                .map(|r| 0.001 + 0.0005 * (((r * 13 + e * 7) % 19) as f32 / 19.0))
+                .collect();
+            (rep, rs, s1_out_w)
+        };
         let dq1 = dequantize_oqh_v2_dense_cpu(
-            &rep1, &rs1, &s1_in_w, os1, code, inter_dim, latent_dim, w1_rot_in, 128,
+            &rep1, &rs1, &s1_in_w, &os1, code, inter_dim, latent_dim, w1_rot_in, 128,
         )
         .expect("dequant w1");
         w1_words.extend_from_slice(&rep1);
         w1_rscale.extend_from_slice(&rs1);
         w1_isign.extend_from_slice(&s1_in_w);
-        w1_osign.extend_from_slice(os1);
+        w1_osign.extend_from_slice(&os1);
         w1_ref.push(dq1);
 
-        let raw2 = pseudo_weight(
-            500 + e as u64 * 31 + u64::from(code_u32),
-            latent_dim,
-            inter_dim,
-        );
         let (s2_in_f, s2_in_w) =
             generate_signs(inter_dim, 3026 + e as u64, "w2.in").expect("signs");
-        let (s2_out_f, _) = generate_signs(latent_dim, 3026 + e as u64, "w2.out").expect("signs");
-        let enc2 = encode_packed_matrix(
-            &raw2,
-            latent_dim,
-            inter_dim,
-            code,
-            w2_rot_in,
-            128,
-            Some(&s2_in_f),
-            Some(&s2_out_f),
-            FitqEffort::Fast,
-            &backend,
-        )
-        .expect("encode w2");
-        let rep2 = repack_tile_words(&enc2.streams, latent_dim, inter_dim, code).expect("repack");
-        let rs2: Vec<f32> = enc2
-            .s_row_f16
-            .iter()
-            .map(|&b| f16_to_f32(b) * enc2.unit)
-            .collect();
-        let os2 = enc2.out_signs.as_deref().expect("out_signs");
+        let (s2_out_f, s2_out_w) =
+            generate_signs(latent_dim, 3026 + e as u64, "w2.out").expect("signs");
+        let (rep2, rs2, os2) = if use_viterbi_encode {
+            let raw2 = pseudo_weight(
+                500 + e as u64 * 31 + u64::from(code_u32),
+                latent_dim,
+                inter_dim,
+            );
+            let enc2 = encode_packed_matrix(
+                &raw2,
+                latent_dim,
+                inter_dim,
+                code,
+                w2_rot_in,
+                128,
+                Some(&s2_in_f),
+                Some(&s2_out_f),
+                FitqEffort::Fast,
+                &backend,
+            )
+            .expect("encode w2");
+            let rep =
+                repack_tile_words(&enc2.streams, latent_dim, inter_dim, code).expect("repack");
+            let rs: Vec<f32> = enc2
+                .s_row_f16
+                .iter()
+                .map(|&b| f16_to_f32(b) * enc2.unit)
+                .collect();
+            let os = enc2.out_signs.expect("out_signs");
+            (rep, rs, os)
+        } else {
+            let streams = pseudo_u32_streams(
+                500 + e as u64 * 31 + u64::from(code_u32),
+                latent_dim,
+                inter_dim,
+                code,
+            );
+            let rep = repack_tile_words(&streams, latent_dim, inter_dim, code).expect("repack");
+            let rs: Vec<f32> = (0..latent_dim)
+                .map(|r| 0.0015 + 0.0008 * (((r * 17 + e * 5) % 23) as f32 / 23.0))
+                .collect();
+            (rep, rs, s2_out_w)
+        };
         let dq2 = dequantize_oqh_v2_dense_cpu(
-            &rep2, &rs2, &s2_in_w, os2, code, latent_dim, inter_dim, w2_rot_in, 128,
+            &rep2, &rs2, &s2_in_w, &os2, code, latent_dim, inter_dim, w2_rot_in, 128,
         )
         .expect("dequant w2");
         w2_words.extend_from_slice(&rep2);
         w2_rscale.extend_from_slice(&rs2);
         w2_isign.extend_from_slice(&s2_in_w);
-        w2_osign.extend_from_slice(os2);
+        w2_osign.extend_from_slice(&os2);
         w2_ref.push(dq2);
     }
+
+    PreparedFitqExperts {
+        num_experts,
+        latent_dim,
+        inter_dim,
+        code,
+        w1_rot_in,
+        w2_rot_in,
+        w1_words,
+        w1_rscale,
+        w1_isign,
+        w1_osign,
+        w2_words,
+        w2_rscale,
+        w2_isign,
+        w2_osign,
+        w1_ref,
+        w2_ref,
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn run_fitq_moe_parity_on(prep: &PreparedFitqExperts, t: usize, top_k: usize, force_mixed: bool) {
+    let clamp_scale = 16.0_f32;
+    let code = prep.code;
+    let code_u32 = u32::try_from(code.code_id()).expect("code_id >= 0");
+    let num_experts = prep.num_experts;
+    let latent_dim = prep.latent_dim;
+    let inter_dim = prep.inter_dim;
+    let w1_rot_in = prep.w1_rot_in;
+    let w2_rot_in = prep.w2_rot_in;
 
     let x_f32: Vec<f32> = (0..(t * latent_dim))
         .map(|i| (((i * 37 + 11) % 97) as f32 / 97.0 - 0.5) * 1.5)
@@ -182,14 +276,14 @@ fn run_fitq_moe_parity_case(
         &x_bf16,
         &topk_ids,
         &topk_weights,
-        &w1_words,
-        &w1_rscale,
-        &w1_isign,
-        &w1_osign,
-        &w2_words,
-        &w2_rscale,
-        &w2_isign,
-        &w2_osign,
+        &prep.w1_words,
+        &prep.w1_rscale,
+        &prep.w1_isign,
+        &prep.w1_osign,
+        &prep.w2_words,
+        &prep.w2_rscale,
+        &prep.w2_isign,
+        &prep.w2_osign,
         &mut gpu_out,
     )
     .expect("Metal 4 FITQ MoE execution failed");
@@ -208,7 +302,7 @@ fn run_fitq_moe_parity_case(
             for r in 0..inter_dim {
                 let mut s = 0.0_f64;
                 for c in 0..latent_dim {
-                    s += f64::from(w1_ref[eid][r * latent_dim + c])
+                    s += f64::from(prep.w1_ref[eid][r * latent_dim + c])
                         * f64::from(bf16_to_f32(x_bf16[tok * latent_dim + c]));
                 }
                 mid[r] = bf16_to_f32(f32_to_bf16(clamped_relu2(s as f32, clamp_scale)));
@@ -216,7 +310,7 @@ fn run_fitq_moe_parity_case(
             for r in 0..latent_dim {
                 let mut s = 0.0_f64;
                 for c in 0..inter_dim {
-                    s += f64::from(w2_ref[eid][r * inter_dim + c]) * f64::from(mid[c]);
+                    s += f64::from(prep.w2_ref[eid][r * inter_dim + c]) * f64::from(mid[c]);
                 }
                 acc[r] += f64::from(bf16_to_f32(f32_to_bf16((s * rw) as f32)));
             }
@@ -255,14 +349,24 @@ fn mistral5_fitq_all_7_codes_decode_dedup_prefill_parity() {
         TrellisCode::T6,
     ];
     for &code in &all_codes {
-        run_fitq_moe_parity_case(1, 4, 2, 256, 256, code, 256, 256, false);
-        run_fitq_moe_parity_case(4, 4, 2, 256, 256, code, 256, 256, false);
+        let prep = prepare_fitq_experts(4, 256, 256, code, 256, 256, true);
+        run_fitq_moe_parity_on(&prep, 1, 2, false);
+        run_fitq_moe_parity_on(&prep, 4, 2, false);
+        if code == TrellisCode::T2p5 {
+            // Prefill in-place BF16 (T=16, chunk=4).
+            run_fitq_moe_parity_on(&prep, 16, 2, false);
+        }
+        if code == TrellisCode::T3 {
+            // Mixed-code dispatch path.
+            run_fitq_moe_parity_on(&prep, 4, 2, true);
+        }
     }
-    // Prefill in-place BF16 (T=16, chunk=4) + mixed-code dispatch + real Mistral 5 768x4096 rot_in=256/4096!
-    run_fitq_moe_parity_case(16, 4, 2, 256, 256, TrellisCode::T2p5, 256, 256, false);
-    run_fitq_moe_parity_case(4, 4, 2, 256, 256, TrellisCode::T3, 256, 256, true);
-    run_fitq_moe_parity_case(1, 2, 2, 768, 4096, TrellisCode::T2, 256, 4096, false);
-    run_fitq_moe_parity_case(4, 2, 2, 768, 4096, TrellisCode::T2p5, 256, 4096, false);
+    // Real Mistral 5 768x4096 dimensions with rot_in=256/4096 (deterministic full-coverage packed
+    // trellis streams keep debug CI fast while running the exact Metal 4 + CPU dequant oracle).
+    let real_t2 = prepare_fitq_experts(2, 768, 4096, TrellisCode::T2, 256, 4096, false);
+    run_fitq_moe_parity_on(&real_t2, 1, 2, false);
+    let real_t2p5 = prepare_fitq_experts(2, 768, 4096, TrellisCode::T2p5, 256, 4096, false);
+    run_fitq_moe_parity_on(&real_t2p5, 4, 2, false);
 }
 
 #[test]

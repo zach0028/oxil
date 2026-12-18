@@ -254,6 +254,19 @@ fn opencode_connect_and_disconnect_restores_original_user_config() {
     let kilo_path = setup_kilo(&ep);
     assert!(kilo_path.is_ok_and(|p| p.is_file()));
 
+    let m5_ep = ServerEndpoint {
+        base_url: "http://127.0.0.1:8080".to_owned(),
+        model_id: "NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP".to_owned(),
+        context_length: 1_048_576,
+        vision_loaded: false,
+    };
+    let m5_kilo = setup_kilo(&m5_ep).unwrap_or_default();
+    let m5_raw = fs::read_to_string(&m5_kilo).unwrap_or_default();
+    assert!(m5_raw.contains("\"off\""));
+    assert!(m5_raw.contains("\"max\""));
+    assert!(m5_raw.contains("\"enable_thinking\": false"));
+    assert!(m5_raw.contains("\"attachment\": false"));
+
     let changed = disconnect_opencode().unwrap_or_default();
     assert_ne!(changed, Vec::<String>::new());
     let restored = fs::read_to_string(&cfg_path).unwrap_or_default();
@@ -277,6 +290,8 @@ fn user_config_set_load_unset_and_reset_roundtrip() {
     }
 
     assert!(crate::user_config::cmd_set("kv_quant", "bf16").is_ok());
+    assert!(crate::user_config::cmd_set("reasoning", "max").is_ok());
+    assert_eq!(crate::user_config::load().reasoning.as_deref(), Some("max"));
     assert!(crate::user_config::cmd_set("reasoning", "high").is_ok());
     assert!(crate::user_config::cmd_set("temperature", "0.85").is_ok());
     assert!(crate::user_config::cmd_set("kv_quant", "invalid").is_err());
