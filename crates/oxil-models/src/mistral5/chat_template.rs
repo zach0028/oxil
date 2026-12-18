@@ -214,6 +214,9 @@ pub fn encode_mistral5_chat_multimodal(
                     ids.push(think_open);
                     ids.extend(tok.encode_ordinary(think));
                     ids.push(think_close);
+                } else if effort == ReasoningEffort::Off {
+                    ids.push(think_open);
+                    ids.push(think_close);
                 }
                 if !msg.parts.is_empty() || !msg.content.is_empty() {
                     push_msg_parts(&mut ids, &mut media_spans, &mut grid_cursor, msg);
@@ -239,6 +242,13 @@ pub fn encode_mistral5_chat_multimodal(
     }
     if !emitted_first_user_preamble {
         emit_preamble(&mut ids, &mut emitted_first_user_preamble);
+    }
+    let ends_with_assistant = ordered
+        .last()
+        .is_some_and(|m| m.role == ChatRole::Assistant);
+    if effort == ReasoningEffort::Off && !ends_with_assistant {
+        ids.push(think_open);
+        ids.push(think_close);
     }
     (ids, media_spans)
 }
@@ -426,6 +436,8 @@ mod tests {
                     4 => "[/INST]",
                     17 => "[SYSTEM_PROMPT]",
                     18 => "[/SYSTEM_PROMPT]",
+                    34 => "[THINK]",
+                    35 => "[/THINK]",
                     36 => "[MODEL_SETTINGS]",
                     37 => "[/MODEL_SETTINGS]",
                     _ => "<ctrl>",
@@ -472,6 +484,27 @@ mod tests {
         assert_eq!(sys_close_count, 1);
         let decoded = tok.decode(&ids, false);
         assert!(decoded.contains("[SYSTEM_PROMPT]Block A\n\nBlock B[/SYSTEM_PROMPT]"));
+
+        // `ReasoningEffort::Off` appends `[THINK][/THINK]` and preserves exact Turn-2 prefix match.
+        let turn1 = encode_mistral5_chat(
+            &tok,
+            &[ChatMessage::text(ChatRole::User, "Ping")],
+            None,
+            ReasoningEffort::Off,
+        );
+        assert!(turn1.ends_with(&[TokenId(34), TokenId(35)]));
+        let turn2 = encode_mistral5_chat(
+            &tok,
+            &[
+                ChatMessage::text(ChatRole::User, "Ping"),
+                ChatMessage::text(ChatRole::Assistant, "Pong"),
+                ChatMessage::text(ChatRole::User, "Next"),
+            ],
+            None,
+            ReasoningEffort::Off,
+        );
+        assert!(turn2.starts_with(&turn1));
+        assert!(turn2.ends_with(&[TokenId(34), TokenId(35)]));
         Ok(())
     }
 }

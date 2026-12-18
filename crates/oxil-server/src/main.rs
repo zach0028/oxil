@@ -561,7 +561,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         let pool_cfg = M5HotPoolConfig {
             max_slots: hot_pool_max_slots.clamp(1, 4),
             max_checkpoints: hot_pool_max_checkpoints.clamp(1, 4),
-            max_pool_bytes: hot_pool_bytes,
+            max_pool_bytes: oxil_models::default_m5_hot_pool_bytes(phys_ram),
             chunk_tokens: cli.chunk_tokens,
             ssd_cache_dir,
             ssd_max_bytes: cli.ssd_max_gb.saturating_mul(1024 * 1024 * 1024),

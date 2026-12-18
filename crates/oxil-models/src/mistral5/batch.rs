@@ -364,7 +364,7 @@ impl Mistral5SessionManager {
         };
 
         {
-            let guard = self
+            let mut guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -423,6 +423,12 @@ impl Mistral5SessionManager {
                     }
                 }
             }
+
+            // Shed stale idle hot slots if this incoming batch slot would push pooled RAM over budget,
+            // sparing the sole hot slot when this request is an ephemeral `< 1K` side-call.
+            let incoming_est = self.est_slot_bytes(prompt_tokens.len());
+            self.evict_for_incoming_locked(&mut guard, incoming_est, usize::from(!should_persist));
+            self.publish_stats_locked(&guard);
 
             if start_pos == 0 && media_spans.is_empty() && self.ssd.is_some() {
                 let mut tmp_slot = M5HotSlot {

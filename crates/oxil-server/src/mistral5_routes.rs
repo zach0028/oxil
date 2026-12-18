@@ -146,6 +146,7 @@ impl Mistral5AppState {
             let ts_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0u64, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            let live_kv_mb = self.sessions.pool_stats().hot_pool_bytes as f64 / 1e6;
             let row = json!({
                 "ts_unix_ms": ts_ms,
                 "id": req_id,
@@ -153,6 +154,7 @@ impl Mistral5AppState {
                 "architecture": "mistral5_nemochonk",
                 "cache_mode": mode,
                 "hot_hit": pre.hot_session_hit,
+                "parked_hot": pre.parked_side,
                 "prompt_tokens": dec.prompt_tokens,
                 "cached_tokens": pre.cached_tokens,
                 "prefix_reused_tokens": pre.prefix_reused_tokens,
@@ -160,6 +162,7 @@ impl Mistral5AppState {
                 "recomputed_tokens": pre.recomputed_tokens,
                 "ssd_hydrated_chunks": pre.ssd_hydrated_chunks,
                 "ssd_recorded_chunks": pre.ssd_recorded_chunks,
+                "ssd_hydrate_ms": pre.ssd_hydrate_ms,
                 "ttft_ms": dec.prefill_ms,
                 "prefill_ms": dec.prefill_ms,
                 "decode_ms": dec.decode_ms,
@@ -172,6 +175,7 @@ impl Mistral5AppState {
                 "tool_calls_out": tools_out,
                 "temp": temp,
                 "gpu_active_gb_after": phys_gb,
+                "live_kv_mb": live_kv_mb,
                 "finish_reason": finish_reason,
             });
             if let Ok(line) = serde_json::to_string(&row)

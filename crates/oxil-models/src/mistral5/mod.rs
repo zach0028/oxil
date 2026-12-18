@@ -46,6 +46,7 @@ pub use config::{
 };
 pub use hot_pool::{
     M5CacheMode, M5HotPoolConfig, M5PoolStats, M5PrefillReport, Mistral5SessionManager,
+    default_m5_hot_pool_bytes,
 };
 pub use hypic::{
     HYPIC_M5_ANCHOR_LEN, HYPIC_M5_GDP_PROBE_LAYERS, HYPIC_M5_SEAM_TOKENS, HypicStitchSpan,

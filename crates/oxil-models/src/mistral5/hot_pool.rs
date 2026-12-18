@@ -21,6 +21,29 @@ const DEFAULT_MAX_SLOTS: usize = 4;
 const DEFAULT_MAX_CHECKPOINTS: usize = 3;
 const DEFAULT_MAX_POOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const DEFAULT_SSD_MAX_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+const M5_GDP_SLOT_BASE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Computes a RAM-aware unified-memory budget for Mistral 5's `HotSessionPool`.
+///
+/// Mistral 5 (`95B-A7B`) weights occupy `~44 GiB` (`Q3-MTP`) to `~55 GiB` (`MXFP4`), so on
+/// 64 GB Macs capping pooled hot KV at `1.6 GiB` holds a full `268K` slot (`1.28 GiB`) or
+/// multiple `64K` slots while evicting stale `128K-268K` slots before they stack into swap.
+#[must_use]
+pub const fn default_m5_hot_pool_bytes(phys_ram_bytes: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    if phys_ram_bytes == 0 {
+        2 * GIB
+    } else if phys_ram_bytes >= 192 * GIB {
+        12 * GIB
+    } else if phys_ram_bytes >= 96 * GIB {
+        4 * GIB
+    } else if phys_ram_bytes >= 60 * GIB {
+        1_600 * MIB
+    } else {
+        GIB
+    }
+}
 
 /// Cache resolution path taken for a Mistral 5 request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -404,6 +427,9 @@ impl Mistral5SessionManager {
                     .collect();
                 let kv_u32 = u32::try_from(cp.len)
                     .map_err(|_| ModelError::InvalidShape("fork len overflow".into()))?;
+                // Shed stale unrelated hot slots (preserving `src_slot_id`) before cloning.
+                let incoming_est = self.est_slot_bytes(prompt.len());
+                self.evict_for_incoming_except_locked(guard, incoming_est, 1, Some(src_slot_id));
                 let dst_slot_id = self.alloc_new_slot_id(guard, prompt.len())?;
                 if let Err(err) = self
                     .model
@@ -537,15 +563,71 @@ impl Mistral5SessionManager {
         self.model.engine().slot_create(init_cap).map_err(metal_err)
     }
 
+    pub(crate) fn est_slot_bytes(&self, tokens: usize) -> u64 {
+        let bpt: u64 = match self.model.kv_mode() {
+            crate::mistral5::Mistral5KvMode::Tq4 => 4_800,
+            crate::mistral5::Mistral5KvMode::Fp8 => 6_800,
+        };
+        (tokens as u64)
+            .saturating_mul(bpt)
+            .saturating_add(M5_GDP_SLOT_BASE_BYTES)
+    }
+
+    /// Evicts oldest LRU hot slots until `total_pool_bytes + incoming_bytes <= max_pool_bytes`
+    /// (retaining at least `min_keep` hot slots).
+    pub(crate) fn evict_for_incoming_locked(
+        &self,
+        guard: &mut PoolInner,
+        incoming_bytes: u64,
+        min_keep: usize,
+    ) {
+        self.evict_for_incoming_except_locked(guard, incoming_bytes, min_keep, None);
+    }
+
+    fn evict_for_incoming_except_locked(
+        &self,
+        guard: &mut PoolInner,
+        incoming_bytes: u64,
+        min_keep: usize,
+        keep_slot_id: Option<u32>,
+    ) {
+        if self.cfg.max_pool_bytes == 0 {
+            return;
+        }
+        while guard.hot_slots.len() > min_keep
+            && guard.total_pool_bytes().saturating_add(incoming_bytes) > self.cfg.max_pool_bytes
+        {
+            let Some(idx) = guard
+                .hot_slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| keep_slot_id != Some(s.slot_id))
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            let removed = guard.hot_slots.remove(idx);
+            if removed.slot_id == 0 {
+                let _ = self.model.engine().slot_reset(0);
+                guard.slot0_claimed = false;
+            } else {
+                let _ = self.model.engine().slot_destroy(removed.slot_id);
+            }
+        }
+    }
+
     fn acquire_hot_slot_for_cold(
         &self,
         guard: &mut PoolInner,
         hint_tokens: usize,
     ) -> Result<usize, ModelError> {
+        let incoming_est = self.est_slot_bytes(hint_tokens);
+        self.evict_for_incoming_locked(guard, incoming_est, 1);
         if guard.hot_slots.len() < self.cfg.max_slots
             && (guard.hot_slots.is_empty()
                 || self.cfg.max_pool_bytes == 0
-                || guard.total_pool_bytes() < self.cfg.max_pool_bytes)
+                || guard.total_pool_bytes().saturating_add(incoming_est) <= self.cfg.max_pool_bytes)
         {
             let id = self.alloc_new_slot_id(guard, hint_tokens)?;
             let tick = guard.next_tick();
@@ -615,4 +697,20 @@ pub(crate) fn get_slot_mut(
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn metal_err(e: oxil_metal::MetalError) -> ModelError {
     ModelError::UnsupportedFormat(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_m5_hot_pool_bytes;
+
+    #[test]
+    fn m5_hot_pool_budget_scales_with_unified_ram() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        assert_eq!(default_m5_hot_pool_bytes(0), 2 * GIB);
+        assert_eq!(default_m5_hot_pool_bytes(48 * GIB), GIB);
+        assert_eq!(default_m5_hot_pool_bytes(64 * GIB), 1_600 * MIB);
+        assert_eq!(default_m5_hot_pool_bytes(128 * GIB), 4 * GIB);
+        assert_eq!(default_m5_hot_pool_bytes(256 * GIB), 12 * GIB);
+    }
 }

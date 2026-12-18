@@ -149,18 +149,28 @@ void m5_ensure_exact_scratch(
     e.engine_res_dirty = true;
 #endif
   }
+  constexpr std::size_t kDsaShrinkMin = 32ULL * 1024ULL * 1024ULL;
   if (total_kv > e.dsa_topk) {
     const std::size_t sc_need =
         ((std::size_t(T) * std::size_t(total_kv) * sizeof(float)) + 16383u) & ~std::size_t(16383u);
-    if (e.dsa_scores_cap < sc_need) {
+    const bool shrink = (T <= 8u && e.dsa_scores_cap > kDsaShrinkMin && sc_need * 4u <= e.dsa_scores_cap);
+    if (e.dsa_scores_cap < sc_need || shrink) {
+      e.dsa_scores_buf = nil;
+      e.dsa_scores_cap = 0;
+#if OXIL_HAS_METAL32_SDK
+      e.engine_res_dirty = true;
+#endif
       id<MTLBuffer> nb = [dev newBufferWithLength:sc_need options:MTLResourceStorageModeShared];
       if (!nb) throw std::runtime_error("oxil-metal m5: dsa_scores alloc failed");
       e.dsa_scores_buf = nb;
       e.dsa_scores_cap = sc_need;
-#if OXIL_HAS_METAL32_SDK
-      e.engine_res_dirty = true;
-#endif
     }
+  } else if (T <= 8u && e.dsa_scores_cap > kDsaShrinkMin) {
+    e.dsa_scores_buf = nil;
+    e.dsa_scores_cap = 0;
+#if OXIL_HAS_METAL32_SDK
+    e.engine_res_dirty = true;
+#endif
   }
 }
 
