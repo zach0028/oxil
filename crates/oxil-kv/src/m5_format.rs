@@ -115,6 +115,8 @@ pub struct M5ChunkMeta {
     pub gdp_blake3: [u8; 32],
     /// BLAKE3 digest of `hypic_bytes`.
     pub hypic_blake3: [u8; 32],
+    /// Rolling 64-bit hash of the first 32 tokens of this chunk (for variable-length HYPIC-M5 lookup).
+    pub anchor32_hash: u64,
 }
 
 impl M5ChunkMeta {
@@ -236,8 +238,9 @@ pub fn encode_m5s1_to_writer<W: Write>(rec: &M5ChunkRecord, w: &mut W) -> Result
     hdr[168..200].copy_from_slice(&kv_idx_hash);
     hdr[200..232].copy_from_slice(&gdp_hash);
     hdr[232..264].copy_from_slice(&hypic_hash);
-    let hdr_hash = *blake3::hash(&hdr[..264]).as_bytes();
-    hdr[264..296].copy_from_slice(&hdr_hash);
+    put_u64(&mut hdr, 264, rec.meta.anchor32_hash);
+    let hdr_hash = *blake3::hash(&hdr[..272]).as_bytes();
+    hdr[272..304].copy_from_slice(&hdr_hash);
 
     let zeros = [0u8; 4096];
     let io_map = |e: std::io::Error| KvError::Io(e.to_string());
@@ -286,8 +289,8 @@ pub fn parse_m5s1_header(hdr: &[u8; M5S1_HEADER_BYTES]) -> Result<M5ChunkMeta, K
         });
     }
     let prefix_hash = get_hash32(hdr, 72);
-    let expected_hdr_hash = get_hash32(hdr, 264);
-    let actual_hdr_hash = *blake3::hash(&hdr[..264]).as_bytes();
+    let expected_hdr_hash = get_hash32(hdr, 272);
+    let actual_hdr_hash = *blake3::hash(&hdr[..272]).as_bytes();
     if actual_hdr_hash != expected_hdr_hash {
         return Err(KvError::CorruptedPage {
             page: page_id_from_hash(&prefix_hash),
@@ -313,6 +316,7 @@ pub fn parse_m5s1_header(hdr: &[u8; M5S1_HEADER_BYTES]) -> Result<M5ChunkMeta, K
         kv_idx_blake3: get_hash32(hdr, 168),
         gdp_blake3: get_hash32(hdr, 200),
         hypic_blake3: get_hash32(hdr, 232),
+        anchor32_hash: get_u64(hdr, 264),
     })
 }
 

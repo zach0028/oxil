@@ -119,6 +119,12 @@ pub struct M5PrefillReport {
     pub parked_side: bool,
     /// Number of tokens discarded by `HotEscRewind` (`0` otherwise).
     pub hot_rewind_tokens: usize,
+    /// Number of candidate HYPIC-M5 suffix chunks rejected fail-closed by `DriftGuard`.
+    pub hypic_drift_fallbacks: usize,
+    /// Observed early DSA seam KV drift on the last HYPIC-M5 probe (`0.0` if no probe ran).
+    pub hypic_seam_kv_early: f32,
+    /// Observed mean 4-layer GDP `DeltaS` drift on the last HYPIC-M5 probe (`0.0` if no probe ran).
+    pub hypic_gdp_delta_s: f32,
     /// Whether the request was cancelled before finishing prefill.
     pub cancelled_in_prefill: bool,
 }

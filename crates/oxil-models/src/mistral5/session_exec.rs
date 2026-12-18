@@ -3,16 +3,35 @@
 
 use std::time::Instant;
 
-use oxil_kv::{M5ChunkMeta, M5ChunkRecord, M5S1_FLAG_HAS_GDP, M5S1_FLAG_HAS_MTP};
+use oxil_kv::{
+    M5ChunkMeta, M5ChunkRecord, M5S1_FLAG_HAS_GDP, M5S1_FLAG_HAS_HYPIC, M5S1_FLAG_HAS_MTP,
+};
 
 use crate::ModelError;
 use crate::mistral5::chunking::{M5PromptChunk, split_m5_prompt_chunks};
 use crate::mistral5::hot_pool::{
-    M5GdpCheckpoint, M5HotSlot, M5PrefillReport, Mistral5SessionManager, get_slot_mut, metal_err,
+    M5CacheMode, M5GdpCheckpoint, M5HotSlot, M5PrefillReport, Mistral5SessionManager, get_slot_mut,
+    metal_err,
+};
+use crate::mistral5::hypic::{
+    HYPIC_M5_SEAM_TOKENS, HypicSpanOutcome, capture_gdp_probe_bytes, compute_anchor32_hash,
+    execute_hypic_m5_span, plan_hypic_m5_stitches,
 };
 use crate::mistral5::{
     Mistral5DecodeStats, Mistral5SampleParams, SplitMix64, sample_from_logits, verify_sampled_draft,
 };
+
+struct PrefillOutcome {
+    last_tok: u32,
+    logits: Vec<f32>,
+    recorded_chunks: usize,
+    stitched_tokens: usize,
+    drift_fallbacks: usize,
+    last_seam_kv_early: f32,
+    last_gdp_delta_s: f32,
+    prefill_ms: f64,
+    cancelled: bool,
+}
 
 impl Mistral5SessionManager {
     /// Executes a complete session-aware turn (`HotLive` / `HotEscRewind` / `HotFork` /
@@ -48,27 +67,34 @@ impl Mistral5SessionManager {
 
         let need_logits = sample.temperature > 0.0;
         let sync_mtp = self.model.mtp_enabled();
-        let (first_argmax, first_logits, recorded, prefill_ms, cancelled) = self
-            .prefill_slot_locked(
-                slot,
-                prompt_tokens,
-                &chunks,
-                need_logits,
-                sync_mtp,
-                &is_cancelled,
-            )?;
+        let pf = self.prefill_slot_locked(
+            slot,
+            prompt_tokens,
+            &chunks,
+            need_logits,
+            sync_mtp,
+            &is_cancelled,
+        )?;
 
         report.slot_id = slot_id;
-        report.prefill_ms = prefill_ms;
-        report.ssd_recorded_chunks = recorded;
+        report.prefill_ms = pf.prefill_ms;
+        report.ssd_recorded_chunks = pf.recorded_chunks;
+        report.stitched_tokens = pf.stitched_tokens;
+        report.cached_tokens = report.prefix_reused_tokens + pf.stitched_tokens;
+        if pf.stitched_tokens > 0 {
+            report.cache_mode = M5CacheMode::HypicStitch;
+        }
+        report.hypic_drift_fallbacks = pf.drift_fallbacks;
+        report.hypic_seam_kv_early = pf.last_seam_kv_early;
+        report.hypic_gdp_delta_s = pf.last_gdp_delta_s;
         report.recomputed_tokens = prompt_tokens.len().saturating_sub(report.cached_tokens);
-        report.cancelled_in_prefill = cancelled;
+        report.cancelled_in_prefill = pf.cancelled;
 
-        if cancelled {
+        if pf.cancelled {
             slot.gpu_mem_bytes = self.model.engine().slot_mem_bytes(slot_id).unwrap_or(0);
             let stats = Mistral5DecodeStats {
                 prompt_tokens: prompt_tokens.len(),
-                prefill_ms: prefill_ms + report.ssd_hydrate_ms,
+                prefill_ms: pf.prefill_ms + report.ssd_hydrate_ms,
                 mtp_used: sync_mtp,
                 ..Mistral5DecodeStats::default()
             };
@@ -96,9 +122,9 @@ impl Mistral5SessionManager {
             prompt_tokens.len(),
             max_tokens,
             sample,
-            first_argmax,
-            &first_logits,
-            prefill_ms + report.ssd_hydrate_ms,
+            pf.last_tok,
+            &pf.logits,
+            pf.prefill_ms + report.ssd_hydrate_ms,
             &mut on_token,
         )?;
 
@@ -207,7 +233,7 @@ impl Mistral5SessionManager {
         (usable_k, restored_tokens, hyd_ms)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn prefill_slot_locked<C>(
         &self,
         slot: &mut M5HotSlot,
@@ -216,7 +242,7 @@ impl Mistral5SessionManager {
         need_logits: bool,
         sync_mtp: bool,
         is_cancelled: &C,
-    ) -> Result<(u32, Vec<f32>, usize, f64, bool), ModelError>
+    ) -> Result<PrefillOutcome, ModelError>
     where
         C: Fn() -> bool,
     {
@@ -236,37 +262,150 @@ impl Mistral5SessionManager {
             Vec::new()
         };
 
+        let stitch_spans = self
+            .ssd
+            .as_ref()
+            .map(|ssd| plan_hypic_m5_stitches(prompt_tokens, start_pos, ssd))
+            .unwrap_or_default();
+        let mut next_span_idx = 0usize;
+
         let mut next_chunk_idx = chunks
             .iter()
             .position(|c| c.end() > start_pos)
             .unwrap_or(chunks.len());
         let mut pos = start_pos;
         let mut recorded_chunks = 0usize;
+        let mut stitched_tokens = 0usize;
+        let mut drift_fallbacks = 0usize;
+        let mut last_seam_kv_early = 0.0f32;
+        let mut last_gdp_delta_s = 0.0f32;
+        let mut recording_chunk: Option<usize> = None;
+        let mut seam_probe_bytes: Vec<u8> = Vec::new();
         let eng = self.model.engine();
+        let gdp_heads = self.model.config.gdp_n_qk_heads;
 
         while pos < total {
             if is_cancelled() {
-                let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                return Ok((last_tok, logits, recorded_chunks, prefill_ms, true));
+                if recording_chunk.is_some() {
+                    let _ = eng.hypic_abort_chunk();
+                }
+                return Ok(PrefillOutcome {
+                    last_tok,
+                    logits,
+                    recorded_chunks,
+                    stitched_tokens,
+                    drift_fallbacks,
+                    last_seam_kv_early,
+                    last_gdp_delta_s,
+                    prefill_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    cancelled: true,
+                });
             }
+
+            while stitch_spans
+                .get(next_span_idx)
+                .is_some_and(|sp| sp.dst_start < pos)
+            {
+                next_span_idx += 1;
+            }
+
+            match (
+                &mut recording_chunk,
+                self.ssd.as_ref(),
+                stitch_spans.get(next_span_idx),
+            ) {
+                (None, Some(ssd), Some(span)) if span.dst_start == pos && pos > 0 => {
+                    let outcome = execute_hypic_m5_span(
+                        eng,
+                        &self.layout,
+                        gdp_heads,
+                        ssd,
+                        slot.slot_id,
+                        &mut slot.tokens,
+                        prompt_tokens,
+                        span,
+                        sync_mtp,
+                    )?;
+                    next_span_idx += 1;
+                    match outcome {
+                        HypicSpanOutcome::Stitched {
+                            skipped_tokens,
+                            obs,
+                        } => {
+                            stitched_tokens += skipped_tokens;
+                            last_seam_kv_early = obs.seam_kv_drift_early;
+                            last_gdp_delta_s = obs.gdn_state_drift_mean;
+                        }
+                        HypicSpanOutcome::FallbackToExact {
+                            obs,
+                            drift_triggered,
+                        } if drift_triggered => {
+                            drift_fallbacks += 1;
+                            last_seam_kv_early = obs.seam_kv_drift_early;
+                            last_gdp_delta_s = obs.gdn_state_drift_mean;
+                        }
+                        HypicSpanOutcome::FallbackToExact { .. } => {}
+                    }
+                    pos = slot.tokens.len();
+                    while chunks.get(next_chunk_idx).is_some_and(|c| c.end() <= pos) {
+                        next_chunk_idx += 1;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+
+            if recording_chunk.is_none()
+                && let Some(ssd) = self.ssd.as_ref()
+                && let Some(ch) = chunks.get(next_chunk_idx)
+                && ch.start == pos
+                && ch.end() <= total
+                && ch.len > HYPIC_M5_SEAM_TOKENS
+                && ssd.lookup_prefix(&ch.prefix_hash).is_none()
+            {
+                let overlaps_span = stitch_spans
+                    .get(next_span_idx)
+                    .is_some_and(|sp| sp.dst_start < ch.end());
+                if !overlaps_span
+                    && let Ok(skip_u32) = u32::try_from(HYPIC_M5_SEAM_TOKENS)
+                    && eng.hypic_begin_chunk(skip_u32).is_ok()
+                {
+                    recording_chunk = Some(next_chunk_idx);
+                    seam_probe_bytes.clear();
+                }
+            }
+
             let max_step = if pos >= 524_288 {
-                128usize
+                128
             } else if pos >= 262_144 {
-                256usize
+                256
             } else {
-                512usize
+                512
             };
             let mut end = (pos + max_step).min(total);
-            if let Some(ch) = chunks.get(next_chunk_idx)
-                && ch.end() <= total
-                && ch.end() > pos
-                && ch.end() < end
+            if let Some(span) = stitch_spans.get(next_span_idx)
+                && span.dst_start > pos
             {
-                end = ch.end();
+                end = end.min(span.dst_start);
+            }
+            if let Some(ch) = recording_chunk.and_then(|ci| chunks.get(ci)) {
+                let seam_b = ch.start + HYPIC_M5_SEAM_TOKENS;
+                if seam_b > pos {
+                    end = end.min(seam_b);
+                }
+                if ch.end() > pos {
+                    end = end.min(ch.end());
+                }
+            } else if let Some(ch) = chunks.get(next_chunk_idx) {
+                if ch.start > pos {
+                    end = end.min(ch.start);
+                } else if ch.end() <= total && ch.end() > pos {
+                    end = end.min(ch.end());
+                }
             }
 
             let is_last = end == total;
-            let out = eng
+            let fwd_res = eng
                 .forward(
                     &prompt_tokens[pos..end],
                     is_last && need_logits,
@@ -279,51 +418,98 @@ impl Mistral5SessionManager {
                         &mut []
                     },
                 )
-                .map_err(metal_err)?;
+                .map_err(metal_err);
+            let out = match fwd_res {
+                Ok(o) => o,
+                Err(e) => {
+                    if recording_chunk.is_some() {
+                        let _ = eng.hypic_abort_chunk();
+                    }
+                    return Err(e);
+                }
+            };
             slot.tokens.extend_from_slice(&prompt_tokens[pos..end]);
             if let Some(&tok) = out.argmax_tokens.last() {
                 last_tok = tok;
             }
             pos = end;
 
+            if let Some(ci) = recording_chunk
+                && let Some(ch) = chunks.get(ci)
+                && pos == ch.start + HYPIC_M5_SEAM_TOKENS
+                && let Ok(pb) = capture_gdp_probe_bytes(eng, slot.slot_id, gdp_heads)
+            {
+                seam_probe_bytes = pb;
+            }
+
             while let Some(ch) = chunks.get(next_chunk_idx) {
                 if ch.end() > pos {
                     break;
                 }
-                if ch.end() == pos
-                    && let Some((gdp_bytes, queued)) =
-                        self.maybe_record_chunk_to_ssd(slot.slot_id, ch)
-                {
-                    if queued {
-                        recorded_chunks += 1;
-                    }
-                    if pos < total && self.cfg.max_checkpoints > 0 {
-                        let mtp_pos = eng.slot_mtp_kv_pos(slot.slot_id).unwrap_or(0);
-                        slot.push_checkpoint(
-                            M5GdpCheckpoint {
-                                len: pos,
-                                mtp_kv_pos: mtp_pos,
-                                gdp_bytes,
-                            },
-                            self.cfg.max_checkpoints,
-                        );
+                if ch.end() == pos {
+                    let hypic_blob = if recording_chunk == Some(next_chunk_idx) {
+                        recording_chunk = None;
+                        let blob = eng
+                            .hypic_finish_chunk(slot.slot_id, &seam_probe_bytes)
+                            .unwrap_or_default();
+                        seam_probe_bytes.clear();
+                        blob
+                    } else {
+                        Vec::new()
+                    };
+                    let anchor = compute_anchor32_hash(&prompt_tokens[ch.start..ch.end()]);
+                    if let Some((gdp_bytes, queued)) =
+                        self.maybe_record_chunk_to_ssd(slot.slot_id, ch, hypic_blob, anchor)
+                    {
+                        if queued {
+                            recorded_chunks += 1;
+                        }
+                        if pos < total && self.cfg.max_checkpoints > 0 {
+                            let mtp_pos = eng.slot_mtp_kv_pos(slot.slot_id).unwrap_or(0);
+                            slot.push_checkpoint(
+                                M5GdpCheckpoint {
+                                    len: pos,
+                                    mtp_kv_pos: mtp_pos,
+                                    gdp_bytes,
+                                },
+                                self.cfg.max_checkpoints,
+                            );
+                        }
                     }
                 }
                 next_chunk_idx += 1;
             }
         }
 
-        let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        Ok((last_tok, logits, recorded_chunks, prefill_ms, false))
+        if recording_chunk.is_some() {
+            let _ = eng.hypic_abort_chunk();
+        }
+
+        Ok(PrefillOutcome {
+            last_tok,
+            logits,
+            recorded_chunks,
+            stitched_tokens,
+            drift_fallbacks,
+            last_seam_kv_early,
+            last_gdp_delta_s,
+            prefill_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            cancelled: false,
+        })
     }
 
     fn maybe_record_chunk_to_ssd(
         &self,
         slot_id: u32,
         chunk: &M5PromptChunk,
+        hypic_bytes: Vec<u8>,
+        anchor32_hash: u64,
     ) -> Option<(Vec<u8>, bool)> {
         let ssd = self.ssd.as_ref()?;
-        if ssd.lookup_prefix(&chunk.prefix_hash).is_some() {
+        let has_hypic = !hypic_bytes.is_empty();
+        if let Some(existing) = ssd.lookup_prefix(&chunk.prefix_hash)
+            && (!has_hypic || existing.has_hypic())
+        {
             return None;
         }
         let eng = self.model.engine();
@@ -349,9 +535,12 @@ impl Mistral5SessionManager {
         .ok()?;
         let gdp_bytes = self.capture_gdp_snapshot(slot_id).ok()?;
 
+        let flags = M5S1_FLAG_HAS_GDP
+            | if include_mtp { M5S1_FLAG_HAS_MTP } else { 0 }
+            | if has_hypic { M5S1_FLAG_HAS_HYPIC } else { 0 };
         let rec = M5ChunkRecord {
             meta: M5ChunkMeta {
-                flags: M5S1_FLAG_HAS_GDP | if include_mtp { M5S1_FLAG_HAS_MTP } else { 0 },
+                flags,
                 kv_mode: self.layout.kv_mode,
                 tok_start,
                 tok_len,
@@ -365,15 +554,16 @@ impl Mistral5SessionManager {
                 kv_len: u64::try_from(kv_bytes.len()).unwrap_or(0),
                 idx_len: u64::try_from(idx_bytes.len()).unwrap_or(0),
                 gdp_len: u64::try_from(gdp_bytes.len()).unwrap_or(0),
-                hypic_len: 0,
+                hypic_len: u64::try_from(hypic_bytes.len()).unwrap_or(0),
                 kv_idx_blake3: [0u8; 32],
                 gdp_blake3: [0u8; 32],
                 hypic_blake3: [0u8; 32],
+                anchor32_hash: if has_hypic { anchor32_hash } else { 0 },
             },
             kv_bytes,
             idx_bytes,
             gdp_bytes: gdp_bytes.clone(),
-            hypic_bytes: Vec::new(),
+            hypic_bytes,
         };
         let queued = ssd.put_async(rec).unwrap_or(false);
         Some((gdp_bytes, queued))

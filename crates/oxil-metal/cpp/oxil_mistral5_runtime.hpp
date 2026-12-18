@@ -284,6 +284,17 @@ struct Mistral5EngineImpl {
   id<MTLBuffer> dsa_scores_buf = nil;
   std::size_t dsa_scores_cap = 0;
 
+  // Lazy HYPIC-M5 GDP affine transition buffers (0 B until first HYPIC record/compose!)
+  id<MTLBuffer> hypic_a_buf = nil;
+  id<MTLBuffer> hypic_b_buf = nil;
+  id<MTLBuffer> hypic_a_f16_buf = nil;
+  id<MTLBuffer> hypic_b_f16_buf = nil;
+  id<MTLBuffer> hypic_a_scales_buf = nil;
+  id<MTLBuffer> hypic_b_scales_buf = nil;
+  bool hypic_recording = false;
+  std::uint32_t hypic_seam_skip = 0;
+  std::uint32_t hypic_skip_remaining = 0;
+
   // Dedicated Metal 4 / Metal 3 command stream + 3-tier split residency sets:
   //   Tier 1: `stages[si].res_set` & `mtp_res_set` (immutable weights, committed ONCE!)
   //   Tier 2: `scratch_res_set` (scratch / logits / argmax / uniform ring)
@@ -503,6 +514,17 @@ void m5_encode_gdp_core(
     const M5ScratchLayout& L,
     std::uint32_t T,
     bool save_snaps);
+
+void m5_encode_hypic_affine_step(
+    OxilCommandStream& s,
+    const Mistral5EngineImpl& e,
+    std::uint32_t gdp_idx,
+    const BufRef& k_ref,
+    const BufRef& v_ref,
+    const BufRef& g_ref,
+    const BufRef& b_ref,
+    std::uint32_t T,
+    std::uint32_t start_t);
 
 void m5_encode_dsa_core(
     OxilCommandStream& s,

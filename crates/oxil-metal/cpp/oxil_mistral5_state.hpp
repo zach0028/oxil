@@ -78,4 +78,35 @@ void oxil_metal_m5_slice_kv_load(
     rust::Slice<const std::uint8_t> in_kv,
     rust::Slice<const std::uint8_t> in_idx);
 
+/// Begins recording the exact H=3 GDP right-affine transition for the next chunk (skipping `seam_skip_tokens`).
+void oxil_metal_m5_hypic_begin_chunk(std::uint64_t handle, std::uint32_t seam_skip_tokens);
+
+/// Aborts an in-progress HYPIC-M5 chunk recording cleanly (on cancel/error).
+void oxil_metal_m5_hypic_abort_chunk(std::uint64_t handle);
+
+/// Snapshots selected GDP layers' `ssm_state` (`[n_layers, 24, 64, 128]` BF16) for DriftGuard `DeltaS`.
+void oxil_metal_m5_snapshot_gdp_probes(
+    std::uint64_t handle,
+    std::uint32_t slot_id,
+    rust::Slice<const std::uint32_t> layer_indices,
+    rust::Slice<std::uint16_t> out_bf16);
+
+/// Finalizes GDP affine recording, quantizes to scaled FP16 on GPU, and returns compact `M5H1` blob.
+rust::Vec<std::uint8_t> oxil_metal_m5_hypic_finish_chunk(
+    std::uint64_t handle,
+    std::uint32_t slot_id,
+    rust::Slice<const std::uint8_t> seam_probe_bytes);
+
+/// Composes an `M5H1` GDP affine transition in-place on GPU (`S_out = S_in @ A + B`, `~0.2 ms`)
+/// and restores end-of-chunk `conv_state`, `saved_hidden`, and `(new_kv_pos, new_mtp_kv_pos)`.
+void oxil_metal_m5_hypic_compose_chunk(
+    std::uint64_t handle,
+    std::uint32_t slot_id,
+    rust::Slice<const std::uint8_t> blob,
+    std::uint32_t new_kv_pos,
+    std::uint32_t new_mtp_kv_pos);
+
+/// Standalone GPU Metal 4 parity self-test comparing HYPIC `S_in @ A + B` vs exact sequential GDP H=3.
+float oxil_metal_m5_verify_hypic_gdp();
+
 }  // namespace oxil::metal

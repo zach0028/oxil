@@ -378,6 +378,10 @@ void m5_encode_gdp_core(
   s.set_buffer(mk_buf(st.ssm_state), 7u);
   s.set_bytes(&gp_rec, sizeof(gp_rec), 8u);
   s.dispatch(MTLSizeMake(4u, e.gdp_heads, 1u), MTLSizeMake(128u, 1u, 1u));
+  if (e.hypic_recording && !save_snaps && T > e.hypic_skip_remaining) {
+    m5_encode_hypic_affine_step(
+        s, e, b.gdp_idx, k_ref, v_ref, g_ref, b_ref, T, e.hypic_skip_remaining);
+  }
   s.barrier();
 
   s.set_pipeline(psos.gdp_gated_rmsnorm);

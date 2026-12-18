@@ -244,8 +244,12 @@ pub fn run_mistral5_bench(opts: &Mistral5BenchOpts) -> Result<(), Box<dyn Error>
             &std::sync::Arc::new(model),
             opts,
         ),
+        "hypic" => crate::mistral5_session_bench::run_hypic_verify(
+            &std::sync::Arc::new(model),
+            opts,
+        ),
         other => Err(format!(
-            "unsupported mistral5 --mode '{other}' (expected parity|speed|niah|soak|session|oracle-cpu)"
+            "unsupported mistral5 --mode '{other}' (expected parity|speed|niah|soak|session|hypic|oracle-cpu)"
         )
         .into()),
     }

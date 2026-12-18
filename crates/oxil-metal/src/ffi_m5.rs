@@ -71,5 +71,27 @@ pub(crate) mod raw_m5 {
             in_kv: &[u8],
             in_idx: &[u8],
         ) -> Result<()>;
+
+        fn oxil_metal_m5_hypic_begin_chunk(handle: u64, seam_skip_tokens: u32) -> Result<()>;
+        fn oxil_metal_m5_hypic_abort_chunk(handle: u64) -> Result<()>;
+        fn oxil_metal_m5_snapshot_gdp_probes(
+            handle: u64,
+            slot_id: u32,
+            layer_indices: &[u32],
+            out_bf16: &mut [u16],
+        ) -> Result<()>;
+        fn oxil_metal_m5_hypic_finish_chunk(
+            handle: u64,
+            slot_id: u32,
+            seam_probe_bytes: &[u8],
+        ) -> Result<Vec<u8>>;
+        fn oxil_metal_m5_hypic_compose_chunk(
+            handle: u64,
+            slot_id: u32,
+            blob: &[u8],
+            new_kv_pos: u32,
+            new_mtp_kv_pos: u32,
+        ) -> Result<()>;
+        fn oxil_metal_m5_verify_hypic_gdp() -> f32;
     }
 }

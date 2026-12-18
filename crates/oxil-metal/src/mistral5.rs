@@ -14,6 +14,13 @@ pub fn selftest() -> bool {
     raw::oxil_metal_m5_selftest()
 }
 
+/// Runs the standalone GPU Metal 4 HYPIC-M5 GDP H=3 affine composition parity self-test.
+/// Returns relative L2 error (`< 1e-3`) against exact sequential `oxil_m5_gdp_recur_h3`.
+#[must_use]
+pub fn verify_hypic_gdp() -> f32 {
+    raw_m5::oxil_metal_m5_verify_hypic_gdp()
+}
+
 /// Runs the real Mistral 5 FITQ MoE Metal 4 pipeline on synthetic packed expert weights for
 /// exact 0-ULP GPU-vs-CPU parity verification across all 7 trellis codes (`t2..t6`) and `T=1,4,16`.
 #[allow(clippy::too_many_arguments, clippy::similar_names)]
@@ -261,6 +268,60 @@ impl Mistral5MetalEngine {
         )?;
         Ok(())
     }
+
+    /// Begins recording an exact H=3 GDP right-affine transition for the next chunk (skipping `seam_skip_tokens`).
+    pub fn hypic_begin_chunk(&self, seam_skip_tokens: u32) -> Result<(), MetalError> {
+        raw_m5::oxil_metal_m5_hypic_begin_chunk(self.handle, seam_skip_tokens)?;
+        Ok(())
+    }
+
+    /// Aborts any in-progress HYPIC-M5 GDP affine recording cleanly.
+    pub fn hypic_abort_chunk(&self) -> Result<(), MetalError> {
+        raw_m5::oxil_metal_m5_hypic_abort_chunk(self.handle)?;
+        Ok(())
+    }
+
+    /// Snapshots selected GDP layers' `ssm_state` (`[layers, 24, 64, 128]` BF16) for `DriftGuard`.
+    pub fn snapshot_gdp_probes(
+        &self,
+        slot_id: u32,
+        layer_indices: &[u32],
+        out_bf16: &mut [u16],
+    ) -> Result<(), MetalError> {
+        raw_m5::oxil_metal_m5_snapshot_gdp_probes(self.handle, slot_id, layer_indices, out_bf16)?;
+        Ok(())
+    }
+
+    /// Finalizes GDP affine recording and returns compact `M5H1` binary blob (FP16 + conv + hidden + probes).
+    pub fn hypic_finish_chunk(
+        &self,
+        slot_id: u32,
+        seam_probe_bytes: &[u8],
+    ) -> Result<Vec<u8>, MetalError> {
+        Ok(raw_m5::oxil_metal_m5_hypic_finish_chunk(
+            self.handle,
+            slot_id,
+            seam_probe_bytes,
+        )?)
+    }
+
+    /// Composes an `M5H1` GDP affine transition in-place on GPU (`S_out = S_in @ A + B`, `~0.2 ms`).
+    pub fn hypic_compose_chunk(
+        &self,
+        slot_id: u32,
+        blob: &[u8],
+        new_kv_pos: u32,
+        new_mtp_kv_pos: u32,
+    ) -> Result<(), MetalError> {
+        raw_m5::oxil_metal_m5_hypic_compose_chunk(
+            self.handle,
+            slot_id,
+            blob,
+            new_kv_pos,
+            new_mtp_kv_pos,
+        )?;
+        Ok(())
+    }
 }
 
 impl Drop for Mistral5MetalEngine {
@@ -278,6 +339,15 @@ mod tests {
         assert!(
             selftest(),
             "Mistral 5 Metal 4 shader compilation + MXFP4 selftest failed"
+        );
+    }
+
+    #[test]
+    fn m5_metal4_hypic_gdp_affine_exact_parity() {
+        let rel_l2 = verify_hypic_gdp();
+        assert!(
+            rel_l2.is_finite() && rel_l2 < 1e-3,
+            "HYPIC-M5 GDP H=3 GPU affine composition rel L2 error too high: {rel_l2}"
         );
     }
 }

@@ -181,6 +181,9 @@ void populate_scratch_residency(
   add(eng.argmax_v_buf); add(eng.argmax_i_buf); add(eng.argmax_out_buf);
   add(eng.scratch_buf); add(eng.dsa_scores_buf);
   add(eng.staged_experts_buf); add(eng.staged_eptrs_buf);
+  add(eng.hypic_a_buf); add(eng.hypic_b_buf);
+  add(eng.hypic_a_f16_buf); add(eng.hypic_b_f16_buf);
+  add(eng.hypic_a_scales_buf); add(eng.hypic_b_scales_buf);
   s.add_internal_residency(set);
   [set commit];
 #else

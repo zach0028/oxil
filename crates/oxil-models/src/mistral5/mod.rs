@@ -11,6 +11,7 @@ mod config;
 #[cfg(test)]
 mod fitq_tests;
 pub mod hot_pool;
+pub mod hypic;
 mod loader;
 mod session_exec;
 mod tekken;
@@ -29,6 +30,10 @@ pub use config::{
 };
 pub use hot_pool::{
     M5CacheMode, M5HotPoolConfig, M5PoolStats, M5PrefillReport, Mistral5SessionManager,
+};
+pub use hypic::{
+    HYPIC_M5_ANCHOR_LEN, HYPIC_M5_GDP_PROBE_LAYERS, HYPIC_M5_SEAM_TOKENS, HypicStitchSpan,
+    compute_anchor32_hash, plan_hypic_m5_stitches,
 };
 pub use loader::{M5DType, M5TensorLoc, Mistral5ShardSet};
 pub use tekken::TekkenTokenizer;

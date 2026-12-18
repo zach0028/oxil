@@ -170,7 +170,7 @@ M5StepOut oxil_metal_m5_forward(
       for (std::uint32_t bi = st.block_begin; bi < st.block_end; ++bi) {
         const auto& b = eng->blocks[bi];
         if (!prof && T <= 4u && !b.is_dsa && b.ffn_kind == 2u && !b.stream_experts_ondemand &&
-            b.expert_format != 2u) {
+            b.expert_format != 2u && !eng->hypic_recording) {
           m5_encode_gdp_and_moe_concurrent(
               s, psos, *eng, b, slot.gdp_states[b.gdp_idx], L, T, save_spec_snapshots);
           m5_encode_wide_write_read_next(
@@ -436,6 +436,10 @@ M5StepOut oxil_metal_m5_forward(
       }
       slot.last_spec_len = 0u;
       slot.mtp_step0_synced = false;
+      if (eng->hypic_recording) {
+        eng->hypic_skip_remaining =
+            (eng->hypic_skip_remaining > T) ? (eng->hypic_skip_remaining - T) : 0u;
+      }
     }
 
     rust::Vec<std::uint32_t> argmax_out;

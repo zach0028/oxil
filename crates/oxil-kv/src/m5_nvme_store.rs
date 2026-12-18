@@ -52,6 +52,7 @@ struct DiskEntry {
 struct IndexState {
     by_prefix: HashMap<[u8; 32], DiskEntry>,
     by_content: HashMap<[u8; 32], Vec<[u8; 32]>>,
+    by_anchor: HashMap<u64, Vec<[u8; 32]>>,
     pending_meta: HashMap<[u8; 32], M5ChunkMeta>,
     total_bytes: u64,
     clock: u64,
@@ -68,6 +69,7 @@ impl IndexState {
         let tick = self.next_tick();
         let prefix = meta.prefix_hash;
         let content = meta.content_hash;
+        let anchor = meta.anchor32_hash;
         if let Some(old) = self.by_prefix.insert(
             prefix,
             DiskEntry {
@@ -84,6 +86,12 @@ impl IndexState {
         if !list.contains(&prefix) {
             list.push(prefix);
         }
+        if anchor != 0 {
+            let alist = self.by_anchor.entry(anchor).or_default();
+            if !alist.contains(&prefix) {
+                alist.push(prefix);
+            }
+        }
     }
 
     fn remove_prefix(&mut self, prefix: &[u8; 32]) -> Option<DiskEntry> {
@@ -93,6 +101,14 @@ impl IndexState {
             list.retain(|h| h != prefix);
             if list.is_empty() {
                 self.by_content.remove(&entry.meta.content_hash);
+            }
+        }
+        if entry.meta.anchor32_hash != 0
+            && let Some(alist) = self.by_anchor.get_mut(&entry.meta.anchor32_hash)
+        {
+            alist.retain(|h| h != prefix);
+            if alist.is_empty() {
+                self.by_anchor.remove(&entry.meta.anchor32_hash);
             }
         }
         Some(entry)
@@ -191,14 +207,17 @@ impl M5NvmeStore {
         &self.model_fingerprint
     }
 
+    fn lock_index(&self) -> std::sync::MutexGuard<'_, IndexState> {
+        self.shared
+            .index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Returns current store statistics.
     #[must_use]
     pub fn stats(&self) -> M5StoreStats {
-        let guard = self
-            .shared
-            .index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.lock_index();
         M5StoreStats {
             chunk_count: guard.by_prefix.len(),
             total_bytes: guard.total_bytes,
@@ -210,11 +229,7 @@ impl M5NvmeStore {
     /// Looks up chunk metadata by `prefix_hash` (checking both committed and in-flight writes).
     #[must_use]
     pub fn lookup_prefix(&self, prefix_hash: &[u8; 32]) -> Option<M5ChunkMeta> {
-        let guard = self
-            .shared
-            .index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.lock_index();
         if let Some(m) = guard.pending_meta.get(prefix_hash) {
             return Some(m.clone());
         }
@@ -224,17 +239,49 @@ impl M5NvmeStore {
     /// Looks up the most recently touched chunk metadata matching `content_hash` (for HYPIC-M5).
     #[must_use]
     pub fn lookup_content(&self, content_hash: &[u8; 32]) -> Option<M5ChunkMeta> {
-        let guard = self
-            .shared
-            .index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.lock_index();
         let prefixes = guard.by_content.get(content_hash)?;
         prefixes
             .iter()
             .filter_map(|p| guard.by_prefix.get(p))
             .max_by_key(|e| e.last_touch)
             .map(|e| e.meta.clone())
+    }
+
+    /// Returns all cached chunk metadata with HYPIC transitions whose first 32 tokens match `anchor32`.
+    #[must_use]
+    pub fn lookup_hypic_anchor(&self, anchor32: u64) -> Vec<M5ChunkMeta> {
+        if anchor32 == 0 {
+            return Vec::new();
+        }
+        let guard = self.lock_index();
+        let mut out = Vec::new();
+        if let Some(prefixes) = guard.by_anchor.get(&anchor32) {
+            for p in prefixes {
+                if let Some(e) = guard.by_prefix.get(p)
+                    && e.meta.has_hypic()
+                {
+                    out.push(e.meta.clone());
+                }
+            }
+        }
+        for m in guard.pending_meta.values() {
+            if m.anchor32_hash == anchor32 && m.has_hypic() {
+                out.push(m.clone());
+            }
+        }
+        out
+    }
+
+    /// Returns whether any HYPIC-stitched chunks are currently indexed or pending in the store.
+    #[must_use]
+    pub fn has_any_hypic_anchors(&self) -> bool {
+        let guard = self.lock_index();
+        !guard.by_anchor.is_empty()
+            || guard
+                .pending_meta
+                .values()
+                .any(|m| m.anchor32_hash != 0 && m.has_hypic())
     }
 
     /// Queues an `M5ChunkRecord` for atomic background persistence on NVMe.
@@ -649,6 +696,7 @@ mod tests {
                 kv_idx_blake3: [0u8; 32],
                 gdp_blake3: [0u8; 32],
                 hypic_blake3: [0u8; 32],
+                anchor32_hash: 0xDEAD_BEEF_0000_0000u64 | u64::from(id),
             },
             kv_bytes,
             idx_bytes,
