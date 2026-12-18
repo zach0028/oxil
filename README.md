@@ -32,7 +32,7 @@ Running long-context coding agents (`OpenCode`, `Claude Code`) locally on a 64 G
 
 **OXIL** addresses all three natively on Apple Silicon: **`102-135 tok/s`** lossless coding decode, **`717 tok/s`** prefill, native **photo + video vision**, and **`~1M` (`986.4K`) live tokens inside `43.2 GB` of RAM** (with **`24.1 s`** cold server-restart NVMe SSD resume) on a 2021 Apple M1 Max (64 GB).
 
-> **Current scope (`v0.1`)**: OXIL is built around `Qwen4-35B-A3B`'s hybrid architecture (`30` Gated DeltaNet + `10` QSA sparse attention layers, `256` experts MoE, `4`-stream Hyper-Connections, `PLE`, native `27`-block ViT + 3D M-RoPE, optional `MTP`, and optional `DFlash2` block-diffusion drafting). Single-stream GPU execution with a 4-slot concurrent `HotSessionPool`. Multi-architecture support (`Qwen3`, `Llama`, `DeepSeek` MLA) and continuous batching are on the roadmap — contributors welcome.
+> **Current scope (`v0.1.9`)**: OXIL runs both **`Qwen4-35B-A3B`** (hybrid GDN + QSA MoE, `1M` `TQ4` context, `PLE` `mmap`, Vision, `MTP`, `DFlash2`, `B=1..32` continuous batching on Direct Metal 4) and **`Mistral 5 Nano 95B-A7B`** (`NemoChonk`: pure Direct Metal 4 end-to-end, `MXFP4+FP8` / `OXIL Q3-Mixed` / `FITQ t2..t6`, `MTP depth=3`, `HYPIC-M5`, `HotSessionPool`, `M5S1 NVMe`, lazy `30`-block Vision ViT, `B=1..32` batching, and native Anthropic `/v1/messages` + OpenAI SSE).
 
 ---
 
@@ -203,17 +203,19 @@ make install          # builds & installs `oxil` + `oxil-server` to ~/.local/bin
 **Then inspect your Mac's memory profile and pull a matched checkpoint (`oxil models pull` activates it automatically):**
 
 ```bash
-oxil doctor                     # chip, unified RAM, libmlx, checkpoints, and 3-choice Memory Advisor
-oxil setup                      # interactive profile picker (1 / 2 / 3) tailored to your Mac's RAM
-oxil models pull swift-qwen4    # or: qwen4-oq2.5e (24 GB), qwen4-oq3e (32-36 GB), qwen4-oq4e, swift-qwen4-6bit, swift-qwen4-8bit
-oxil models pull dflash2        # optional DFlash2 draft model (~0.79 GB, ~2x lossless decode)
+oxil doctor                     # chip, unified RAM, libmlx, checkpoints, and Memory Advisor
+oxil setup                      # interactive profile picker (Qwen4 Swift + Mistral 5 95B on 64/96+ GB)
+oxil models pull swift-qwen4    # Qwen4 default (~2x speed w/ auto-bundled DFlash2)
+oxil models pull mistral5-q3    # Mistral 5 Nano 95B on 64 GB Macs (or `mistral5-native` on 96+ GB)
 ```
 
-> **Recommended for coding agents (`OpenCode`, `Claude Code`, `OpenWork`)**: OXIL natively supports **[`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)** (`-54%` median thinking tokens, `+7pp` Terminal-Bench 2.1, native Vision + bundled BF16 `MTP` + `DFlash2` dual-drafter in one checkpoint — where stock `mlx-lm` cannot load `qwen4_moe` yet). Pull it directly with `oxil models pull swift-qwen4 && oxil models pull dflash2`.
+> **Recommended for coding agents (`OpenCode`, `Claude Code`, `OpenWork`)**: OXIL natively supports **[`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-MLX-4bit)** (`111.3 tok/s` greedy / `105.7 tok/s` sampled / `187.5 tok/s` `B=8` on M1 Max 64 GB, native Vision + bundled `MTP` + auto-bundled `DFlash2`). Pull it directly with `oxil models pull swift-qwen4`.
 >
-> **Opt-in Trellis Quantization (`v0.1.7` — `FITQ v1.0` & `oQh v2`)**: OXIL ships a clean-room Metal trellis engine (`t2`..`t6` + `plain8` + `int8row`/`packedrow` `pread` PLE mmap + `0-ULP L=8` DFlash2 verify) alongside standard affine MLX. Try opt-in presets via `oxil models pull qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq4h`, or `qwen4-fitq-4bpw` (or pass a direct `*.fitq` file path to `--model-dir`). Legacy `oQh v1` is rejected with an upgrade hint. See [ADR 0003](docs/adr/0003-universal-fitq-trellis-engine.md).
+> **Mistral 5 Nano 95B-A7B on Pure Direct Metal 4 (`v0.1.9`)**: Run `NemoChonk-Nano-95B-A7B` locally with zero `libmlx` dependency, built-in `MTP depth=3`, `TQ4` 1M context, `HotSessionPool` + `Esc` rewind, `M5S1` NVMe SSD store, `HYPIC-M5` mid-edit stitching, lazy `30`-block Vision ViT, `B=1..32` continuous batching, and native Anthropic `/v1/messages` (Claude Code). On **64 GB Macs**, pull [`oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP`](https://huggingface.co/oxil-engine/NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP) (`44.2 GiB`, `42-52 tok/s` `B=1`, `83.7 tok/s` `B=8`, `223 tok/s` prefill 16K, `KL = 3.22e-7`) via `oxil models pull mistral5-q3 && oxil start`; on **96+ GB Macs**, pull native `MXFP4+FP8+Vision` via `oxil models pull mistral5-native && oxil start`.
 >
-> **Direct Metal 3/4 Decode Engine (`v0.1.8`)**: Decode (`Qwen4` target `L=1..16`, `DFlash2` 1-CB draft, and `MTLEvent`-pipelined commit) now runs natively on `oxil-metal` across `2/3/4/5/6/8`-bit affine and `FITQ`/`oQh` trellis weights, while `libmlx` continues to handle `2K–1M` prefill and vision. See [Direct Metal 3/4 Engine Notes](docs/DIRECT_METAL_ENGINE.md).
+> **Direct Metal 4 Everywhere + Continuous Batching (`v0.1.9`)**: Metal 4 queues (`MTL4CommandQueue`, `MTL4ArgumentTable`, persistent `MTLResidencySet`) are now active by default across **all Apple Silicon Macs (M1 to M6) on macOS 26/27**, with `B=1..32` continuous batching on both Qwen4 and Mistral 5, plus fixes for the Apple9 7.3K-12K cliff, 24 GB OOM guard, and empty tool-call returns. See [Direct Metal 3/4 Engine Notes](docs/DIRECT_METAL_ENGINE.md).
+>
+> **Opt-in Trellis Quantization (`FITQ v1.0` & `oQh v2`)**: OXIL ships a clean-room Metal trellis engine (`t2`..`t6` + `plain8` + GPU trellis encoder `oxil-bench fitq-quant`) alongside affine MLX. Try opt-in Qwen4 presets via `oxil models pull qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq4h`, or `qwen4-fitq-4bpw`. Legacy `oQh v1` is rejected with an upgrade hint. See [ADR 0003](docs/adr/0003-universal-fitq-trellis-engine.md).
 
 *(You can also download manually with `hf download` or switch between any local `qwen4_moe` MLX checkpoint such as `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` via `oxil models use <name>`. Share your M1/M2/M3/M4/M5/Ultra `oxil bench --markdown` numbers in [GitHub Discussions](https://github.com/zach0028/oxil/discussions)! GGUF is not supported.)*
 
