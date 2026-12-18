@@ -700,6 +700,7 @@ name = "oxil-bench"
 version = "0.1.8"
 dependencies = [
  "clap",
+ "image",
  "libc",
  "oxil-backend",
  "oxil-engine",

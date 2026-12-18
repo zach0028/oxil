@@ -19,8 +19,10 @@ use axum::{Json, Router};
 use oxil_backend::TokenId;
 use oxil_engine::current_phys_footprint;
 use oxil_models::{
-    M5HotPoolConfig, Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams,
-    Mistral5SessionManager, Utf8StreamDecoder, encode_mistral5_chat, parse_mistral5_completion,
+    ChatMessage, M5HotPoolConfig, M5ImageGrid, M5MultimodalPrompt, Mistral5KvMode,
+    Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams, Mistral5SessionManager,
+    ReasoningEffort, ResolvedVisionMode, Utf8StreamDecoder, VisionMode, collect_message_media,
+    encode_mistral5_chat, encode_mistral5_chat_multimodal, parse_mistral5_completion,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -52,6 +54,8 @@ pub struct Mistral5AppState {
     pub sessions: Arc<Mistral5SessionManager>,
     /// Server-level sampling and reasoning defaults.
     pub defaults: ServerDefaults,
+    /// Whether local filesystem / `file://` media paths are permitted for image inputs.
+    pub allow_local_media: bool,
 }
 
 impl Mistral5AppState {
@@ -61,6 +65,7 @@ impl Mistral5AppState {
         model: Mistral5Model,
         pool_cfg: M5HotPoolConfig,
         defaults: ServerDefaults,
+        allow_local_media: bool,
     ) -> Result<Self, oxil_models::ModelError> {
         let model = Arc::new(model);
         let sessions = Arc::new(Mistral5SessionManager::new(Arc::clone(&model), pool_cfg)?);
@@ -69,8 +74,95 @@ impl Mistral5AppState {
             model,
             sessions,
             defaults,
+            allow_local_media,
         })
     }
+}
+
+/// Prepared prompt tokens plus optional encoded BF16 visual embeddings for Mistral 5 routes.
+pub(crate) struct M5PreparedPrompt {
+    pub(crate) prompt_ids: Vec<u32>,
+    pub(crate) img_token_id: u32,
+    pub(crate) mm_embeds_bf16: Vec<u16>,
+    pub(crate) media_spans: Vec<(usize, [u8; 32])>,
+}
+
+impl M5PreparedPrompt {
+    pub(crate) fn as_multimodal(&self) -> Option<M5MultimodalPrompt<'_>> {
+        if self.media_spans.is_empty() {
+            None
+        } else {
+            Some(M5MultimodalPrompt {
+                img_token_id: self.img_token_id,
+                mm_embeds_bf16: &self.mm_embeds_bf16,
+                media_spans: &self.media_spans,
+            })
+        }
+    }
+}
+
+/// Tokenizes `messages` and, when images are attached, runs the lazy Direct Metal 4 Vision ViT
+/// on a blocking thread (with `M5MediaCache` reuse and automatic post-encode eviction).
+pub(crate) async fn prepare_m5_prompt(
+    state: &Arc<Mistral5AppState>,
+    messages: &[ChatMessage],
+    tools: &[serde_json::Value],
+    effort: ReasoningEffort,
+) -> Result<M5PreparedPrompt, ApiError> {
+    let tools_opt = (!tools.is_empty()).then_some(tools);
+    let media_inputs = collect_message_media(messages);
+    let (prompt_ids, img_token_id, mm_embeds_bf16, media_spans) = if media_inputs.is_empty() {
+        let ids: Vec<u32> =
+            encode_mistral5_chat(&state.model.tokenizer, messages, tools_opt, effort)
+                .into_iter()
+                .map(|t| t.0)
+                .collect();
+        (ids, 10u32, Vec::new(), Vec::new())
+    } else {
+        let model = Arc::clone(&state.model);
+        let allow_local = state.allow_local_media;
+        let (encoded, _vstats) =
+            tokio::task::spawn_blocking(move || model.encode_images(&media_inputs, allow_local))
+                .await
+                .map_err(|e| ApiError(oxil_engine::EngineError::InvalidRequest(e.to_string())))?
+                .map_err(|e| ApiError(oxil_engine::EngineError::InvalidRequest(e.to_string())))?;
+
+        let total_elems: usize = encoded.iter().map(|e| e.embeds_bf16.len()).sum();
+        let mut mm_embeds_bf16 = Vec::with_capacity(total_elems);
+        let mut grids = Vec::with_capacity(encoded.len());
+        for img in &encoded {
+            mm_embeds_bf16.extend_from_slice(&img.embeds_bf16);
+            grids.push(M5ImageGrid {
+                mh: img.mh,
+                mw: img.mw,
+                media_hash: img.media_hash,
+            });
+        }
+        let vcfg = state.model.config.vision.as_ref();
+        let img_tok = vcfg.map_or(10u32, |v| v.image_token_id);
+        let (tids, spans) = encode_mistral5_chat_multimodal(
+            &state.model.tokenizer,
+            messages,
+            tools_opt,
+            effort,
+            vcfg,
+            &grids,
+        );
+        let ids: Vec<u32> = tids.into_iter().map(|t| t.0).collect();
+        (ids, img_tok, mm_embeds_bf16, spans)
+    };
+    if prompt_ids.len() > state.model.config.max_position_embeddings {
+        return Err(ApiError(oxil_engine::EngineError::ContextOverflow {
+            requested: prompt_ids.len(),
+            limit: state.model.config.max_position_embeddings,
+        }));
+    }
+    Ok(M5PreparedPrompt {
+        prompt_ids,
+        img_token_id,
+        mm_embeds_bf16,
+        media_spans,
+    })
 }
 
 /// Loads a Mistral 5 checkpoint and serves it over HTTP until Ctrl-C.
@@ -81,6 +173,8 @@ pub async fn serve_mistral5(
     port: u16,
     kv_mode: Mistral5KvMode,
     enable_mtp: bool,
+    vision_mode: VisionMode,
+    allow_local_media: bool,
     pool_cfg: M5HotPoolConfig,
     defaults: ServerDefaults,
 ) -> Result<(), Box<dyn Error>> {
@@ -93,6 +187,7 @@ pub async fn serve_mistral5(
         checkpoint = %model_root.display(),
         ?kv_mode,
         mtp = enable_mtp,
+        ?vision_mode,
         hot_slots = pool_cfg.max_slots,
         hot_checkpoints = pool_cfg.max_checkpoints,
         ssd_cache_dir = ?pool_cfg.ssd_cache_dir,
@@ -104,6 +199,7 @@ pub async fn serve_mistral5(
             kv_mode,
             enable_mtp,
             quantize_trunk_fp8: true,
+            vision_mode,
         },
     )?;
     let state = Arc::new(Mistral5AppState::new(
@@ -111,6 +207,7 @@ pub async fn serve_mistral5(
         model,
         pool_cfg,
         defaults,
+        allow_local_media,
     )?);
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = TcpListener::bind(addr).await?;
@@ -162,6 +259,13 @@ async fn m5_health_handler(State(state): State<Arc<Mistral5AppState>>) -> Json<s
         "architecture": "mistral5_nemochonk",
         "decode_backend": backend,
         "mtp_loaded": state.model.mtp_enabled(),
+        "vision_loaded": state.model.vision_loaded(),
+        "vision_mode": match state.model.vision_mode() {
+            Some(ResolvedVisionMode::Eager) => "eager",
+            Some(ResolvedVisionMode::Lazy) => "lazy",
+            Some(ResolvedVisionMode::Off) | None => "off",
+        },
+        "vision_resident": state.model.vision_resident(),
         "kv_mode": match state.model.kv_mode() {
             oxil_models::Mistral5KvMode::Fp8 => "fp8",
             oxil_models::Mistral5KvMode::Tq4 => "tq4",
@@ -272,18 +376,7 @@ async fn m5_chat_handler(
     let req_id = next_request_id();
     let completion_id = format!("chatcmpl-oxil-m5-{}", req_id.0);
     let created = unix_timestamp_secs();
-    let tools_opt = (!tools.is_empty()).then_some(tools.as_slice());
-    let prompt_ids: Vec<u32> =
-        encode_mistral5_chat(&state.model.tokenizer, &messages, tools_opt, effort)
-            .into_iter()
-            .map(|t| t.0)
-            .collect();
-    if prompt_ids.len() > state.model.config.max_position_embeddings {
-        return Err(ApiError(oxil_engine::EngineError::ContextOverflow {
-            requested: prompt_ids.len(),
-            limit: state.model.config.max_position_embeddings,
-        }));
-    }
+    let prepared = prepare_m5_prompt(&state, &messages, &tools, effort).await?;
 
     if req.stream {
         let (tx, rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
@@ -327,8 +420,9 @@ async fn m5_chat_handler(
             let eos = st.model.tokenizer.eos_id().0;
             let mut non_eos_tokens = 0usize;
             let cancel_prefill = cancel_bg.clone();
-            let res = st.sessions.generate_session(
-                &prompt_ids,
+            let res = st.sessions.generate_session_multimodal(
+                &prepared.prompt_ids,
+                prepared.as_multimodal(),
                 max_tokens,
                 sample,
                 |tok| {
@@ -505,8 +599,9 @@ async fn m5_chat_handler(
     let has_tools_bg = !tools.is_empty();
     let (toks, dec_metrics, prefill_rep) = tokio::task::spawn_blocking(move || {
         if stops_bg.is_empty() {
-            return st.sessions.generate_session(
-                &prompt_ids,
+            return st.sessions.generate_session_multimodal(
+                &prepared.prompt_ids,
+                prepared.as_multimodal(),
                 max_tokens,
                 sample,
                 |_| true,
@@ -517,8 +612,9 @@ async fn m5_chat_handler(
         let mut stop_f = StopSequenceFilter::new(stops_bg);
         let mut utf8_dec = Utf8StreamDecoder::new();
         let eos_id = st.model.tokenizer.eos_id().0;
-        st.sessions.generate_session(
-            &prompt_ids,
+        st.sessions.generate_session_multimodal(
+            &prepared.prompt_ids,
+            prepared.as_multimodal(),
             max_tokens,
             sample,
             |tok| {

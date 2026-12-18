@@ -14,7 +14,7 @@ use oxil_backend::TokenId;
 use oxil_engine::{EngineError, FinishReason, GenerationEvent, InferenceMetrics, UsageStats};
 use oxil_models::{
     M5PrefillReport, Mistral5DecodeStats, Mistral5SampleParams, Utf8StreamDecoder,
-    encode_mistral5_chat, parse_mistral5_completion,
+    parse_mistral5_completion,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -25,7 +25,7 @@ use crate::anthropic::{
 use crate::anthropic_sse::build_anthropic_sse;
 use crate::compat::CompatJson;
 use crate::constraints::resolve_anthropic_constraint;
-use crate::mistral5_routes::Mistral5AppState;
+use crate::mistral5_routes::{Mistral5AppState, prepare_m5_prompt};
 use crate::mistral5_sse::{Mistral5SseParser, safe_prefix_before_tag};
 use crate::routes::ApiError;
 use crate::schema::AnthropicMessagesRequest;
@@ -340,18 +340,7 @@ pub(crate) async fn m5_anthropic_messages_handler(
     };
     let req_id = next_request_id();
     let msg_id = format!("msg_oxil_m5_{}", req_id.0);
-    let tools_opt = (!tools.is_empty()).then_some(tools.as_slice());
-    let prompt_ids: Vec<u32> =
-        encode_mistral5_chat(&state.model.tokenizer, &messages, tools_opt, effort)
-            .into_iter()
-            .map(|t| t.0)
-            .collect();
-    if prompt_ids.len() > state.model.config.max_position_embeddings {
-        return Err(ApiError(EngineError::ContextOverflow {
-            requested: prompt_ids.len(),
-            limit: state.model.config.max_position_embeddings,
-        }));
-    }
+    let prepared = prepare_m5_prompt(&state, &messages, &tools, effort).await?;
 
     let (tx, rx) = mpsc::unbounded_channel::<GenerationEvent>();
     let cancel = CancellationToken::new();
@@ -368,8 +357,9 @@ pub(crate) async fn m5_anthropic_messages_handler(
         let mut hit_eos = false;
         let cancel_prefill = cancel_bg.clone();
 
-        let res = st.sessions.generate_session(
-            &prompt_ids,
+        let res = st.sessions.generate_session_multimodal(
+            &prepared.prompt_ids,
+            prepared.as_multimodal(),
             max_tokens,
             sample,
             |tok| {

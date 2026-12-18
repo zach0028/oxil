@@ -4,6 +4,8 @@ mod ffi;
 mod ffi_m5;
 /// Pure Direct Metal 4 execution engine for Mistral 5 (`NemoChonk`).
 pub mod mistral5;
+/// Standalone lazy Direct Metal 4 Vision ViT encoder for Mistral 5 (`Pixtral` 30-block ViT).
+pub mod mistral5_vision;
 
 pub use ffi::raw::{
     DFlashConvDesc, DFlashLayerDesc, DFlashLinearDesc, DFlashPlanDesc, DFlashStepOut,

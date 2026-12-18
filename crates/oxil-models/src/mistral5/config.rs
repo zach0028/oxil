@@ -58,6 +58,35 @@ pub enum Mistral5ExpertFormat {
     FitqOqhV2,
 }
 
+/// Parsed `vision_encoder` configuration block from Mistral 5 `params.json`.
+#[derive(Debug, Clone)]
+pub struct Mistral5VisionConfig {
+    /// Special `[IMG]` placeholder token ID (`10`).
+    pub image_token_id: u32,
+    /// Special `[IMG_BREAK]` row-separator token ID (`12`).
+    pub image_break_token_id: u32,
+    /// Special `[IMG_END]` image-terminator token ID (`13`).
+    pub image_end_token_id: u32,
+    /// ViT hidden dimension (`2048`).
+    pub hidden_size: usize,
+    /// ViT SwiGLU FFN intermediate width (`6144`).
+    pub intermediate_size: usize,
+    /// Number of ViT transformer layers (`30`).
+    pub num_hidden_layers: usize,
+    /// Number of ViT attention heads (`16`, `head_dim = 128`).
+    pub num_attention_heads: usize,
+    /// Spatial patch-merger factor (`2`, merging `2x2` patches into 1 LLM token).
+    pub spatial_merge_size: usize,
+    /// Input conv patch size in pixels (`14`).
+    pub patch_size: usize,
+    /// Maximum resized image side length in pixels (`1540`).
+    pub max_image_size: usize,
+    /// Pixtral 2D RoPE base theta (`10000.0`).
+    pub rope_theta: f32,
+    /// ViT RMSNorm epsilon (`1e-5`).
+    pub norm_eps: f32,
+}
+
 /// Parsed `params.json` for Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview` and OXIL quantizations).
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -138,6 +167,8 @@ pub struct Mistral5Config {
     pub expert_format: Mistral5ExpertFormat,
     /// Optional parsed `omlx_oqh` v2 metadata (from `omlx_oqh.json` or `params.json["omlx_oqh"]`).
     pub oqh: Option<OqhConfig>,
+    /// Optional parsed `vision_encoder` configuration (`30`-block Pixtral ViT).
+    pub vision: Option<Mistral5VisionConfig>,
     /// Parsed decoder block specifications (`40` on Nano).
     pub blocks: Vec<Mistral5BlockSpec>,
     /// Raw `hybrid_layer_pattern` string.
@@ -170,6 +201,8 @@ struct RawParamsJson {
     residual: RawResidual,
     #[serde(default)]
     mtp: Option<RawMtp>,
+    #[serde(default)]
+    vision_encoder: Option<RawVisionEncoder>,
     #[serde(default)]
     oxil_quant: Option<RawOxilQuant>,
 }
@@ -280,6 +313,50 @@ struct RawOxilQuant {
     experts_format: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct RawVisionEncoder {
+    #[serde(default = "default_img_tok")]
+    image_token_id: u32,
+    #[serde(default = "default_img_break")]
+    image_break_token_id: u32,
+    #[serde(default = "default_img_end")]
+    image_end_token_id: u32,
+    hidden_size: usize,
+    intermediate_size: usize,
+    num_hidden_layers: usize,
+    num_attention_heads: usize,
+    #[serde(default = "default_merge")]
+    spatial_merge_size: usize,
+    #[serde(default = "default_patch")]
+    patch_size: usize,
+    #[serde(default = "default_max_img")]
+    max_image_size: usize,
+    #[serde(default = "default_rope_theta")]
+    rope_theta: f32,
+}
+
+const fn default_img_tok() -> u32 {
+    10
+}
+const fn default_img_break() -> u32 {
+    12
+}
+const fn default_img_end() -> u32 {
+    13
+}
+const fn default_merge() -> usize {
+    2
+}
+const fn default_patch() -> usize {
+    14
+}
+const fn default_max_img() -> usize {
+    1540
+}
+const fn default_rope_theta() -> f32 {
+    10_000.0
+}
+
 impl Mistral5Config {
     /// Returns `true` when `model_dir` contains a Mistral 5 (`params.json` with `hybrid_layer_pattern` + `gdp`).
     #[must_use]
@@ -346,6 +423,20 @@ impl Mistral5Config {
             shortcut_moe: false,
         });
         let max_pos = r.max_position_embeddings.max(r.max_seq_len.unwrap_or(0));
+        let vision = r.vision_encoder.map(|v| Mistral5VisionConfig {
+            image_token_id: v.image_token_id,
+            image_break_token_id: v.image_break_token_id,
+            image_end_token_id: v.image_end_token_id,
+            hidden_size: v.hidden_size,
+            intermediate_size: v.intermediate_size,
+            num_hidden_layers: v.num_hidden_layers,
+            num_attention_heads: v.num_attention_heads,
+            spatial_merge_size: v.spatial_merge_size.max(1),
+            patch_size: v.patch_size.max(1),
+            max_image_size: v.max_image_size.max(28),
+            rope_theta: v.rope_theta,
+            norm_eps: r.norm_eps,
+        });
 
         Ok(Self {
             dim: r.dim,
@@ -386,6 +477,7 @@ impl Mistral5Config {
             mtp_shortcut_moe: mtp.shortcut_moe,
             expert_format,
             oqh,
+            vision,
             blocks,
             hybrid_layer_pattern: r.hybrid_layer_pattern,
         })

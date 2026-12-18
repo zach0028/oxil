@@ -13,20 +13,29 @@ mod fitq_tests;
 pub mod hot_pool;
 pub mod hypic;
 mod loader;
+mod session_decode;
 mod session_exec;
 mod tekken;
+pub mod vision;
+pub mod vision_preprocess;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use oxil_metal::mistral5::{M5MemStats, Mistral5MetalEngine};
 
 use crate::ModelError;
+use crate::media::MediaInput;
+use crate::qwen4::{ResolvedVisionMode, VisionMode};
 
-pub use chat_template::{encode_mistral5_chat, parse_mistral5_completion};
+pub use chat_template::{
+    M5ImageGrid, encode_mistral5_chat, encode_mistral5_chat_multimodal, parse_mistral5_completion,
+};
 pub use chunking::{M5PromptChunk, compute_m5_model_fingerprint, split_m5_prompt_chunks};
 pub use config::{
     Mistral5BlockSpec, Mistral5Config, Mistral5ExpertFormat, Mistral5FfnKind, Mistral5MixerKind,
+    Mistral5VisionConfig,
 };
 pub use hot_pool::{
     M5CacheMode, M5HotPoolConfig, M5PoolStats, M5PrefillReport, Mistral5SessionManager,
@@ -37,6 +46,7 @@ pub use hypic::{
 };
 pub use loader::{M5DType, M5TensorLoc, Mistral5ShardSet};
 pub use tekken::TekkenTokenizer;
+pub use vision::{M5EncodedImage, M5MultimodalPrompt, M5VisionEncodeStats, Mistral5VisionTower};
 
 /// KV cache precision for Mistral 5's 8 DSA layers (and MTP DSA layer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -57,6 +67,8 @@ pub struct Mistral5LoadOptions {
     pub enable_mtp: bool,
     /// Quantize `qscale_weight` trunk layers on load to compact FP8 E4M3 + UE8M0 (saves ~1.2 GiB).
     pub quantize_trunk_fp8: bool,
+    /// Lazy / eager / off residency mode for the `30`-block Pixtral Vision ViT (`Auto` -> `Lazy`).
+    pub vision_mode: VisionMode,
 }
 
 impl Default for Mistral5LoadOptions {
@@ -65,6 +77,7 @@ impl Default for Mistral5LoadOptions {
             kv_mode: Mistral5KvMode::Fp8,
             enable_mtp: true,
             quantize_trunk_fp8: true,
+            vision_mode: VisionMode::Auto,
         }
     }
 }
@@ -165,6 +178,7 @@ pub struct Mistral5Model {
     /// Tekken v15 BPE tokenizer.
     pub tokenizer: TekkenTokenizer,
     engine: Mistral5MetalEngine,
+    vision: Option<Mistral5VisionTower>,
     model_dir: PathBuf,
     model_fingerprint: [u8; 32],
     mtp_enabled: bool,
@@ -179,6 +193,7 @@ impl Mistral5Model {
         let config = Mistral5Config::load(model_dir)?;
         let tokenizer = TekkenTokenizer::load(model_dir)?;
         let shards = Mistral5ShardSet::open(model_dir)?;
+        let vision = Mistral5VisionTower::try_from_shards(&config, &shards, opts.vision_mode)?;
         let init_desc = builder::build_engine_init_desc(&config, &shards, opts)?;
         let mtp_enabled = init_desc.mtp.enabled;
         let model_fingerprint =
@@ -190,12 +205,54 @@ impl Mistral5Model {
             config,
             tokenizer,
             engine,
+            vision,
             model_dir: model_dir.to_path_buf(),
             model_fingerprint,
             mtp_enabled,
             kv_mode: opts.kv_mode,
             load_ms,
         })
+    }
+
+    /// Returns `true` when the `30`-block Vision ViT tower is available on this checkpoint.
+    #[must_use]
+    pub const fn vision_loaded(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    /// Returns the resolved Vision residency mode (`None` if disabled or text-only checkpoint).
+    #[must_use]
+    pub fn vision_mode(&self) -> Option<ResolvedVisionMode> {
+        self.vision.as_ref().map(Mistral5VisionTower::resolved_mode)
+    }
+
+    /// Returns `true` when the `3.11 GiB` Vision weights are currently mapped in unified GPU RAM.
+    #[must_use]
+    pub fn vision_resident(&self) -> bool {
+        self.vision
+            .as_ref()
+            .is_some_and(Mistral5VisionTower::is_resident)
+    }
+
+    /// Optional reference to the standalone Vision ViT tower.
+    #[must_use]
+    pub const fn vision_tower(&self) -> Option<&Mistral5VisionTower> {
+        self.vision.as_ref()
+    }
+
+    /// Encodes `inputs` via the lazy Direct Metal 4 Vision ViT tower (`M5MediaCache` + auto-evict).
+    pub fn encode_images(
+        &self,
+        inputs: &[MediaInput],
+        allow_local_paths: bool,
+    ) -> Result<(Vec<Arc<M5EncodedImage>>, M5VisionEncodeStats), ModelError> {
+        let tower = self.vision.as_ref().ok_or_else(|| {
+            ModelError::InvalidShape(
+                "this Mistral 5 checkpoint has no vision_encoder weights loaded (or --vision off)"
+                    .into(),
+            )
+        })?;
+        tower.encode_images(inputs, allow_local_paths)
     }
 
     /// Underlying Direct Metal 4 execution engine (multi-slot + residency + state FFI).

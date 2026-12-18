@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+image.workspace = true
 libc.workspace = true
 oxil-backend.workspace = true
 oxil-engine.workspace = true

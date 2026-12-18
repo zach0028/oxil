@@ -117,6 +117,29 @@ impl Mistral5MetalEngine {
         )?)
     }
 
+    /// Runs a multimodal forward pass substituting `mm_embeds_bf16` at every `tokens[t] == img_token_id`
+    /// position in BOTH trunk Wide Residual streams and `sync_mtp_prefill`, returning last argmax token ID.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_mm(
+        &self,
+        tokens: &[u32],
+        img_token_id: u32,
+        mm_embeds_bf16: &[u16],
+        copy_last_logits: bool,
+        sync_mtp_prefill: bool,
+        out_logits: &mut [f32],
+    ) -> Result<u32, MetalError> {
+        Ok(raw_m5::oxil_metal_m5_forward_mm(
+            self.handle,
+            tokens,
+            img_token_id,
+            mm_embeds_bf16,
+            copy_last_logits,
+            sync_mtp_prefill,
+            out_logits,
+        )?)
+    }
+
     /// Runs `depth` (`1..=3`) sequential MTP draft steps in a single Metal 4 command buffer.
     pub fn mtp_draft(&self, first_token: u32, depth: u32) -> Result<M5DraftOut, MetalError> {
         Ok(raw::oxil_metal_m5_mtp_draft(

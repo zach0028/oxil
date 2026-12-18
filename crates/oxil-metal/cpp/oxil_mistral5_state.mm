@@ -424,4 +424,118 @@ void oxil_metal_m5_slice_kv_load(
   }
 }
 
+bool oxil_metal_m5_selftest() {
+  @autoreleasepool {
+    const auto& psos = mistral5_psos();
+    if (!psos.embed_init || !psos.wide_read_norm || !psos.wide_write || !psos.wide_write_read_norm ||
+        !psos.rmsnorm || !psos.mtp_concat_norm || !psos.add_bf16 ||
+        !psos.bf16_gemv || !psos.bf16_gemv_t4 || !psos.fp8_gemv || !psos.fp8_gemv_t4 ||
+        !psos.bf16_gemm_mma || !psos.fp8_gemm_mma ||
+        !psos.fp8_lm_head_argmax || !psos.bf16_lm_head_argmax ||
+        !psos.quant_lm_head_q3 || !psos.q3_lm_head_argmax ||
+        !psos.argmax_s1 || !psos.argmax_s2 ||
+        !psos.gdp_prep || !psos.gdp_recur_h3 || !psos.gdp_commit_replay || !psos.gdp_gated_rmsnorm ||
+        !psos.layernorm || !psos.dsa_idx_k_write || !psos.dsa_kv_write || !psos.dsa_idx_scores ||
+        !psos.dsa_topk_select || !psos.dsa_attn_splitk || !psos.dsa_attn_reduce ||
+        !psos.dsa_attn_mqa_prefill ||
+        !psos.moe_router || !psos.moe_w1_mxfp4 || !psos.moe_w2_mxfp4 ||
+        !psos.moe_w1_q3 || !psos.moe_w2_q3 || !psos.moe_bucket_compact ||
+        !psos.moe_w1_q3_dedup || !psos.moe_w2_q3_dedup ||
+        !psos.moe_w1_mxfp4_dedup || !psos.moe_w2_mxfp4_dedup ||
+        !psos.moe_bucket_slots || !psos.moe_w1_mxfp4_grp || !psos.moe_w2_mxfp4_grp ||
+        !psos.moe_w1_q3_grp || !psos.moe_w2_q3_grp || !psos.moe_w2_reduce) {
+      return false;
+    }
+
+    auto& ctx = OxilContext::instance();
+    id<MTLDevice> dev = ctx.device();
+    const std::uint32_t inter = 4u, lat = 768u;
+    id<MTLBuffer> x_buf = [dev newBufferWithLength:lat * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> w1_buf = [dev newBufferWithLength:inter * (lat / 2u) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> s1_buf = [dev newBufferWithLength:inter * (lat / 32u) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> ids_buf = [dev newBufferWithLength:sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
+    struct GpuMxfp4 { std::uint64_t w1, s1, w2, s2; };
+    id<MTLBuffer> ptrs_buf = [dev newBufferWithLength:sizeof(GpuMxfp4) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out_buf = [dev newBufferWithLength:inter * 2u options:MTLResourceStorageModeShared];
+
+    auto f2bf = [](float f) -> std::uint16_t {
+      std::uint32_t u = 0u;
+      std::memcpy(&u, &f, 4u);
+      return static_cast<std::uint16_t>((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
+    };
+    auto bf2f = [](std::uint16_t h) -> float {
+      std::uint32_t u = static_cast<std::uint32_t>(h) << 16u;
+      float f = 0.0f;
+      std::memcpy(&f, &u, 4u);
+      return f;
+    };
+
+    auto* x_p = static_cast<std::uint16_t*>(x_buf.contents);
+    for (std::uint32_t i = 0u; i < lat; ++i) x_p[i] = f2bf(0.01f * static_cast<float>((i % 7u) + 1u));
+    std::memset(w1_buf.contents, 0x32, inter * (lat / 2u));
+    std::memset(s1_buf.contents, 127, inter * (lat / 32u));
+    static_cast<std::uint32_t*>(ids_buf.contents)[0] = 0u;
+    *static_cast<GpuMxfp4*>(ptrs_buf.contents) = GpuMxfp4{w1_buf.gpuAddress, s1_buf.gpuAddress, 0u, 0u};
+
+    const bool prefer_m4 = ctx.caps().has_metal4_queue && ctx.caps().has_residency_set;
+    OxilCommandStream stream(prefer_m4, false);
+    stream.begin();
+#if OXIL_HAS_METAL32_SDK
+    id<MTLResidencySet> rset = nil;
+    if (@available(macOS 15.0, *)) {
+      if (ctx.caps().has_residency_set) {
+        MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
+        desc.initialCapacity = 16;
+        NSError* err = nil;
+        rset = [dev newResidencySetWithDescriptor:desc error:&err];
+        if (rset) {
+          [rset addAllocation:x_buf];
+          [rset addAllocation:w1_buf];
+          [rset addAllocation:s1_buf];
+          [rset addAllocation:ids_buf];
+          [rset addAllocation:ptrs_buf];
+          [rset addAllocation:out_buf];
+          stream.add_internal_residency(rset);
+          [rset commit];
+          stream.use_residency_set(rset);
+        }
+      }
+    }
+#endif
+    struct M5MoeParamsHostLocal {
+      std::uint32_t T, top_k, latent_dim, inter_dim;
+      float clamp_scale, inv_clamp;
+      std::uint32_t pad0, pad1;
+    };
+    auto mk_b = [](id<MTLBuffer> b) {
+      return BufRef{reinterpret_cast<std::uintptr_t>((__bridge void*)b), 0u};
+    };
+    const M5MoeParamsHostLocal mp{1u, 1u, lat, inter, 16.0f, 1.0f / 16.0f, 0u, 0u};
+    stream.set_pipeline(psos.moe_w1_mxfp4);
+    stream.set_buffer(mk_b(x_buf), 0u);
+    stream.set_buffer(mk_b(ids_buf), 1u);
+    stream.set_buffer(mk_b(ptrs_buf), 2u);
+    stream.set_buffer(mk_b(out_buf), 3u);
+    stream.set_bytes(&mp, sizeof(mp), 4u);
+    stream.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+    stream.commit_and_wait();
+#if OXIL_HAS_METAL32_SDK
+    if (@available(macOS 15.0, *)) {
+      if (rset) { [rset removeAllAllocations]; [rset commit]; }
+    }
+#endif
+
+    double dot = 0.0;
+    for (std::uint32_t i = 0u; i < lat; ++i) {
+      const float xv = bf2f(x_p[i]);
+      const float wv = ((i & 1u) == 0u) ? 1.0f : 1.5f;
+      dot += double(xv) * double(wv);
+    }
+    const float c = bf2f(f2bf(16.0f * std::tanh(static_cast<float>(dot) / 16.0f)));
+    const float expected = (c > 0.0f) ? (c * c) : 0.0f;
+    const float got = bf2f(static_cast<const std::uint16_t*>(out_buf.contents)[0]);
+    return std::fabs(got - expected) <= std::max(1.0f, expected * 0.01f);
+  }
+}
+
 }  // namespace oxil::metal

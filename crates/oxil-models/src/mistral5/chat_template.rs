@@ -4,8 +4,21 @@
 use oxil_backend::TokenId;
 
 use crate::chat_template::{ChatMessage, ChatRole, ReasoningEffort};
+use crate::media::ContentPart;
+use crate::mistral5::config::Mistral5VisionConfig;
 use crate::mistral5::tekken::TekkenTokenizer;
 use crate::tool_call::{ParsedToolCall, has_declared_tool};
+
+/// Post-merge visual grid recipe for one image in [`encode_mistral5_chat_multimodal`].
+#[derive(Debug, Clone, Copy)]
+pub struct M5ImageGrid {
+    /// Post-merge rows (`gh / 2`).
+    pub mh: usize,
+    /// Post-merge columns (`gw / 2`).
+    pub mw: usize,
+    /// Deterministic BLAKE3 identity hash of the image input.
+    pub media_hash: [u8; 32],
+}
 
 /// Normalizes OpenAI (`{"type":"function","function":{...}}`) and Anthropic
 /// (`{"name":...,"description":...,"input_schema":{...}}`) tool schemas into Mistral v15's
@@ -58,6 +71,21 @@ pub fn encode_mistral5_chat(
     tools_json: Option<&[serde_json::Value]>,
     effort: ReasoningEffort,
 ) -> Vec<TokenId> {
+    encode_mistral5_chat_multimodal(tok, messages, tools_json, effort, None, &[]).0
+}
+
+/// Encodes a multimodal Mistral v15 chat conversation, expanding each image part into
+/// `([IMG] * mw + [IMG_BREAK]) * (mh - 1) + [IMG] * mw + [IMG_END]` and returning
+/// `(tokens, media_spans)` where `media_spans` records `(first_img_tok_pos, media_hash)`.
+#[must_use]
+pub fn encode_mistral5_chat_multimodal(
+    tok: &TekkenTokenizer,
+    messages: &[ChatMessage],
+    tools_json: Option<&[serde_json::Value]>,
+    effort: ReasoningEffort,
+    vcfg: Option<&Mistral5VisionConfig>,
+    image_grids: &[M5ImageGrid],
+) -> (Vec<TokenId>, Vec<(usize, [u8; 32])>) {
     let bos = tok.bos_id();
     let eos = tok.eos_id();
     let inst_open = tok.special_id("[INST]").unwrap_or(TokenId(3));
@@ -67,6 +95,9 @@ pub fn encode_mistral5_chat(
     let tool_res_open = tok.special_id("[TOOL_RESULTS]").unwrap_or(TokenId(7));
     let tool_res_close = tok.special_id("[/TOOL_RESULTS]").unwrap_or(TokenId(8));
     let tool_calls_tok = tok.special_id("[TOOL_CALLS]").unwrap_or(TokenId(9));
+    let img_tok = TokenId(vcfg.map_or(10, |v| v.image_token_id));
+    let img_break_tok = TokenId(vcfg.map_or(12, |v| v.image_break_token_id));
+    let img_end_tok = TokenId(vcfg.map_or(13, |v| v.image_end_token_id));
     let sys_open = tok.special_id("[SYSTEM_PROMPT]").unwrap_or(TokenId(17));
     let sys_close = tok.special_id("[/SYSTEM_PROMPT]").unwrap_or(TokenId(18));
     let args_tok = tok.special_id("[ARGS]").unwrap_or(TokenId(32));
@@ -76,12 +107,45 @@ pub fn encode_mistral5_chat(
     let settings_close = tok.special_id("[/MODEL_SETTINGS]").unwrap_or(TokenId(37));
 
     let mut ids = Vec::with_capacity(256);
+    let mut media_spans: Vec<(usize, [u8; 32])> = Vec::new();
+    let mut grid_cursor = 0usize;
     ids.push(bos);
 
     let effort_str = match effort {
         ReasoningEffort::Off | ReasoningEffort::Low => "low",
         ReasoningEffort::High => "high",
         ReasoningEffort::XHigh => "max",
+    };
+
+    let push_msg_parts = |ids: &mut Vec<TokenId>,
+                          media_spans: &mut Vec<(usize, [u8; 32])>,
+                          grid_cursor: &mut usize,
+                          msg: &ChatMessage| {
+        if msg.parts.is_empty() {
+            ids.extend(tok.encode_ordinary(&msg.content));
+            return;
+        }
+        for part in &msg.parts {
+            match part {
+                ContentPart::Text(t) if !t.is_empty() => ids.extend(tok.encode_ordinary(t)),
+                ContentPart::Text(_) => {}
+                ContentPart::Media(_) => {
+                    if let Some(g) = image_grids.get(*grid_cursor) {
+                        *grid_cursor += 1;
+                        media_spans.push((ids.len(), g.media_hash));
+                        for r in 0..g.mh {
+                            for _ in 0..g.mw {
+                                ids.push(img_tok);
+                            }
+                            if r + 1 < g.mh {
+                                ids.push(img_break_tok);
+                            }
+                        }
+                        ids.push(img_end_tok);
+                    }
+                }
+            }
+        }
     };
 
     let mut emitted_first_user_preamble = false;
@@ -110,7 +174,7 @@ pub fn encode_mistral5_chat(
                     ids.push(settings_close);
                 }
                 ids.push(inst_open);
-                ids.extend(tok.encode_ordinary(&msg.content));
+                push_msg_parts(&mut ids, &mut media_spans, &mut grid_cursor, msg);
                 ids.push(inst_close);
             }
             ChatRole::Assistant => {
@@ -134,12 +198,12 @@ pub fn encode_mistral5_chat(
             }
             ChatRole::Tool => {
                 ids.push(tool_res_open);
-                ids.extend(tok.encode_ordinary(&msg.content));
+                push_msg_parts(&mut ids, &mut media_spans, &mut grid_cursor, msg);
                 ids.push(tool_res_close);
             }
         }
     }
-    ids
+    (ids, media_spans)
 }
 
 /// Splits a decoded Mistral 5 completion (including `[THINK]`/`[/THINK]`/`[TOOL_CALLS]`/`[ARGS]`)

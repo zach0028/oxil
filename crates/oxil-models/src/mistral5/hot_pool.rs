@@ -158,6 +158,8 @@ pub(crate) struct M5GdpCheckpoint {
 pub(crate) struct M5HotSlot {
     pub(crate) slot_id: u32,
     pub(crate) tokens: Vec<u32>,
+    /// `(first_img_tok_pos, media_hash)` for every image in `tokens` (prevents same-grid collisions).
+    pub(crate) media_spans: Vec<(usize, [u8; 32])>,
     pub(crate) checkpoints: Vec<M5GdpCheckpoint>,
     pub(crate) last_used: u64,
     pub(crate) gpu_mem_bytes: u64,
@@ -216,11 +218,29 @@ pub(crate) enum M5RoutePlan {
 
 pub(crate) struct SlotRouteView<'a> {
     pub tokens: &'a [u32],
+    pub media_spans: &'a [(usize, [u8; 32])],
     pub cp_lens: &'a [usize],
+}
+
+fn media_spans_match(
+    prompt_spans: &[(usize, [u8; 32])],
+    slot_spans: &[(usize, [u8; 32])],
+    prefix_len: usize,
+) -> bool {
+    let mut a = prompt_spans.iter().filter(|&&(p, _)| p < prefix_len);
+    let mut b = slot_spans.iter().filter(|&&(p, _)| p < prefix_len);
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if x == y => {}
+            _ => return false,
+        }
+    }
 }
 
 pub(crate) fn decide_m5_route(
     prompt: &[u32],
+    prompt_media_spans: &[(usize, [u8; 32])],
     slots: &[SlotRouteView<'_>],
     max_slots: usize,
 ) -> M5RoutePlan {
@@ -235,6 +255,7 @@ pub(crate) fn decide_m5_route(
         if slen > 0
             && slen < plen
             && prompt[..slen] == *s.tokens
+            && media_spans_match(prompt_media_spans, s.media_spans, slen)
             && best_live.is_none_or(|(_, best)| slen > best)
         {
             best_live = Some((idx, slen));
@@ -254,7 +275,9 @@ pub(crate) fn decide_m5_route(
             if clen == 0 || clen >= plen || clen > slen {
                 continue;
             }
-            if prompt[..clen] == s.tokens[..clen] {
+            if prompt[..clen] == s.tokens[..clen]
+                && media_spans_match(prompt_media_spans, s.media_spans, clen)
+            {
                 let discarded = slen - clen;
                 let better = match best_cp {
                     None => true,
@@ -390,6 +413,7 @@ impl Mistral5SessionManager {
         &self,
         guard: &mut PoolInner,
         prompt: &[u32],
+        prompt_media_spans: &[(usize, [u8; 32])],
         chunks: &[M5PromptChunk],
     ) -> Result<(bool, usize, M5PrefillReport), ModelError> {
         let cp_vecs: Vec<Vec<usize>> = guard
@@ -403,11 +427,12 @@ impl Mistral5SessionManager {
             .zip(cp_vecs.iter())
             .map(|(s, cps)| SlotRouteView {
                 tokens: &s.tokens,
+                media_spans: &s.media_spans,
                 cp_lens: cps,
             })
             .collect();
 
-        let route = decide_m5_route(prompt, &views, self.cfg.max_slots);
+        let route = decide_m5_route(prompt, prompt_media_spans, &views, self.cfg.max_slots);
         let mut report = M5PrefillReport {
             prompt_tokens: prompt.len(),
             ..M5PrefillReport::default()
@@ -439,6 +464,7 @@ impl Mistral5SessionManager {
                     .restore_gdp(slot.slot_id, &cp.gdp_bytes, kv_u32, cp.mtp_kv_pos)
                     .map_err(metal_err)?;
                 slot.tokens.truncate(cp.len);
+                slot.media_spans.retain(|&(pos, _)| pos < cp.len);
                 slot.checkpoints.retain(|c| c.len <= cp.len);
                 report.cache_mode = M5CacheMode::HotEscRewind;
                 report.cached_tokens = matched_len;
@@ -455,6 +481,12 @@ impl Mistral5SessionManager {
                 let src_slot_id = guard.hot_slots[src_slot_idx].slot_id;
                 let cp = guard.hot_slots[src_slot_idx].checkpoints[cp_idx].clone();
                 let prefix_toks = guard.hot_slots[src_slot_idx].tokens[..cp.len].to_vec();
+                let prefix_media: Vec<(usize, [u8; 32])> = guard.hot_slots[src_slot_idx]
+                    .media_spans
+                    .iter()
+                    .copied()
+                    .filter(|&(pos, _)| pos < cp.len)
+                    .collect();
                 let dst_slot_id = self.alloc_new_slot_id(guard, prompt.len())?;
                 let kv_u32 = u32::try_from(cp.len)
                     .map_err(|_| ModelError::InvalidShape("fork len overflow".into()))?;
@@ -481,6 +513,7 @@ impl Mistral5SessionManager {
                 let mut new_slot = M5HotSlot {
                     slot_id: dst_slot_id,
                     tokens: prefix_toks,
+                    media_spans: prefix_media,
                     checkpoints: Vec::new(),
                     last_used: tick,
                     gpu_mem_bytes: mem_b,
@@ -503,6 +536,7 @@ impl Mistral5SessionManager {
                     guard.parked_slot = Some(M5HotSlot {
                         slot_id: id,
                         tokens: Vec::new(),
+                        media_spans: Vec::new(),
                         checkpoints: Vec::new(),
                         last_used: tick,
                         gpu_mem_bytes: 0,
@@ -514,7 +548,11 @@ impl Mistral5SessionManager {
                     .as_mut()
                     .ok_or_else(|| ModelError::InvalidShape("missing parked slot".into()))?;
                 let slen = parked.tokens.len();
-                if slen > 0 && slen < prompt.len() && prompt[..slen] == parked.tokens[..] {
+                if slen > 0
+                    && slen < prompt.len()
+                    && prompt[..slen] == parked.tokens[..]
+                    && media_spans_match(prompt_media_spans, &parked.media_spans, slen)
+                {
                     report.cache_mode = M5CacheMode::ParkedSide;
                     report.cached_tokens = slen;
                     report.prefix_reused_tokens = slen;
@@ -523,9 +561,13 @@ impl Mistral5SessionManager {
                 }
                 self.model.engine().slot_reset(slot_id).map_err(metal_err)?;
                 parked.tokens.clear();
+                parked.media_spans.clear();
                 parked.checkpoints.clear();
-                let (hydrated, tok_restored, hyd_ms) =
-                    self.try_hydrate_from_ssd(parked, prompt, chunks);
+                let (hydrated, tok_restored, hyd_ms) = if prompt_media_spans.is_empty() {
+                    self.try_hydrate_from_ssd(parked, prompt, chunks)
+                } else {
+                    (0, 0, 0.0)
+                };
                 report.cache_mode = M5CacheMode::ParkedSide;
                 report.cached_tokens = tok_restored;
                 report.prefix_reused_tokens = tok_restored;
@@ -542,9 +584,13 @@ impl Mistral5SessionManager {
                     .slot_reset(slot.slot_id)
                     .map_err(metal_err)?;
                 slot.tokens.clear();
+                slot.media_spans.clear();
                 slot.checkpoints.clear();
-                let (hydrated, tok_restored, hyd_ms) =
-                    self.try_hydrate_from_ssd(slot, prompt, chunks);
+                let (hydrated, tok_restored, hyd_ms) = if prompt_media_spans.is_empty() {
+                    self.try_hydrate_from_ssd(slot, prompt, chunks)
+                } else {
+                    (0, 0, 0.0)
+                };
                 if tok_restored > 0 {
                     report.cache_mode = M5CacheMode::SsdPrefixRestore;
                     report.cached_tokens = tok_restored;
@@ -586,6 +632,7 @@ impl Mistral5SessionManager {
             guard.hot_slots.push(M5HotSlot {
                 slot_id: id,
                 tokens: Vec::new(),
+                media_spans: Vec::new(),
                 checkpoints: Vec::new(),
                 last_used: tick,
                 gpu_mem_bytes: 0,
@@ -660,13 +707,14 @@ mod tests {
         let cps = vec![4_096usize, 9_500usize];
         let views = vec![SlotRouteView {
             tokens: &base,
+            media_spans: &[],
             cp_lens: &cps,
         }];
 
         let mut turn2 = base.clone();
         turn2.extend(10_000..10_050);
         assert_eq!(
-            decide_m5_route(&turn2, &views, 4),
+            decide_m5_route(&turn2, &[], &views, 4),
             M5RoutePlan::HotLive {
                 slot_idx: 0,
                 matched_len: 10_000
@@ -676,7 +724,7 @@ mod tests {
         let mut esc_edit = base[..9_500].to_vec();
         esc_edit.extend(99_000..99_050);
         assert_eq!(
-            decide_m5_route(&esc_edit, &views, 4),
+            decide_m5_route(&esc_edit, &[], &views, 4),
             M5RoutePlan::HotEscRewind {
                 slot_idx: 0,
                 cp_idx: 1,
@@ -688,7 +736,7 @@ mod tests {
         let mut forked = base[..4_096].to_vec();
         forked.extend(88_000..88_100);
         assert_eq!(
-            decide_m5_route(&forked, &views, 4),
+            decide_m5_route(&forked, &[], &views, 4),
             M5RoutePlan::HotFork {
                 src_slot_idx: 0,
                 cp_idx: 0,
@@ -698,13 +746,37 @@ mod tests {
 
         let title_call: Vec<u32> = (50_000..50_300).collect();
         assert_eq!(
-            decide_m5_route(&title_call, &views, 4),
+            decide_m5_route(&title_call, &[], &views, 4),
             M5RoutePlan::ParkedSide
         );
 
         let new_repo: Vec<u32> = (70_000..74_000).collect();
         assert_eq!(
-            decide_m5_route(&new_repo, &views, 4),
+            decide_m5_route(&new_repo, &[], &views, 4),
+            M5RoutePlan::ColdOrSsd
+        );
+
+        // Multimodal guard: identical `[IMG]` tokens with different image hashes MUST NOT collide!
+        let hash_a = [0xAAu8; 32];
+        let hash_b = [0xBBu8; 32];
+        let mm_spans_a = [(12usize, hash_a)];
+        let mm_spans_b = [(12usize, hash_b)];
+        let mm_views = vec![SlotRouteView {
+            tokens: &base[..3_000],
+            media_spans: &mm_spans_a,
+            cp_lens: &[],
+        }];
+        let mut mm_t2 = base[..3_000].to_vec();
+        mm_t2.extend(3_000..3_020);
+        assert_eq!(
+            decide_m5_route(&mm_t2, &mm_spans_a, &mm_views, 4),
+            M5RoutePlan::HotLive {
+                slot_idx: 0,
+                matched_len: 3_000
+            }
+        );
+        assert_eq!(
+            decide_m5_route(&mm_t2, &mm_spans_b, &mm_views, 4),
             M5RoutePlan::ColdOrSsd
         );
     }

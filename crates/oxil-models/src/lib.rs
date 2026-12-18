@@ -43,10 +43,11 @@ pub use media::{
 };
 pub use media_video::MediaExpansion;
 pub use mistral5::{
-    M5CacheMode, M5HotPoolConfig, M5PoolStats, M5PrefillReport, Mistral5Config,
-    Mistral5DecodeStats, Mistral5ExpertFormat, Mistral5KvMode, Mistral5LoadOptions, Mistral5Model,
-    Mistral5SampleParams, Mistral5SessionManager, TekkenTokenizer, encode_mistral5_chat,
-    parse_mistral5_completion,
+    M5CacheMode, M5EncodedImage, M5HotPoolConfig, M5ImageGrid, M5MultimodalPrompt, M5PoolStats,
+    M5PrefillReport, M5VisionEncodeStats, Mistral5Config, Mistral5DecodeStats,
+    Mistral5ExpertFormat, Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams,
+    Mistral5SessionManager, Mistral5VisionConfig, Mistral5VisionTower, TekkenTokenizer,
+    encode_mistral5_chat, encode_mistral5_chat_multimodal, parse_mistral5_completion,
 };
 pub use mmap_file::{MmapFile, MmapTensor2D, PreadFile, SafetensorsMmap, TensorMeta};
 pub use mmap_weights::{MmapQuantizedTable, gather_sharded_rows};

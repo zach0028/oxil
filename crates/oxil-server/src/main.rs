@@ -572,6 +572,8 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             cli.port,
             m5_kv,
             !cli.no_mtp,
+            vision_mode,
+            allow_local_media,
             pool_cfg,
             build_server_defaults(&cli),
         )

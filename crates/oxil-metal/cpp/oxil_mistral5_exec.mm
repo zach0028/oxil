@@ -1,4 +1,5 @@
 #include "oxil_mistral5_runtime.hpp"
+#include "oxil_mistral5_state.hpp"
 
 #include "oxil-metal/src/ffi.rs.h"
 
@@ -26,10 +27,15 @@ inline std::size_t align64_exec(std::size_t n) {
   return (n + 63u) & ~std::size_t(63u);
 }
 
-inline void m5_fill_cpu_embeds(
+inline void m5_fill_embeds_mm(
     const Mistral5EngineImpl& eng,
     const std::uint32_t* tokens,
     std::uint32_t T,
+    std::uint32_t tok_shift,
+    const std::uint32_t* mm_pos,
+    const std::uint16_t* mm_bf16,
+    std::size_t mm_count,
+    std::uint32_t repeat_streams,
     void* dst_bf16) {
   const std::size_t row_b = std::size_t(eng.dim) * 2u;
   const auto* emb_base =
@@ -38,8 +44,28 @@ inline void m5_fill_cpu_embeds(
   auto* dst = static_cast<std::uint8_t*>(dst_bf16);
   for (std::uint32_t t = 0u; t < T; ++t) {
     const std::size_t tok = std::min<std::size_t>(tokens[t], eng.vocab_size - 1u);
-    std::memcpy(dst + std::size_t(t) * row_b, emb_base + tok * row_b, row_b);
+    const auto* src_row = emb_base + tok * row_b;
+    for (std::uint32_t rs = 0u; rs < repeat_streams; ++rs) {
+      std::memcpy(dst + (std::size_t(t) * repeat_streams + rs) * row_b, src_row, row_b);
+    }
   }
+  if (mm_pos && mm_bf16 && mm_count > 0u) {
+    const auto* mm_bytes = reinterpret_cast<const std::uint8_t*>(mm_bf16);
+    for (std::size_t i = 0u; i < mm_count; ++i) {
+      const std::uint32_t p = mm_pos[i];
+      if (p < tok_shift || p - tok_shift >= T) continue;
+      const std::uint32_t dst_t = p - tok_shift;
+      const auto* src_row = mm_bytes + i * row_b;
+      for (std::uint32_t rs = 0u; rs < repeat_streams; ++rs) {
+        std::memcpy(dst + (std::size_t(dst_t) * repeat_streams + rs) * row_b, src_row, row_b);
+      }
+    }
+  }
+}
+
+inline void m5_fill_cpu_embeds(
+    const Mistral5EngineImpl& eng, const std::uint32_t* tokens, std::uint32_t T, void* dst_bf16) {
+  m5_fill_embeds_mm(eng, tokens, T, 0u, nullptr, nullptr, 0u, 1u, dst_bf16);
 }
 
 struct M5WideReadParamsHost {
@@ -66,9 +92,12 @@ struct M5MoeParamsHost {
 
 }  // namespace
 
-M5StepOut oxil_metal_m5_forward(
+M5StepOut m5_forward_core(
     std::uint64_t handle,
     rust::Slice<const std::uint32_t> tokens,
+    const std::uint32_t* mm_pos,
+    const std::uint16_t* mm_bf16,
+    std::size_t mm_count,
     bool copy_last_logits,
     bool copy_all_logits,
     bool save_spec_snapshots,
@@ -101,22 +130,11 @@ M5StepOut oxil_metal_m5_forward(
           std::size_t(eng->dim) * 2u);
     }
 
-    // Zero-copy CPU embedding fill directly from mmap_ptr -> scratch L.streams [T, 3, D] BF16!
-    // Saves 1.61 GB of GPU residency on every trunk stage (takes < 0.03 ms for T=64!).
-    {
-      const std::size_t row_b = std::size_t(eng->dim) * 2u;
-      const auto* emb_base =
-          static_cast<const std::uint8_t*>(eng->shards[eng->tok_emb_shard].mmap_ptr) +
-          eng->tok_emb_file_off;
-      auto* dst = static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L.streams;
-      for (std::uint32_t t = 0u; t < T; ++t) {
-        const std::size_t tok = std::min<std::size_t>(tokens[t], eng->vocab_size - 1u);
-        const auto* src_row = emb_base + tok * row_b;
-        for (std::uint32_t rs = 0u; rs < eng->num_residuals; ++rs) {
-          std::memcpy(dst + (std::size_t(t) * eng->num_residuals + rs) * row_b, src_row, row_b);
-        }
-      }
-    }
+    // Zero-copy CPU embedding fill directly from mmap_ptr -> scratch L.streams [T, 3, D] BF16,
+    // with optional multimodal BF16 row injection at `mm_pos`.
+    m5_fill_embeds_mm(
+        *eng, tokens.data(), T, 0u, mm_pos, mm_bf16, mm_count, eng->num_residuals,
+        static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L.streams);
 
     const auto t0 = std::chrono::steady_clock::now();
     auto& s = *eng->stream;
@@ -372,14 +390,16 @@ M5StepOut oxil_metal_m5_forward(
         s.begin();
         eng->sync_residency_and_attach_mtp(s);
         if (pos_start == 0u && T >= 2u) {
-          m5_fill_cpu_embeds(*eng, tokens.data() + 1u, T - 1u, ws3_ptr);
+          m5_fill_embeds_mm(
+              *eng, tokens.data() + 1u, T - 1u, 1u, mm_pos, mm_bf16, mm_count, 1u, ws3_ptr);
           m5_encode_mtp_layer(
               s, psos, *eng,
               sc, L.ws3,
               sc, L.final_h,
               sc, L.upd1, L, T - 1u, 0u);
         } else {
-          m5_fill_cpu_embeds(*eng, tokens.data(), T, ws3_ptr);
+          m5_fill_embeds_mm(
+              *eng, tokens.data(), T, 0u, mm_pos, mm_bf16, mm_count, 1u, ws3_ptr);
           m5_encode_mtp_layer(
               s, psos, *eng,
               sc, L.ws3,
@@ -474,6 +494,47 @@ M5StepOut oxil_metal_m5_forward(
         .gpu_ms = wall_ms,
     };
   }
+}
+
+M5StepOut oxil_metal_m5_forward(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> tokens,
+    bool copy_last_logits,
+    bool copy_all_logits,
+    bool save_spec_snapshots,
+    bool sync_mtp_prefill,
+    rust::Slice<float> out_logits) {
+  return m5_forward_core(
+      handle, tokens, nullptr, nullptr, 0u, copy_last_logits, copy_all_logits,
+      save_spec_snapshots, sync_mtp_prefill, out_logits);
+}
+
+std::uint32_t oxil_metal_m5_forward_mm(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> tokens,
+    std::uint32_t img_token_id,
+    rust::Slice<const std::uint16_t> mm_embeds_bf16,
+    bool copy_last_logits,
+    bool sync_mtp_prefill,
+    rust::Slice<float> out_logits) {
+  std::vector<std::uint32_t> mm_pos;
+  for (std::size_t i = 0u; i < tokens.size(); ++i) {
+    if (tokens[i] == img_token_id) {
+      mm_pos.push_back(static_cast<std::uint32_t>(i));
+    }
+  }
+  const std::size_t m = mm_pos.size();
+  if (m > 0u) {
+    auto* eng = lookup_m5_engine(handle);
+    if (mm_embeds_bf16.size() != m * std::size_t(eng->dim)) {
+      throw std::runtime_error("oxil-metal m5: mm_embeds_bf16 count mismatch vs img_token_id count");
+    }
+  }
+  M5StepOut out = m5_forward_core(
+      handle, tokens, m > 0u ? mm_pos.data() : nullptr,
+      m > 0u ? mm_embeds_bf16.data() : nullptr, m, copy_last_logits, false,
+      false, sync_mtp_prefill, out_logits);
+  return out.argmax_tokens.empty() ? 0u : out.argmax_tokens.back();
 }
 
 M5DraftOut oxil_metal_m5_mtp_draft(
@@ -656,112 +717,6 @@ void oxil_metal_m5_copy_last_hidden(std::uint64_t handle, rust::Slice<float> out
     float f = 0.0f;
     std::memcpy(&f, &u, sizeof(f));
     out_hidden[i] = f;
-  }
-}
-
-bool oxil_metal_m5_selftest() {
-  @autoreleasepool {
-    const auto& psos = mistral5_psos();
-    if (!psos.embed_init || !psos.wide_read_norm || !psos.wide_write || !psos.wide_write_read_norm ||
-        !psos.rmsnorm || !psos.mtp_concat_norm || !psos.add_bf16 ||
-        !psos.bf16_gemv || !psos.bf16_gemv_t4 || !psos.fp8_gemv || !psos.fp8_gemv_t4 ||
-        !psos.bf16_gemm_mma || !psos.fp8_gemm_mma ||
-        !psos.fp8_lm_head_argmax || !psos.bf16_lm_head_argmax ||
-        !psos.quant_lm_head_q3 || !psos.q3_lm_head_argmax ||
-        !psos.argmax_s1 || !psos.argmax_s2 ||
-        !psos.gdp_prep || !psos.gdp_recur_h3 || !psos.gdp_commit_replay || !psos.gdp_gated_rmsnorm ||
-        !psos.layernorm || !psos.dsa_idx_k_write || !psos.dsa_kv_write || !psos.dsa_idx_scores ||
-        !psos.dsa_topk_select || !psos.dsa_attn_splitk || !psos.dsa_attn_reduce ||
-        !psos.dsa_attn_mqa_prefill ||
-        !psos.moe_router || !psos.moe_w1_mxfp4 || !psos.moe_w2_mxfp4 ||
-        !psos.moe_w1_q3 || !psos.moe_w2_q3 || !psos.moe_bucket_compact ||
-        !psos.moe_w1_q3_dedup || !psos.moe_w2_q3_dedup ||
-        !psos.moe_w1_mxfp4_dedup || !psos.moe_w2_mxfp4_dedup ||
-        !psos.moe_bucket_slots || !psos.moe_w1_mxfp4_grp || !psos.moe_w2_mxfp4_grp ||
-        !psos.moe_w1_q3_grp || !psos.moe_w2_q3_grp || !psos.moe_w2_reduce) {
-      return false;
-    }
-
-    auto& ctx = OxilContext::instance();
-    id<MTLDevice> dev = ctx.device();
-    const std::uint32_t inter = 4u, lat = 768u;
-    id<MTLBuffer> x_buf = [dev newBufferWithLength:lat * 2u options:MTLResourceStorageModeShared];
-    id<MTLBuffer> w1_buf = [dev newBufferWithLength:inter * (lat / 2u) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> s1_buf = [dev newBufferWithLength:inter * (lat / 32u) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> ids_buf = [dev newBufferWithLength:sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
-    struct GpuMxfp4 { std::uint64_t w1, s1, w2, s2; };
-    id<MTLBuffer> ptrs_buf = [dev newBufferWithLength:sizeof(GpuMxfp4) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> out_buf = [dev newBufferWithLength:inter * 2u options:MTLResourceStorageModeShared];
-
-    auto f2bf = [](float f) -> std::uint16_t {
-      std::uint32_t u = 0u;
-      std::memcpy(&u, &f, 4u);
-      return static_cast<std::uint16_t>((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
-    };
-    auto bf2f = [](std::uint16_t h) -> float {
-      std::uint32_t u = static_cast<std::uint32_t>(h) << 16u;
-      float f = 0.0f;
-      std::memcpy(&f, &u, 4u);
-      return f;
-    };
-
-    auto* x_p = static_cast<std::uint16_t*>(x_buf.contents);
-    for (std::uint32_t i = 0u; i < lat; ++i) x_p[i] = f2bf(0.01f * static_cast<float>((i % 7u) + 1u));
-    std::memset(w1_buf.contents, 0x32, inter * (lat / 2u));
-    std::memset(s1_buf.contents, 127, inter * (lat / 32u));
-    static_cast<std::uint32_t*>(ids_buf.contents)[0] = 0u;
-    *static_cast<GpuMxfp4*>(ptrs_buf.contents) = GpuMxfp4{w1_buf.gpuAddress, s1_buf.gpuAddress, 0u, 0u};
-
-    const bool prefer_m4 = ctx.caps().has_metal4_queue && ctx.caps().has_residency_set;
-    OxilCommandStream stream(prefer_m4, false);
-    stream.begin();
-#if OXIL_HAS_METAL32_SDK
-    id<MTLResidencySet> rset = nil;
-    if (@available(macOS 15.0, *)) {
-      if (ctx.caps().has_residency_set) {
-        MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
-        desc.initialCapacity = 16;
-        NSError* err = nil;
-        rset = [dev newResidencySetWithDescriptor:desc error:&err];
-        if (rset) {
-          [rset addAllocation:x_buf];
-          [rset addAllocation:w1_buf];
-          [rset addAllocation:s1_buf];
-          [rset addAllocation:ids_buf];
-          [rset addAllocation:ptrs_buf];
-          [rset addAllocation:out_buf];
-          stream.add_internal_residency(rset);
-          [rset commit];
-          stream.use_residency_set(rset);
-        }
-      }
-    }
-#endif
-    const M5MoeParamsHost mp{1u, 1u, lat, inter, 16.0f, 1.0f / 16.0f, 0u, 0u};
-    stream.set_pipeline(psos.moe_w1_mxfp4);
-    stream.set_buffer(mk_buf(x_buf), 0u);
-    stream.set_buffer(mk_buf(ids_buf), 1u);
-    stream.set_buffer(mk_buf(ptrs_buf), 2u);
-    stream.set_buffer(mk_buf(out_buf), 3u);
-    stream.set_bytes(&mp, sizeof(mp), 4u);
-    stream.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
-    stream.commit_and_wait();
-#if OXIL_HAS_METAL32_SDK
-    if (@available(macOS 15.0, *)) {
-      if (rset) { [rset removeAllAllocations]; [rset commit]; }
-    }
-#endif
-
-    double dot = 0.0;
-    for (std::uint32_t i = 0u; i < lat; ++i) {
-      const float xv = bf2f(x_p[i]);
-      const float wv = ((i & 1u) == 0u) ? 1.0f : 1.5f;
-      dot += double(xv) * double(wv);
-    }
-    const float c = bf2f(f2bf(16.0f * std::tanh(static_cast<float>(dot) / 16.0f)));
-    const float expected = (c > 0.0f) ? (c * c) : 0.0f;
-    const float got = bf2f(static_cast<const std::uint16_t*>(out_buf.contents)[0]);
-    return std::fabs(got - expected) <= std::max(1.0f, expected * 0.01f);
   }
 }
 

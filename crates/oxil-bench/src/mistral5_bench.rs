@@ -232,6 +232,7 @@ pub fn run_mistral5_bench(opts: &Mistral5BenchOpts) -> Result<(), Box<dyn Error>
             kv_mode: opts.kv_mode,
             enable_mtp: opts.enable_mtp,
             quantize_trunk_fp8: opts.quantize_trunk_fp8,
+            ..Mistral5LoadOptions::default()
         },
     )?;
 
@@ -248,8 +249,12 @@ pub fn run_mistral5_bench(opts: &Mistral5BenchOpts) -> Result<(), Box<dyn Error>
             &std::sync::Arc::new(model),
             opts,
         ),
+        "vision" => crate::mistral5_vision_bench::run_vision_verify(
+            &std::sync::Arc::new(model),
+            opts,
+        ),
         other => Err(format!(
-            "unsupported mistral5 --mode '{other}' (expected parity|speed|niah|soak|session|hypic|oracle-cpu)"
+            "unsupported mistral5 --mode '{other}' (expected parity|speed|niah|soak|session|hypic|vision|oracle-cpu)"
         )
         .into()),
     }

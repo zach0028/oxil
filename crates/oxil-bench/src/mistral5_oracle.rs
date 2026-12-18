@@ -474,6 +474,7 @@ pub fn run_mistral5_cpu_oracle(
             kv_mode,
             enable_mtp: false,
             quantize_trunk_fp8,
+            ..Mistral5LoadOptions::default()
         },
     )?;
     let mut prompt: Vec<u32> = model
