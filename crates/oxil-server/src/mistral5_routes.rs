@@ -226,6 +226,17 @@ pub async fn serve_mistral5(
             vision_mode,
         },
     )?;
+    let t_warm = std::time::Instant::now();
+    let bos = model.tokenizer.bos_id().0;
+    let warm_toks = [bos, bos];
+    let _ = model.prefill(&warm_toks, 2, false, enable_mtp)?;
+    model.reset_cache()?;
+    info!(
+        warmup_ms = format!("{:.1}", t_warm.elapsed().as_secs_f64() * 1000.0),
+        metal4 = model.used_metal4(),
+        mtp = model.mtp_enabled(),
+        "Mistral 5 boot Metal 4 residency warmup complete"
+    );
     let state = Arc::new(Mistral5AppState::new(
         model_id.clone(),
         model,

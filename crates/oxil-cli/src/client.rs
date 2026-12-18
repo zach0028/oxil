@@ -17,6 +17,9 @@ pub struct HealthInfo {
     pub mlx_version: Option<String>,
     /// Loaded model identifier, if inference engine is active.
     pub loaded_model: Option<String>,
+    /// Model architecture tag (e.g. `"mistral5_nemochonk"` or omitted for Qwen4).
+    #[serde(default)]
+    pub architecture: Option<String>,
     /// Whether bundled `Lightning MTP` is loaded.
     #[serde(default)]
     pub mtp_loaded: bool,
@@ -51,6 +54,16 @@ pub struct HealthInfo {
     /// Current memory pressure label (`"Normal"`, `"Warn"`, `"Critical"`).
     #[serde(default)]
     pub memory_pressure: Option<String>,
+}
+
+impl HealthInfo {
+    /// Returns `true` when the live server is serving a Mistral 5 (`NemoChonk`) checkpoint.
+    #[must_use]
+    pub fn is_mistral5(&self) -> bool {
+        self.architecture
+            .as_deref()
+            .is_some_and(|a| a.to_ascii_lowercase().contains("mistral5"))
+    }
 }
 
 /// Single model entry returned by `GET /v1/models`.

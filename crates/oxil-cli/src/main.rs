@@ -245,24 +245,24 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum ModelsAction {
-    /// List all discovered local `Qwen4` and `DFlash2` MLX checkpoints.
-    #[command(about = "List all discovered local Qwen4 and DFlash2 checkpoints")]
+    /// List all discovered local `Qwen4`, `Mistral 5`, and `DFlash2` checkpoints.
+    #[command(about = "List all discovered local Qwen4, Mistral 5, and DFlash2 checkpoints")]
     List,
     /// Select the active model or `DFlash2` drafter (persists to `config.json` and restarts if running).
     #[command(about = "Switch active model or DFlash2 drafter by name, substring, or path")]
     Use {
-        /// Model name, substring (e.g. `mlx-4bit`, `oq4e`, `dflash2`), or checkpoint path.
+        /// Model name, substring (e.g. `swift`, `mistral5`, `oq4e`, `dflash2`), or checkpoint path.
         model: String,
         /// Save the selection without restarting a running `oxil-server`.
         #[arg(long)]
         no_restart: bool,
     },
-    /// Download a clean preset (`swift-qwen4`, `qwen4-oq3e`, `qwen4-oq2.5e`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq4h`, `qwen4-fitq-4bpw`, `dflash2`) or `org/repo`.
+    /// Download a clean preset (`swift-qwen4`, `mistral5-q3`, `mistral5-native`, `qwen4-oq3e`, `qwen4-oq2.5e`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `dflash2`) or `org/repo`.
     #[command(
-        about = "Download a preset (swift-qwen4, qwen4-oq3e/oq2.5e, opt-in qwen4-oq3h/oq2.5h/fitq-4bpw, dflash2) or org/repo"
+        about = "Download a preset (swift-qwen4, mistral5-q3/mistral5-native, qwen4-oq3e/oq2.5e, dflash2) or org/repo"
     )]
     Pull {
-        /// Preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `qwen4-3bit-text`, opt-in `qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq4h`, `qwen4-oq2h`, `qwen4-fitq-4bpw`, `dflash2`) or `org/repo`.
+        /// Preset (`swift-qwen4`, `swift-qwen4-6bit`, `swift-qwen4-8bit`, `mistral5-q3`, `mistral5-native`, `qwen4`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, opt-in `qwen4-oq3h`, `qwen4-oq2.5h`, `qwen4-oq4h`, `qwen4-fitq-4bpw`, `dflash2`) or `org/repo`.
         target: String,
         /// Destination directory override (defaults to `~/models/<repo>`).
         #[arg(long)]

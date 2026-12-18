@@ -21,6 +21,8 @@ struct BenchReport {
     ram_gb: u64,
     macos: String,
     loaded_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    architecture: Option<String>,
     decode_backend: String,
     kv_mode: String,
     ple_offload: String,
@@ -58,20 +60,28 @@ pub fn cmd_bench(
         .kv_mode
         .clone()
         .unwrap_or_else(|| "unknown".to_owned());
+    let is_m5 = health.is_mistral5();
     let ple_offload = health
         .ple_offload
         .clone()
-        .unwrap_or_else(|| "unknown".to_owned());
+        .unwrap_or_else(|| if is_m5 { "n/a" } else { "unknown" }.to_owned());
     let decode_backend = health
         .decode_backend
         .clone()
         .unwrap_or_else(|| "unknown".to_owned());
 
     eprintln!("Target: {chip} {ram_gb} GB ({model_hw}, macOS {macos})");
-    eprintln!(
-        "Server: model={} backend={decode_backend} kv={kv_mode} ple={ple_offload} dflash={} mtp={}",
-        ep.model_id, health.dflash_loaded, health.mtp_loaded
-    );
+    if is_m5 {
+        eprintln!(
+            "Server: model={} backend={decode_backend} kv={kv_mode} mtp={}",
+            ep.model_id, health.mtp_loaded
+        );
+    } else {
+        eprintln!(
+            "Server: model={} backend={decode_backend} kv={kv_mode} ple={ple_offload} dflash={} mtp={}",
+            ep.model_id, health.dflash_loaded, health.mtp_loaded
+        );
+    }
     let dflash_local = !list_dflash_checkpoints().is_empty() || cfg.dflash_dir.is_some();
     let warnings = collect_bench_warnings(&health, ram_gb, dflash_local);
     if !warnings.is_empty() {
@@ -111,6 +121,7 @@ pub fn cmd_bench(
         ram_gb,
         macos,
         loaded_model: ep.model_id,
+        architecture: health.architecture.clone(),
         decode_backend,
         kv_mode,
         ple_offload,
@@ -360,7 +371,11 @@ fn format_swap_warning(
     ram_gb: u64,
     dual_drafters: bool,
 ) -> String {
-    if ple_offload == "mmap" {
+    if ple_offload == "n/a" {
+        format!(
+            "macOS swapped +{delta_mb:.1} MB during this benchmark. Close heavy apps or use a smaller quant (e.g. `mistral5-q3`) for peak numbers."
+        )
+    } else if ple_offload == "mmap" {
         if ram_gb > 0 && ram_gb <= 28 && dual_drafters {
             format!(
                 "macOS swapped +{delta_mb:.1} MB during this benchmark (PLE mmap is already active). Close heavy apps or pass `--no-mtp` (~530 MB saved) / a smaller quant for peak numbers."
@@ -403,47 +418,66 @@ fn model_looks_high_precision(name: &str) -> bool {
 /// disabled Direct Metal, or memory pressure) so users never unknowingly publish a degraded card.
 fn collect_bench_warnings(h: &client::HealthInfo, ram_gb: u64, dflash_local: bool) -> Vec<String> {
     let mut warnings = Vec::new();
-    if !h.dflash_loaded {
-        let fix = if dflash_local {
-            "oxil config unset no_dflash && oxil restart"
-        } else {
-            "oxil models pull dflash2 && oxil restart"
-        };
-        warnings.push(format!(
-            "DFlash2 is NOT loaded (~1.7-2x slower decode). Fix: `{fix}`"
-        ));
-    }
-    let ple_ram = h.ple_offload.as_deref() == Some("ram");
-    let high_prec_tight = ram_gb > 0
-        && ram_gb <= PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB
-        && h.loaded_model
-            .as_deref()
-            .is_some_and(model_looks_high_precision);
-    if ple_ram && ((ram_gb > 0 && ram_gb <= PLE_AUTO_MMAP_THRESHOLD_GIB) || high_prec_tight) {
-        warnings.push(format!(
-            "PLE table is in RAM on a {ram_gb} GB Mac (swap risk). Fix: `oxil config set ple_offload mmap && oxil restart`"
-        ));
+    let is_m5 = h.is_mistral5();
+    if is_m5 {
+        if !h.mtp_loaded {
+            warnings.push(
+                "Mistral 5 built-in MTP depth=3 is disabled (slower decode). Fix: `oxil config unset no_mtp && oxil restart`"
+                    .to_owned(),
+            );
+        }
+        if h.kv_mode.as_deref() == Some("fp8") && ram_gb > 0 && ram_gb <= 64 {
+            warnings.push(
+                "KV cache is `fp8` (2x larger than default `tq4`). Fix: `oxil config set kv_quant tq4 && oxil restart`"
+                    .to_owned(),
+            );
+        }
+    } else {
+        if !h.dflash_loaded {
+            let fix = if dflash_local {
+                "oxil config unset no_dflash && oxil restart"
+            } else {
+                "oxil models pull dflash2 && oxil restart"
+            };
+            warnings.push(format!(
+                "DFlash2 is NOT loaded (~1.7-2x slower decode). Fix: `{fix}`"
+            ));
+        }
+        let ple_ram = h.ple_offload.as_deref() == Some("ram");
+        let high_prec_tight = ram_gb > 0
+            && ram_gb <= PLE_AUTO_MMAP_HIGH_PRECISION_RAM_GIB
+            && h.loaded_model
+                .as_deref()
+                .is_some_and(model_looks_high_precision);
+        if ple_ram && ((ram_gb > 0 && ram_gb <= PLE_AUTO_MMAP_THRESHOLD_GIB) || high_prec_tight) {
+            warnings.push(format!(
+                "PLE table is in RAM on a {ram_gb} GB Mac (swap risk). Fix: `oxil config set ple_offload mmap && oxil restart`"
+            ));
+        }
+        if h.kv_mode.as_deref() == Some("bf16") && ram_gb > 0 && ram_gb <= 64 {
+            warnings.push(
+                "KV cache is `bf16` (6x larger than default `tq4`). Fix: `oxil config set kv_quant tq4 && oxil restart`"
+                    .to_owned(),
+            );
+        }
     }
     if let Some(ref b) = h.decode_backend
         && b.contains("libmlx")
     {
         warnings.push(format!(
-            "Direct Metal decode is not fully active (`{b}`). Unset `OXIL_NO_DIRECT_QWEN4` / `OXIL_NO_DIRECT_DFLASH` for peak v0.1.8 speed."
+            "Direct Metal decode is not fully active (`{b}`). Unset `OXIL_NO_DIRECT_QWEN4` / `OXIL_NO_DIRECT_DFLASH` for peak Direct Metal speed."
         ));
     }
     if let Some(ref p) = h.memory_pressure
         && !p.eq_ignore_ascii_case("ok")
         && !p.eq_ignore_ascii_case("normal")
     {
-        warnings.push(format!(
-            "Memory pressure is `{p}`; close heavy apps or run `oxil config set ple_offload mmap && oxil restart`."
-        ));
-    }
-    if h.kv_mode.as_deref() == Some("bf16") && ram_gb > 0 && ram_gb <= 64 {
-        warnings.push(
-            "KV cache is `bf16` (6x larger than default `tq4`). Fix: `oxil config set kv_quant tq4 && oxil restart`"
-                .to_owned(),
-        );
+        let hint = if is_m5 {
+            "close heavy apps or switch to `mistral5-q3`"
+        } else {
+            "close heavy apps or run `oxil config set ple_offload mmap && oxil restart`"
+        };
+        warnings.push(format!("Memory pressure is `{p}`; {hint}."));
     }
     warnings
 }
@@ -456,10 +490,21 @@ fn format_tui_card(r: &BenchReport) -> String {
     let chip_short: String = r.chip.chars().take(16).collect();
     let ram_hdr = format!("{} GB · macOS {}", r.ram_gb, r.macos);
     let ram_hdr_short: String = ram_hdr.chars().take(24).collect();
-    let cfg_raw = format!(
-        "backend={} · ple={} · kv={} · dflash={}",
-        r.decode_backend, r.ple_offload, r.kv_mode, r.dflash_loaded
-    );
+    let is_m5 = r
+        .architecture
+        .as_deref()
+        .is_some_and(|a| a.to_ascii_lowercase().contains("mistral5"));
+    let cfg_raw = if is_m5 {
+        format!(
+            "backend={} · kv={} · mtp={} (mistral5)",
+            r.decode_backend, r.kv_mode, r.mtp_loaded
+        )
+    } else {
+        format!(
+            "backend={} · ple={} · kv={} · dflash={}",
+            r.decode_backend, r.ple_offload, r.kv_mode, r.dflash_loaded
+        )
+    };
     let cfg_short: String = cfg_raw.chars().take(64).collect();
     let greedy_tok = if r.quick_mode { 200 } else { 450 };
     let mut s = format!(
@@ -505,9 +550,30 @@ fn format_tui_card(r: &BenchReport) -> String {
 }
 
 fn format_markdown_card(r: &BenchReport) -> String {
+    let is_m5 = r
+        .architecture
+        .as_deref()
+        .is_some_and(|a| a.to_ascii_lowercase().contains("mistral5"));
+    let meta_line = if is_m5 {
+        format!(
+            "`backend={be}`, `kv={kv}`, `mtp={mtp}`",
+            be = r.decode_backend,
+            kv = r.kv_mode,
+            mtp = r.mtp_loaded
+        )
+    } else {
+        format!(
+            "`backend={be}`, `kv={kv}`, `ple={ple}`, `dflash={df}`, `mtp={mtp}`",
+            be = r.decode_backend,
+            kv = r.kv_mode,
+            ple = r.ple_offload,
+            df = r.dflash_loaded,
+            mtp = r.mtp_loaded
+        )
+    };
     let mut s = format!(
         "### OXIL Hardware Benchmark (`{c}` · {ram} GB · macOS {os})\n\n\
-         - **Model**: `{m}` (`backend={be}`, `kv={kv}`, `ple={ple}`, `dflash={df}`, `mtp={mtp}`)\n\n\
+         - **Model**: `{m}` ({meta_line})\n\n\
          | Gate | Result |\n| :--- | :---: |\n\
          | Cold Short Request TTFT | `{c1:.1} ms` |\n\
          | Coding Greedy | `{g:.1} tok/s` |\n",
@@ -515,11 +581,6 @@ fn format_markdown_card(r: &BenchReport) -> String {
         ram = r.ram_gb,
         os = r.macos,
         m = r.loaded_model,
-        be = r.decode_backend,
-        kv = r.kv_mode,
-        ple = r.ple_offload,
-        df = r.dflash_loaded,
-        mtp = r.mtp_loaded,
         c1 = r.cold_short_ttft_ms,
         g = r.coding_greedy_tok_s
     );
@@ -599,9 +660,10 @@ mod tests {
     #[test]
     fn bench_preflight_flags_missing_dflash_ple_ram_swap_and_libmlx_fallback() {
         let optimal = client::HealthInfo {
-            version: Some("0.1.8".to_owned()),
+            version: Some("0.1.9".to_owned()),
             mlx_version: Some("0.32.5".to_owned()),
             loaded_model: Some("Swift-Qwen4-35B-A3B-MLX-4bit".to_owned()),
+            architecture: None,
             mtp_loaded: true,
             dflash_loaded: true,
             vision_loaded: true,
@@ -663,5 +725,56 @@ mod tests {
         assert!(w_mmap.contains("already active"));
         assert!(!w_mmap.contains("config set ple_offload mmap"));
         assert!(w_mmap.contains("--no-mtp"));
+
+        // Mistral 5 optimal health produces zero false DFlash2/PLE warnings and clean aligned card.
+        let m5_ok = client::HealthInfo {
+            version: Some("0.1.9".to_owned()),
+            mlx_version: None,
+            loaded_model: Some("NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP".to_owned()),
+            architecture: Some("mistral5_nemochonk".to_owned()),
+            mtp_loaded: true,
+            dflash_loaded: false,
+            vision_loaded: false,
+            vision_mode: Some("off".to_owned()),
+            vision_resident: Some(false),
+            kv_mode: Some("tq4".to_owned()),
+            ple_offload: None,
+            decode_backend: Some("direct-metal4".to_owned()),
+            max_context_tokens: Some(1_048_576),
+            phys_footprint_bytes: 1_000_000_000,
+            gpu_active_bytes: 0,
+            memory_pressure: Some("ok".to_owned()),
+        };
+        assert_eq!(
+            collect_bench_warnings(&m5_ok, 64, false),
+            Vec::<String>::new()
+        );
+        let m5_no_mtp = client::HealthInfo {
+            mtp_loaded: false,
+            ..m5_ok
+        };
+        assert!(
+            collect_bench_warnings(&m5_no_mtp, 64, false)
+                .iter()
+                .any(|w| w.contains("MTP depth=3"))
+        );
+        let m5_card = format_tui_card(&BenchReport {
+            chip: "Apple M1 Max".to_owned(),
+            ram_gb: 64,
+            macos: "27.0.1".to_owned(),
+            loaded_model: "NemoChonk-Nano-95B-A7B-OXIL-Q3-MTP".to_owned(),
+            architecture: Some("mistral5_nemochonk".to_owned()),
+            decode_backend: "direct-metal4".to_owned(),
+            kv_mode: "tq4".to_owned(),
+            ple_offload: "n/a".to_owned(),
+            mtp_loaded: true,
+            coding_greedy_tok_s: 46.5,
+            ..BenchReport::default()
+        });
+        assert!(m5_card.contains("(mistral5)"));
+        let m5_w = m5_card.lines().next().map_or(0, |l| l.chars().count());
+        for line in m5_card.lines() {
+            assert_eq!(line.chars().count(), m5_w, "misaligned m5 row: {line}");
+        }
     }
 }
