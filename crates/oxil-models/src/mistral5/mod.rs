@@ -6,13 +6,16 @@
 
 mod builder;
 mod chat_template;
+pub mod chunking;
 mod config;
 #[cfg(test)]
 mod fitq_tests;
+pub mod hot_pool;
 mod loader;
+mod session_exec;
 mod tekken;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use oxil_metal::mistral5::{M5MemStats, Mistral5MetalEngine};
@@ -20,8 +23,12 @@ use oxil_metal::mistral5::{M5MemStats, Mistral5MetalEngine};
 use crate::ModelError;
 
 pub use chat_template::{encode_mistral5_chat, parse_mistral5_completion};
+pub use chunking::{M5PromptChunk, compute_m5_model_fingerprint, split_m5_prompt_chunks};
 pub use config::{
     Mistral5BlockSpec, Mistral5Config, Mistral5ExpertFormat, Mistral5FfnKind, Mistral5MixerKind,
+};
+pub use hot_pool::{
+    M5CacheMode, M5HotPoolConfig, M5PoolStats, M5PrefillReport, Mistral5SessionManager,
 };
 pub use loader::{M5DType, M5TensorLoc, Mistral5ShardSet};
 pub use tekken::TekkenTokenizer;
@@ -153,6 +160,8 @@ pub struct Mistral5Model {
     /// Tekken v15 BPE tokenizer.
     pub tokenizer: TekkenTokenizer,
     engine: Mistral5MetalEngine,
+    model_dir: PathBuf,
+    model_fingerprint: [u8; 32],
     mtp_enabled: bool,
     kv_mode: Mistral5KvMode,
     load_ms: f64,
@@ -167,6 +176,8 @@ impl Mistral5Model {
         let shards = Mistral5ShardSet::open(model_dir)?;
         let init_desc = builder::build_engine_init_desc(&config, &shards, opts)?;
         let mtp_enabled = init_desc.mtp.enabled;
+        let model_fingerprint =
+            compute_m5_model_fingerprint(model_dir, &config, opts.kv_mode, mtp_enabled);
         let engine = Mistral5MetalEngine::create(&init_desc)
             .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -174,10 +185,30 @@ impl Mistral5Model {
             config,
             tokenizer,
             engine,
+            model_dir: model_dir.to_path_buf(),
+            model_fingerprint,
             mtp_enabled,
             kv_mode: opts.kv_mode,
             load_ms,
         })
+    }
+
+    /// Underlying Direct Metal 4 execution engine (multi-slot + residency + state FFI).
+    #[must_use]
+    pub const fn engine(&self) -> &Mistral5MetalEngine {
+        &self.engine
+    }
+
+    /// Checkpoint directory path on disk.
+    #[must_use]
+    pub fn model_dir(&self) -> &Path {
+        &self.model_dir
+    }
+
+    /// 32-byte BLAKE3 model fingerprint (weights + config + `kv_mode` + `mtp`).
+    #[must_use]
+    pub const fn model_fingerprint(&self) -> &[u8; 32] {
+        &self.model_fingerprint
     }
 
     /// Cold load time in milliseconds.
@@ -538,15 +569,15 @@ impl Mistral5Model {
     }
 }
 
-struct SplitMix64(u64);
+pub(crate) struct SplitMix64(u64);
 
 impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
+    pub(crate) const fn new(seed: u64) -> Self {
         Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
     }
 
     #[allow(clippy::cast_precision_loss)]
-    fn next_f32(&mut self) -> f32 {
+    pub(crate) fn next_f32(&mut self) -> f32 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -634,7 +665,11 @@ fn filtered_probs(logits: &[f32], sample: Mistral5SampleParams) -> Vec<(u32, f32
     cands
 }
 
-fn sample_from_logits(logits: &[f32], sample: Mistral5SampleParams, rng: &mut SplitMix64) -> u32 {
+pub(crate) fn sample_from_logits(
+    logits: &[f32],
+    sample: Mistral5SampleParams,
+    rng: &mut SplitMix64,
+) -> u32 {
     let probs = filtered_probs(logits, sample);
     let u = rng.next_f32();
     let mut acc = 0.0f32;
@@ -649,7 +684,7 @@ fn sample_from_logits(logits: &[f32], sample: Mistral5SampleParams, rng: &mut Sp
 
 /// Exact zero-bias rejection sampling for deterministic MTP draft `cand`:
 /// accepts with probability `p_target(cand)`, else samples from `p_target(x | x != cand)`.
-fn verify_sampled_draft(
+pub(crate) fn verify_sampled_draft(
     logits: &[f32],
     cand: u32,
     sample: Mistral5SampleParams,

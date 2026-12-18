@@ -47,6 +47,18 @@ Mistral5EngineImpl::~Mistral5EngineImpl() {
         [mtp_res_set commit];
         mtp_res_set = nil;
       }
+      if (scratch_res_set) {
+        [scratch_res_set removeAllAllocations];
+        [scratch_res_set commit];
+        scratch_res_set = nil;
+      }
+      for (std::size_t b = 0u; b < kSlotResBuckets; ++b) {
+        if (slot_bucket_res_set[b]) {
+          [slot_bucket_res_set[b] removeAllAllocations];
+          [slot_bucket_res_set[b] commit];
+          slot_bucket_res_set[b] = nil;
+        }
+      }
     }
 #endif
     stages.clear();
@@ -56,10 +68,7 @@ Mistral5EngineImpl::~Mistral5EngineImpl() {
     wide_readout_logit = M5BufRef{};
     final_norm = M5BufRef{};
     mtp_weight_bufs.clear();
-    gdp_states.clear();
-    dsa_caches.clear();
-    mtp_dsa_cache.kv_buf = nil;
-    mtp_dsa_cache.idx_k_buf = nil;
+    slots.clear();
     active_small_slab = nil;
     staged_experts_buf = nil;
     staged_eptrs_buf = nil;
@@ -76,27 +85,41 @@ Mistral5EngineImpl::~Mistral5EngineImpl() {
   }
 }
 
-void Mistral5EngineImpl::ensure_kv_capacity(std::uint32_t needed_pos, bool include_mtp) {
+M5SessionSlot& Mistral5EngineImpl::active_slot() {
+  return require_slot(active_slot_id);
+}
+
+const M5SessionSlot& Mistral5EngineImpl::active_slot() const {
+  auto it = slots.find(active_slot_id);
+  if (it == slots.end()) {
+    throw std::runtime_error("oxil-metal m5: invalid active slot_id");
+  }
+  return *it->second;
+}
+
+M5SessionSlot& Mistral5EngineImpl::require_slot(std::uint32_t slot_id) {
+  auto it = slots.find(slot_id);
+  if (it == slots.end()) {
+    throw std::runtime_error("oxil-metal m5: unknown slot_id");
+  }
+  return *it->second;
+}
+
+void Mistral5EngineImpl::ensure_slot_kv_capacity(
+    M5SessionSlot& slot, std::uint32_t needed_pos, bool include_mtp) {
   id<MTLDevice> dev = OxilContext::instance().device();
   const std::size_t row_bytes = (kv_mode == 0u) ? 528u : 288u;
   bool any_grow = false;
-  for (const auto& c : dsa_caches) {
+  for (const auto& c : slot.dsa_caches) {
     if (c.cap < needed_pos) { any_grow = true; break; }
   }
-  if (!any_grow && include_mtp && mtp.enabled && mtp_dsa_cache.cap < needed_pos) {
+  if (!any_grow && include_mtp && mtp.enabled && slot.mtp_dsa_cache.cap < needed_pos) {
     any_grow = true;
   }
   if (!any_grow) return;
-#if OXIL_HAS_METAL32_SDK
-  // Drop old residency references before reallocating KV buffers so old slabs free immediately.
-  if (@available(macOS 15.0, *)) {
-    for (auto& st : stages) {
-      if (st.res_set) [st.res_set removeAllAllocations];
-    }
-    if (mtp_res_set) [mtp_res_set removeAllAllocations];
-    engine_res_dirty = true;
-  }
-#endif
+  // Clear ONLY this slot's residency bucket so old KV slabs free immediately while keeping
+  // Tier-1 45 GB weight residency 100% untouched!
+  clear_slot_bucket(slot.slot_id);
   auto grow_one = [&](M5DsaLayerCache& c) {
     if (c.cap >= needed_pos) return;
     std::uint32_t new_cap = (c.cap == 0u) ? 4096u : c.cap;
@@ -119,8 +142,12 @@ void Mistral5EngineImpl::ensure_kv_capacity(std::uint32_t needed_pos, bool inclu
     c.idx_k_buf = n_ik;
     c.cap = new_cap;
   };
-  for (auto& c : dsa_caches) grow_one(c);
-  if (include_mtp && mtp.enabled) grow_one(mtp_dsa_cache);
+  for (auto& c : slot.dsa_caches) grow_one(c);
+  if (include_mtp && mtp.enabled) grow_one(slot.mtp_dsa_cache);
+}
+
+void Mistral5EngineImpl::ensure_kv_capacity(std::uint32_t needed_pos, bool include_mtp) {
+  ensure_slot_kv_capacity(active_slot(), needed_pos, include_mtp);
 }
 
 void Mistral5EngineImpl::ensure_scratch(std::uint32_t T, std::uint32_t total_kv) {
@@ -373,33 +400,14 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
 
     m5_build_stages(*eng, dense_block_bufs, expert_block_bufs, head_bufs);
 
-    const std::size_t conv_bytes =
-        std::size_t(3u) * (eng->gdp_heads * 128u + eng->gdp_heads * eng->gdp_hh * 192u) * 2u;
-    const std::size_t ssm_bytes = std::size_t(eng->gdp_heads) * 64u * 128u * sizeof(float);
-    const std::size_t spec_k_bytes = std::size_t(4u) * eng->gdp_heads * eng->gdp_hh * 128u * 2u;
-    const std::size_t spec_v_bytes = std::size_t(4u) * eng->gdp_heads * eng->gdp_hh * 64u * 2u;
-    const std::size_t spec_g_bytes = std::size_t(4u) * eng->gdp_heads * sizeof(float);
-    const std::size_t spec_b_bytes = std::size_t(4u) * eng->gdp_heads * eng->gdp_hh * sizeof(float);
-    eng->gdp_states.resize(gdp_cnt);
-    for (auto& gs : eng->gdp_states) {
-      gs.conv_state = [dev newBufferWithLength:conv_bytes options:MTLResourceStorageModeShared];
-      gs.ssm_state = [dev newBufferWithLength:ssm_bytes options:MTLResourceStorageModeShared];
-      gs.step_conv_snap = [dev newBufferWithLength:conv_bytes * 4u options:MTLResourceStorageModeShared];
-      gs.spec_k_buf = [dev newBufferWithLength:spec_k_bytes options:MTLResourceStorageModeShared];
-      gs.spec_v_buf = [dev newBufferWithLength:spec_v_bytes options:MTLResourceStorageModeShared];
-      gs.spec_g_buf = [dev newBufferWithLength:spec_g_bytes options:MTLResourceStorageModeShared];
-      gs.spec_beta_buf = [dev newBufferWithLength:spec_b_bytes options:MTLResourceStorageModeShared];
-      std::memset(gs.conv_state.contents, 0, conv_bytes);
-      std::memset(gs.ssm_state.contents, 0, ssm_bytes);
-    }
-    eng->dsa_caches.resize(dsa_cnt);
-    eng->ensure_kv_capacity(4096u, eng->mtp.enabled);
+    eng->num_gdp_layers = gdp_cnt;
+    eng->num_dsa_layers = dsa_cnt;
+    auto slot0 = m5_alloc_session_slot(*eng, 0u, 4096u);
+    eng->slots.emplace(0u, std::move(slot0));
+    eng->active_slot_id = 0u;
+    eng->next_slot_id = 1u;
+    eng->mark_slot_bucket_dirty(0u);
 
-    eng->last_hidden_buf = [dev newBufferWithLength:std::size_t(4u) * eng->dim * 2u options:MTLResourceStorageModeShared];
-    eng->saved_hidden_buf = [dev newBufferWithLength:std::size_t(eng->dim) * 2u options:MTLResourceStorageModeShared];
-    // Sized for up to 4 tokens so `commit_spec` (rem <= 4) never writes past buffer end.
-    eng->mtp_work_hidden = [dev newBufferWithLength:std::size_t(4u) * eng->dim * 2u options:MTLResourceStorageModeShared];
-    std::memset(eng->saved_hidden_buf.contents, 0, eng->saved_hidden_buf.length);
     eng->tok_id_buf = [dev newBufferWithLength:512u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
     eng->logits_buf = [dev newBufferWithLength:std::size_t(4u) * eng->vocab_size * sizeof(float) options:MTLResourceStorageModeShared];
     const std::size_t argmax_blocks =
@@ -518,41 +526,48 @@ void oxil_metal_m5_destroy(std::uint64_t handle) {
 void oxil_metal_m5_reset_cache(std::uint64_t handle) {
   auto* eng = lookup_m5_engine(handle);
   std::lock_guard<std::mutex> lk(eng->mu);
-  eng->kv_pos = 0u;
-  eng->mtp_kv_pos = 0u;
-  eng->last_spec_len = 0u;
-  eng->mtp_step0_synced = false;
+  auto& sl = eng->active_slot();
+  sl.kv_pos = 0u;
+  sl.mtp_kv_pos = 0u;
+  sl.last_spec_len = 0u;
+  sl.mtp_step0_synced = false;
   eng->mtp_recent_high_tok = 0u;
-  for (auto& gs : eng->gdp_states) {
+  for (auto& gs : sl.gdp_states) {
     std::memset(gs.conv_state.contents, 0, gs.conv_state.length);
     std::memset(gs.ssm_state.contents, 0, gs.ssm_state.length);
   }
+  std::memset(sl.saved_hidden_buf.contents, 0, sl.saved_hidden_buf.length);
 }
 
 M5MemStats oxil_metal_m5_mem_stats(std::uint64_t handle) {
   auto* eng = lookup_m5_engine(handle);
   std::lock_guard<std::mutex> lk(eng->mu);
   std::uint64_t kv_bytes = 0u;
-  for (const auto& c : eng->dsa_caches) {
-    kv_bytes += static_cast<std::uint64_t>(c.kv_buf.length + c.idx_k_buf.length);
-  }
-  if (eng->mtp.enabled && eng->mtp_dsa_cache.kv_buf) {
-    kv_bytes += static_cast<std::uint64_t>(
-        eng->mtp_dsa_cache.kv_buf.length + eng->mtp_dsa_cache.idx_k_buf.length);
-  }
   std::uint64_t gdp_bytes = 0u;
-  for (const auto& g : eng->gdp_states) {
-    gdp_bytes += static_cast<std::uint64_t>(
-        g.conv_state.length + g.ssm_state.length + g.step_conv_snap.length +
-        g.spec_k_buf.length + g.spec_v_buf.length + g.spec_g_buf.length + g.spec_beta_buf.length);
+  for (const auto& kv : eng->slots) {
+    const auto& sl = *kv.second;
+    for (const auto& c : sl.dsa_caches) {
+      if (c.kv_buf) kv_bytes += static_cast<std::uint64_t>(c.kv_buf.length);
+      if (c.idx_k_buf) kv_bytes += static_cast<std::uint64_t>(c.idx_k_buf.length);
+    }
+    if (eng->mtp.enabled && sl.mtp_dsa_cache.kv_buf) {
+      kv_bytes += static_cast<std::uint64_t>(
+          sl.mtp_dsa_cache.kv_buf.length + sl.mtp_dsa_cache.idx_k_buf.length);
+    }
+    for (const auto& g : sl.gdp_states) {
+      gdp_bytes += static_cast<std::uint64_t>(
+          g.conv_state.length + g.ssm_state.length + g.step_conv_snap.length +
+          g.spec_k_buf.length + g.spec_v_buf.length + g.spec_g_buf.length + g.spec_beta_buf.length);
+    }
   }
+  const auto& active = eng->active_slot();
   return M5MemStats{
       .mapped_shard_bytes = eng->mapped_shard_bytes,
       .owned_weight_bytes = eng->owned_weight_bytes,
       .kv_cache_bytes = kv_bytes,
       .gdp_state_bytes = gdp_bytes,
-      .kv_pos = eng->kv_pos,
-      .mtp_kv_pos = eng->mtp_kv_pos,
+      .kv_pos = active.kv_pos,
+      .mtp_kv_pos = active.mtp_kv_pos,
       .used_metal4 = eng->use_metal4,
   };
 }

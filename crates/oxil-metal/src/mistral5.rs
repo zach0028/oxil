@@ -1,11 +1,12 @@
 //! Safe Rust wrapper over the pure Direct Metal 4 Mistral 5 (`NemoChonk`) execution engine.
 
-use crate::{MetalError, ffi::raw};
+use crate::{MetalError, ffi::raw, ffi_m5::raw_m5};
 
 pub use raw::{
     M5BlockDesc, M5DraftOut, M5EngineInitDesc, M5ExpertDesc, M5FitqExpertDesc, M5LinearDesc,
     M5MemStats, M5MtpDesc, M5StepOut, M5TensorRef,
 };
+pub use raw_m5::M5StateLayout;
 
 /// Compiles all 27 Mistral 5 Metal 3/4 shaders into the binary archive and runs the MXFP4 kernel self-test.
 #[must_use]
@@ -132,6 +133,132 @@ impl Mistral5MetalEngine {
     /// Copies the last committed post-norm hidden state `[dim]` into `out_hidden` (FP32).
     pub fn copy_last_hidden(&self, out_hidden: &mut [f32]) -> Result<(), MetalError> {
         raw::oxil_metal_m5_copy_last_hidden(self.handle, out_hidden)?;
+        Ok(())
+    }
+
+    /// Allocates a new isolated session slot (`HotSessionPool` / `parked_side` / batching).
+    pub fn slot_create(&self, initial_kv_cap: u32) -> Result<u32, MetalError> {
+        Ok(raw_m5::oxil_metal_m5_slot_create(
+            self.handle,
+            initial_kv_cap,
+        )?)
+    }
+
+    /// Destroys a session slot (`slot_id != 0`) and immediately releases its Metal buffers.
+    pub fn slot_destroy(&self, slot_id: u32) -> Result<(), MetalError> {
+        raw_m5::oxil_metal_m5_slot_destroy(self.handle, slot_id)?;
+        Ok(())
+    }
+
+    /// Binds `slot_id` as the active session slot for `forward` / `mtp_draft` / `commit_spec`.
+    pub fn slot_bind(&self, slot_id: u32) -> Result<(), MetalError> {
+        raw_m5::oxil_metal_m5_slot_bind(self.handle, slot_id)?;
+        Ok(())
+    }
+
+    /// Returns the currently bound active `slot_id`.
+    pub fn slot_active(&self) -> Result<u32, MetalError> {
+        Ok(raw_m5::oxil_metal_m5_slot_active(self.handle)?)
+    }
+
+    /// Returns `kv_pos` of `slot_id`.
+    pub fn slot_kv_pos(&self, slot_id: u32) -> Result<u32, MetalError> {
+        Ok(raw_m5::oxil_metal_m5_slot_kv_pos(self.handle, slot_id)?)
+    }
+
+    /// Returns `mtp_kv_pos` of `slot_id`.
+    pub fn slot_mtp_kv_pos(&self, slot_id: u32) -> Result<u32, MetalError> {
+        Ok(raw_m5::oxil_metal_m5_slot_mtp_kv_pos(self.handle, slot_id)?)
+    }
+
+    /// Returns exact live unified RAM bytes owned by `slot_id`.
+    pub fn slot_mem_bytes(&self, slot_id: u32) -> Result<u64, MetalError> {
+        Ok(raw_m5::oxil_metal_m5_slot_mem_bytes(self.handle, slot_id)?)
+    }
+
+    /// Resets `slot_id`'s GDP states and KV positions to `0`.
+    pub fn slot_reset(&self, slot_id: u32) -> Result<(), MetalError> {
+        raw_m5::oxil_metal_m5_slot_reset(self.handle, slot_id)?;
+        Ok(())
+    }
+
+    /// Clones `0..prefix_tokens` of DSA/MTP KV (and GDP states if full match) between slots (`HotFork`).
+    pub fn slot_clone_prefix(
+        &self,
+        src_slot: u32,
+        dst_slot: u32,
+        prefix_tokens: u32,
+    ) -> Result<(), MetalError> {
+        raw_m5::oxil_metal_m5_slot_clone_prefix(self.handle, src_slot, dst_slot, prefix_tokens)?;
+        Ok(())
+    }
+
+    /// Returns exact byte geometry of GDP snapshots and per-token DSA KV rows.
+    pub fn state_layout(&self) -> Result<M5StateLayout, MetalError> {
+        Ok(raw_m5::oxil_metal_m5_state_layout(self.handle)?)
+    }
+
+    /// Snapshots all 32 GDP `conv_state` + `ssm_state` + `saved_hidden` (`27.10 MiB`) of `slot_id`.
+    pub fn snapshot_gdp(&self, slot_id: u32, out_gdp: &mut [u8]) -> Result<(), MetalError> {
+        raw_m5::oxil_metal_m5_snapshot_gdp(self.handle, slot_id, out_gdp)?;
+        Ok(())
+    }
+
+    /// Restores 32 GDP states + `saved_hidden` and sets `(kv_pos, mtp_kv_pos)` (`< 0.5 ms` Esc rewind).
+    pub fn restore_gdp(
+        &self,
+        slot_id: u32,
+        in_gdp: &[u8],
+        kv_pos: u32,
+        mtp_kv_pos: u32,
+    ) -> Result<(), MetalError> {
+        raw_m5::oxil_metal_m5_restore_gdp(self.handle, slot_id, in_gdp, kv_pos, mtp_kv_pos)?;
+        Ok(())
+    }
+
+    /// Copies `[tok_start .. tok_start + tok_len)` of DSA (+ optional MTP) KV & indexer rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn slice_kv_copy(
+        &self,
+        slot_id: u32,
+        tok_start: u32,
+        tok_len: u32,
+        include_mtp: bool,
+        out_kv: &mut [u8],
+        out_idx: &mut [u8],
+    ) -> Result<(), MetalError> {
+        raw_m5::oxil_metal_m5_slice_kv_copy(
+            self.handle,
+            slot_id,
+            tok_start,
+            tok_len,
+            include_mtp,
+            out_kv,
+            out_idx,
+        )?;
+        Ok(())
+    }
+
+    /// Loads DSA (+ optional MTP) KV & indexer rows into `[tok_dst .. tok_dst + tok_len)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn slice_kv_load(
+        &self,
+        slot_id: u32,
+        tok_dst: u32,
+        tok_len: u32,
+        include_mtp: bool,
+        in_kv: &[u8],
+        in_idx: &[u8],
+    ) -> Result<(), MetalError> {
+        raw_m5::oxil_metal_m5_slice_kv_load(
+            self.handle,
+            slot_id,
+            tok_dst,
+            tok_len,
+            include_mtp,
+            in_kv,
+            in_idx,
+        )?;
         Ok(())
     }
 }

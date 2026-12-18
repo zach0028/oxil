@@ -13,8 +13,9 @@ use oxil_engine::{
     default_hot_pool_bytes, default_hot_pool_slots, default_memory_ceiling, physical_memory_bytes,
 };
 use oxil_models::{
-    KvQuantMode, Mistral5Config, Mistral5KvMode, ModelArchitecture, ModelConfig, PleOffloadMode,
-    ReasoningEffort, ResolvedPleBacking, ResolvedVisionMode, VisionMode, discover_model_dirs,
+    KvQuantMode, M5HotPoolConfig, Mistral5Config, Mistral5KvMode, ModelArchitecture, ModelConfig,
+    PleOffloadMode, ReasoningEffort, ResolvedPleBacking, ResolvedVisionMode, VisionMode,
+    discover_model_dirs,
 };
 use oxil_server::{AppState, ServerDefaults, build_router, serve_mistral5};
 use tokio::net::TcpListener;
@@ -557,12 +558,21 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             KvQuantArg::Tq4 => Mistral5KvMode::Tq4,
             KvQuantArg::Bf16 => Mistral5KvMode::Fp8,
         };
+        let pool_cfg = M5HotPoolConfig {
+            max_slots: hot_pool_max_slots.clamp(1, 4),
+            max_checkpoints: hot_pool_max_checkpoints.clamp(1, 4),
+            max_pool_bytes: hot_pool_bytes,
+            chunk_tokens: cli.chunk_tokens,
+            ssd_cache_dir,
+            ssd_max_bytes: cli.ssd_max_gb.saturating_mul(1024 * 1024 * 1024),
+        };
         return serve_mistral5(
             &model_root,
             &cli.host,
             cli.port,
             m5_kv,
             !cli.no_mtp,
+            pool_cfg,
             build_server_defaults(&cli),
         )
         .await;

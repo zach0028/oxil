@@ -240,8 +240,12 @@ pub fn run_mistral5_bench(opts: &Mistral5BenchOpts) -> Result<(), Box<dyn Error>
         "speed" => run_speed(&model, opts),
         "niah" => run_niah(&model, opts),
         "soak" => run_soak(&model, opts),
+        "session" => crate::mistral5_session_bench::run_session_verify(
+            &std::sync::Arc::new(model),
+            opts,
+        ),
         other => Err(format!(
-            "unsupported mistral5 --mode '{other}' (expected parity|speed|niah|soak|oracle-cpu)"
+            "unsupported mistral5 --mode '{other}' (expected parity|speed|niah|soak|session|oracle-cpu)"
         )
         .into()),
     }

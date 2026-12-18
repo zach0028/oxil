@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef __OBJC__
@@ -256,14 +257,12 @@ struct Mistral5EngineImpl {
   std::vector<M5GpuBlock> blocks;
   M5GpuMtp mtp;
 
-  // Live KV / recurrent caches
-  std::vector<M5GdpLayerState> gdp_states;
-  std::vector<M5DsaLayerCache> dsa_caches;
-  M5DsaLayerCache mtp_dsa_cache;
-  std::uint32_t kv_pos = 0;
-  std::uint32_t mtp_kv_pos = 0;
-  std::uint32_t last_spec_len = 0;
-  bool mtp_step0_synced = false;
+  // Per-session isolated recurrent + KV cache slot bank (unified for HotSessionPool & Batching B=1..32)
+  std::uint32_t num_gdp_layers = 0;
+  std::uint32_t num_dsa_layers = 0;
+  std::unordered_map<std::uint32_t, std::unique_ptr<struct M5SessionSlot>> slots;
+  std::uint32_t active_slot_id = 0;
+  std::uint32_t next_slot_id = 1;
   std::uint32_t mtp_recent_high_tok = 0;
 
   // On-demand expert staging for overflow MXFP4 layers on 64 GB Macs (zero SSD thrashing!)
@@ -271,11 +270,8 @@ struct Mistral5EngineImpl {
   std::size_t staged_experts_cap = 0;   // capacity in number of experts
   id<MTLBuffer> staged_eptrs_buf = nil; // [512] M5Mxfp4ExpertPtrs
 
-  // Saved hidden states for MTP drafting & speculative commit
-  id<MTLBuffer> last_hidden_buf = nil;   // [4, dim] BF16 (last step's post-norm hidden states)
-  id<MTLBuffer> saved_hidden_buf = nil;  // [1, dim] BF16 (committed target hidden state at kv_pos - 1)
-  id<MTLBuffer> mtp_work_hidden = nil;   // [1, dim] BF16 (MTP sequential hidden state)
-  id<MTLBuffer> tok_id_buf = nil;        // [256] uint32
+  // Shared step-transient buffers (reused across slots on single stream)
+  id<MTLBuffer> tok_id_buf = nil;        // [512] uint32
   id<MTLBuffer> logits_buf = nil;        // [4, vocab_size] FP32
   id<MTLBuffer> argmax_v_buf = nil;      // [4, 256] FP32
   id<MTLBuffer> argmax_i_buf = nil;      // [4, 256] uint32
@@ -288,22 +284,57 @@ struct Mistral5EngineImpl {
   id<MTLBuffer> dsa_scores_buf = nil;
   std::size_t dsa_scores_cap = 0;
 
-  // Dedicated Metal 4 / Metal 3 command stream + stage-partitioned residency sets
+  // Dedicated Metal 4 / Metal 3 command stream + 3-tier split residency sets:
+  //   Tier 1: `stages[si].res_set` & `mtp_res_set` (immutable weights, committed ONCE!)
+  //   Tier 2: `scratch_res_set` (scratch / logits / argmax / uniform ring)
+  //   Tier 3: `slot_bucket_res_set[slot_id & 7]` (<= 8 buckets -> <= 10 sets/CB even at B=32!)
+  static constexpr std::size_t kSlotResBuckets = 8u;
   std::unique_ptr<OxilCommandStream> stream;
   bool use_metal4 = false;
   std::vector<M5ExecStage> stages;
   std::vector<id<MTLBuffer>> mtp_weight_bufs;
 #if OXIL_HAS_METAL32_SDK
   id<MTLResidencySet> mtp_res_set API_AVAILABLE(macos(15.0)) = nil;
+  id<MTLResidencySet> scratch_res_set API_AVAILABLE(macos(15.0)) = nil;
+  id<MTLResidencySet> slot_bucket_res_set[kSlotResBuckets] API_AVAILABLE(macos(15.0)) = {};
+  bool weights_res_dirty = true;
   bool engine_res_dirty = true;
+  bool slot_bucket_dirty[kSlotResBuckets] = {true, true, true, true, true, true, true, true};
 #endif
 
   ~Mistral5EngineImpl();
+  M5SessionSlot& active_slot();
+  const M5SessionSlot& active_slot() const;
+  M5SessionSlot& require_slot(std::uint32_t slot_id);
+  void ensure_slot_kv_capacity(M5SessionSlot& slot, std::uint32_t needed_pos, bool include_mtp);
   void ensure_kv_capacity(std::uint32_t needed_pos, bool include_mtp);
   void ensure_scratch(std::uint32_t T, std::uint32_t total_kv);
+  void mark_slot_bucket_dirty(std::uint32_t slot_id);
+  void clear_slot_bucket(std::uint32_t slot_id);
   void sync_residency_and_attach_stage(OxilCommandStream& s, std::size_t stage_idx);
+  void sync_residency_and_attach_stage_slots(
+      OxilCommandStream& s, std::size_t stage_idx,
+      const std::uint32_t* slot_ids, std::size_t n_slots);
   void sync_residency_and_attach_mtp(OxilCommandStream& s);
 };
+
+// Isolated per-session recurrent + DSA KV + MTP KV + hidden state bank.
+struct M5SessionSlot {
+  std::uint32_t slot_id = 0;
+  std::vector<M5GdpLayerState> gdp_states;
+  std::vector<M5DsaLayerCache> dsa_caches;
+  M5DsaLayerCache mtp_dsa_cache;
+  std::uint32_t kv_pos = 0;
+  std::uint32_t mtp_kv_pos = 0;
+  std::uint32_t last_spec_len = 0;
+  bool mtp_step0_synced = false;
+  id<MTLBuffer> last_hidden_buf = nil;   // [4, dim] BF16
+  id<MTLBuffer> saved_hidden_buf = nil;  // [1, dim] BF16
+  id<MTLBuffer> mtp_work_hidden = nil;   // [4, dim] BF16
+};
+
+std::unique_ptr<M5SessionSlot> m5_alloc_session_slot(
+    Mistral5EngineImpl& eng, std::uint32_t slot_id, std::uint32_t initial_kv_cap);
 
 // Scratch memory layout inside `eng.scratch_buf` for one forward pass of `T` tokens.
 struct M5ScratchLayout {

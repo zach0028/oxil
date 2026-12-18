@@ -85,9 +85,10 @@ M5StepOut oxil_metal_m5_forward(
       throw std::runtime_error("oxil-metal m5: save_spec_snapshots requires T <= 4");
     }
 
-    const std::uint32_t pos_start = eng->kv_pos;
+    auto& slot = eng->active_slot();
+    const std::uint32_t pos_start = slot.kv_pos;
     const std::uint32_t total_kv = pos_start + T;
-    eng->ensure_kv_capacity(total_kv + 4u, eng->mtp.enabled);
+    eng->ensure_slot_kv_capacity(slot, total_kv + 4u, eng->mtp.enabled);
 
     M5ScratchLayout L{};
     m5_ensure_exact_scratch(*eng, T, total_kv, L);
@@ -96,7 +97,7 @@ M5StepOut oxil_metal_m5_forward(
     if (sync_mtp_prefill && eng->mtp.enabled && pos_start > 0u) {
       std::memcpy(
           static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L.final_h_prev,
-          eng->saved_hidden_buf.contents,
+          slot.saved_hidden_buf.contents,
           std::size_t(eng->dim) * 2u);
     }
 
@@ -171,7 +172,7 @@ M5StepOut oxil_metal_m5_forward(
         if (!prof && T <= 4u && !b.is_dsa && b.ffn_kind == 2u && !b.stream_experts_ondemand &&
             b.expert_format != 2u) {
           m5_encode_gdp_and_moe_concurrent(
-              s, psos, *eng, b, eng->gdp_states[b.gdp_idx], L, T, save_spec_snapshots);
+              s, psos, *eng, b, slot.gdp_states[b.gdp_idx], L, T, save_spec_snapshots);
           m5_encode_wide_write_read_next(
               s, psos, *eng, sc, L, b.ffn_write_logit, b.ffn_ret_logit, true, T, bi, st);
           continue;
@@ -179,7 +180,7 @@ M5StepOut oxil_metal_m5_forward(
 
         if (!b.is_dsa) {
           m5_encode_gdp_core(
-              s, psos, *eng, b, eng->gdp_states[b.gdp_idx],
+              s, psos, *eng, b, slot.gdp_states[b.gdp_idx],
               sc, L.norm1, sc, L.upd1, L, T, save_spec_snapshots);
           prof_sync(prof_gdp, si);
         } else {
@@ -189,7 +190,7 @@ M5StepOut oxil_metal_m5_forward(
               b.has_indexer, b.use_sparse,
               b.idx_q_ln_w, b.idx_q_ln_b, b.idx_k_ln_w, b.idx_k_ln_b,
               b.idx_wq_b, b.idx_wk, b.idx_w_proj,
-              eng->dsa_caches[b.dsa_idx],
+              slot.dsa_caches[b.dsa_idx],
               sc, L.norm1, sc, L.upd1, L, T, pos_start);
           prof_sync(prof_dsa, si);
         }
@@ -383,7 +384,7 @@ M5StepOut oxil_metal_m5_forward(
               s, psos, *eng,
               sc, L.ws3,
               sc, L.final_h_prev,
-              sc, L.upd1, L, T, eng->mtp_kv_pos);
+              sc, L.upd1, L, T, slot.mtp_kv_pos);
         }
         s.commit_and_wait();
       }
@@ -424,17 +425,17 @@ M5StepOut oxil_metal_m5_forward(
     const auto* fh_ptr = static_cast<const std::uint8_t*>(sc.contents) + L.final_h;
     const std::size_t row_bytes = std::size_t(eng->dim) * 2u;
     if (save_spec_snapshots) {
-      std::memcpy(eng->last_hidden_buf.contents, fh_ptr, std::size_t(T) * row_bytes);
-      eng->last_spec_len = T;
+      std::memcpy(slot.last_hidden_buf.contents, fh_ptr, std::size_t(T) * row_bytes);
+      slot.last_spec_len = T;
     } else {
-      std::memcpy(eng->last_hidden_buf.contents, fh_ptr + std::size_t(T - 1u) * row_bytes, row_bytes);
-      std::memcpy(eng->saved_hidden_buf.contents, fh_ptr + std::size_t(T - 1u) * row_bytes, row_bytes);
-      eng->kv_pos = total_kv;
+      std::memcpy(slot.last_hidden_buf.contents, fh_ptr + std::size_t(T - 1u) * row_bytes, row_bytes);
+      std::memcpy(slot.saved_hidden_buf.contents, fh_ptr + std::size_t(T - 1u) * row_bytes, row_bytes);
+      slot.kv_pos = total_kv;
       if (sync_mtp_prefill && eng->mtp.enabled) {
-        eng->mtp_kv_pos = (total_kv > 0u) ? (total_kv - 1u) : 0u;
+        slot.mtp_kv_pos = (total_kv > 0u) ? (total_kv - 1u) : 0u;
       }
-      eng->last_spec_len = 0u;
-      eng->mtp_step0_synced = false;
+      slot.last_spec_len = 0u;
+      slot.mtp_step0_synced = false;
     }
 
     rust::Vec<std::uint32_t> argmax_out;
@@ -465,7 +466,7 @@ M5StepOut oxil_metal_m5_forward(
 
     return M5StepOut{
         .argmax_tokens = std::move(argmax_out),
-        .kv_pos = eng->kv_pos,
+        .kv_pos = slot.kv_pos,
         .gpu_ms = wall_ms,
     };
   }
@@ -481,11 +482,12 @@ M5DraftOut oxil_metal_m5_mtp_draft(
     if (!eng->mtp.enabled || depth == 0u) {
       return M5DraftOut{.draft_tokens = {}, .gpu_ms = 0.0};
     }
+    auto& slot = eng->active_slot();
     const std::uint32_t d_clamped = std::min<std::uint32_t>(depth, eng->mtp.depth);
-    eng->ensure_kv_capacity(eng->mtp_kv_pos + d_clamped + 4u, true);
+    eng->ensure_slot_kv_capacity(slot, slot.mtp_kv_pos + d_clamped + 4u, true);
 
     M5ScratchLayout L{};
-    m5_ensure_exact_scratch(*eng, 1u, eng->mtp_kv_pos + d_clamped, L);
+    m5_ensure_exact_scratch(*eng, 1u, slot.mtp_kv_pos + d_clamped, L);
 
     const auto t0 = std::chrono::steady_clock::now();
     auto& s = *eng->stream;
@@ -499,20 +501,20 @@ M5DraftOut oxil_metal_m5_mtp_draft(
 
     for (std::uint32_t step = 0u; step < d_clamped; ++step) {
       m5_fill_cpu_embeds(*eng, &cur_tok, 1u, ws3_ptr);
-      id<MTLBuffer> h_src = (step == 0u) ? eng->saved_hidden_buf : eng->mtp_work_hidden;
+      id<MTLBuffer> h_src = (step == 0u) ? slot.saved_hidden_buf : slot.mtp_work_hidden;
       s.begin();
       eng->sync_residency_and_attach_mtp(s);
       m5_encode_mtp_layer(
           s, psos, *eng,
           sc, L.ws3,
           h_src, 0u,
-          eng->mtp_work_hidden, 0u,
-          L, 1u, eng->mtp_kv_pos + step);
+          slot.mtp_work_hidden, 0u,
+          L, 1u, slot.mtp_kv_pos + step);
       if (eng->draft_lm_q3_ready) {
         struct M5LmHeadArgmaxHost { std::uint32_t T, V, K, n_blocks; };
         const M5LmHeadArgmaxHost lhp{1u, eng->vocab_size, eng->dim, 256u};
         s.set_pipeline(psos.q3_lm_head_argmax);
-        s.set_buffer(mk_buf(eng->mtp_work_hidden), 0u);
+        s.set_buffer(mk_buf(slot.mtp_work_hidden), 0u);
         s.set_buffer(mk_buf(eng->draft_lm_q3_w), 1u);
         s.set_buffer(mk_buf(eng->draft_lm_q3_s), 2u);
         s.set_buffer(mk_buf(eng->draft_lm_q3_b), 3u);
@@ -532,7 +534,7 @@ M5DraftOut oxil_metal_m5_mtp_draft(
         s.barrier();
       } else {
         m5_encode_lm_head_argmax(
-            s, psos, eng->mtp_work_hidden, 0u, eng->lm_head,
+            s, psos, slot.mtp_work_hidden, 0u, eng->lm_head,
             eng->argmax_v_buf, eng->argmax_i_buf, eng->argmax_out_buf, 0u,
             1u, eng->vocab_size);
       }
@@ -541,7 +543,7 @@ M5DraftOut oxil_metal_m5_mtp_draft(
       drafts.push_back(cur_tok);
     }
 
-    eng->mtp_step0_synced = (d_clamped >= 1u);
+    slot.mtp_step0_synced = (d_clamped >= 1u);
     const double wall_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
 
@@ -558,19 +560,20 @@ void oxil_metal_m5_commit_spec(
   @autoreleasepool {
     auto* eng = lookup_m5_engine(handle);
     std::lock_guard<std::mutex> lk(eng->mu);
+    auto& slot = eng->active_slot();
     const std::uint32_t k = static_cast<std::uint32_t>(accepted_tokens.size());
-    if (k == 0u || k > eng->last_spec_len) {
+    if (k == 0u || k > slot.last_spec_len) {
       throw std::runtime_error("oxil-metal m5: invalid accepted_tokens count in commit_spec");
     }
 
     const std::size_t snap_idx = static_cast<std::size_t>(k - 1u);
     const std::size_t row_bytes = std::size_t(eng->dim) * 2u;
-    const std::uint32_t start_i = (eng->mtp.enabled && eng->mtp_step0_synced) ? 1u : 0u;
+    const std::uint32_t start_i = (eng->mtp.enabled && slot.mtp_step0_synced) ? 1u : 0u;
     const std::uint32_t rem = (eng->mtp.enabled && k > start_i) ? (k - start_i) : 0u;
 
     M5ScratchLayout L{};
     if (rem > 0u) {
-      m5_ensure_exact_scratch(*eng, rem, eng->mtp_kv_pos + k, L);
+      m5_ensure_exact_scratch(*eng, rem, slot.mtp_kv_pos + k, L);
       m5_fill_cpu_embeds(
           *eng,
           accepted_tokens.data() + start_i,
@@ -578,18 +581,18 @@ void oxil_metal_m5_commit_spec(
           static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L.ws3);
       auto* h_dst = static_cast<std::uint8_t*>(eng->scratch_buf.contents) + L.final_h;
       if (start_i == 0u) {
-        std::memcpy(h_dst, eng->saved_hidden_buf.contents, row_bytes);
+        std::memcpy(h_dst, slot.saved_hidden_buf.contents, row_bytes);
         if (rem > 1u) {
-          std::memcpy(h_dst + row_bytes, eng->last_hidden_buf.contents, std::size_t(rem - 1u) * row_bytes);
+          std::memcpy(h_dst + row_bytes, slot.last_hidden_buf.contents, std::size_t(rem - 1u) * row_bytes);
         }
       } else {
-        std::memcpy(h_dst, eng->last_hidden_buf.contents, std::size_t(rem) * row_bytes);
+        std::memcpy(h_dst, slot.last_hidden_buf.contents, std::size_t(rem) * row_bytes);
       }
     }
 
     // Single GPU-only Metal 4 CB: replays all 32 GDP layers' `k` accepted tokens + copies
     // `step_conv_snap[k-1] -> conv_state` IN PARALLEL alongside MTP KV sync (ZERO 28.4 MB CPU memcpy!).
-    if (!eng->gdp_states.empty() || rem > 0u) {
+    if (!slot.gdp_states.empty() || rem > 0u) {
       auto& s = *eng->stream;
       const auto& psos = mistral5_psos();
       s.begin();
@@ -601,7 +604,7 @@ void oxil_metal_m5_commit_spec(
       const M5GdpCommitParamsHost gp{
           k, eng->gdp_heads, 128u, 64u, eng->gdp_hh, 1u, 0u, 0.0f, eng->norm_eps, 0u, 0u, 0u};
       s.set_pipeline(psos.gdp_commit_replay);
-      for (auto& g : eng->gdp_states) {
+      for (auto& g : slot.gdp_states) {
         const std::size_t conv_off = snap_idx * g.conv_state.length;
         s.set_buffer(mk_buf(g.spec_k_buf), 0u);
         s.set_buffer(mk_buf(g.spec_v_buf), 1u);
@@ -618,31 +621,32 @@ void oxil_metal_m5_commit_spec(
             s, psos, *eng,
             eng->scratch_buf, L.ws3,
             eng->scratch_buf, L.final_h,
-            eng->mtp_work_hidden, 0u,
-            L, rem, eng->mtp_kv_pos + start_i);
+            slot.mtp_work_hidden, 0u,
+            L, rem, slot.mtp_kv_pos + start_i);
       }
       s.commit_and_wait();
     }
 
     if (eng->mtp.enabled) {
-      eng->mtp_kv_pos += k;
-      eng->mtp_step0_synced = false;
+      slot.mtp_kv_pos += k;
+      slot.mtp_step0_synced = false;
     }
 
-    eng->kv_pos += k;
+    slot.kv_pos += k;
     std::memcpy(
-        eng->saved_hidden_buf.contents,
-        static_cast<const std::uint8_t*>(eng->last_hidden_buf.contents) + snap_idx * row_bytes,
+        slot.saved_hidden_buf.contents,
+        static_cast<const std::uint8_t*>(slot.last_hidden_buf.contents) + snap_idx * row_bytes,
         row_bytes);
-    eng->last_spec_len = 0u;
+    slot.last_spec_len = 0u;
   }
 }
 
 void oxil_metal_m5_copy_last_hidden(std::uint64_t handle, rust::Slice<float> out_hidden) {
   auto* eng = lookup_m5_engine(handle);
   std::lock_guard<std::mutex> lk(eng->mu);
+  const auto& slot = eng->active_slot();
   const std::size_t n = std::min<std::size_t>(out_hidden.size(), eng->dim);
-  const auto* src = static_cast<const std::uint16_t*>(eng->saved_hidden_buf.contents);
+  const auto* src = static_cast<const std::uint16_t*>(slot.saved_hidden_buf.contents);
   for (std::size_t i = 0u; i < n; ++i) {
     const std::uint32_t u = static_cast<std::uint32_t>(src[i]) << 16u;
     float f = 0.0f;

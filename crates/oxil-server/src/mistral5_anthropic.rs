@@ -13,8 +13,8 @@ use axum::response::Response;
 use oxil_backend::TokenId;
 use oxil_engine::{EngineError, FinishReason, GenerationEvent, InferenceMetrics, UsageStats};
 use oxil_models::{
-    Mistral5DecodeStats, Mistral5SampleParams, Utf8StreamDecoder, encode_mistral5_chat,
-    parse_mistral5_completion,
+    M5PrefillReport, Mistral5DecodeStats, Mistral5SampleParams, Utf8StreamDecoder,
+    encode_mistral5_chat, parse_mistral5_completion,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -25,7 +25,8 @@ use crate::anthropic::{
 use crate::anthropic_sse::build_anthropic_sse;
 use crate::compat::CompatJson;
 use crate::constraints::resolve_anthropic_constraint;
-use crate::mistral5_routes::{Mistral5AppState, Mistral5SseParser, safe_prefix_before_tag};
+use crate::mistral5_routes::Mistral5AppState;
+use crate::mistral5_sse::{Mistral5SseParser, safe_prefix_before_tag};
 use crate::routes::ApiError;
 use crate::schema::AnthropicMessagesRequest;
 use crate::sse::next_request_id;
@@ -278,7 +279,7 @@ impl Mistral5EventDriver {
     }
 }
 
-fn metrics_from_m5(stats: &Mistral5DecodeStats) -> InferenceMetrics {
+fn metrics_from_m5(stats: &Mistral5DecodeStats, prefill: &M5PrefillReport) -> InferenceMetrics {
     #[allow(clippy::cast_precision_loss)]
     let mtp_acc = if stats.draft_proposed > 0 {
         stats.draft_accepted as f64 / stats.draft_proposed as f64
@@ -288,13 +289,13 @@ fn metrics_from_m5(stats: &Mistral5DecodeStats) -> InferenceMetrics {
     InferenceMetrics {
         ttft_ms: stats.prefill_ms,
         decode_tok_s: stats.decode_tok_s(),
-        hypic_prefix_reused_tokens: 0,
-        hypic_stitched_tokens: 0,
-        hypic_recomputed_tokens: stats.prompt_tokens,
-        ssd_hydrated_chunks: 0,
+        hypic_prefix_reused_tokens: prefill.prefix_reused_tokens,
+        hypic_stitched_tokens: prefill.stitched_tokens,
+        hypic_recomputed_tokens: prefill.recomputed_tokens,
+        ssd_hydrated_chunks: prefill.ssd_hydrated_chunks,
         mtp_enabled: stats.mtp_used,
         mtp_acceptance_rate: mtp_acc,
-        hot_session_hit: false,
+        hot_session_hit: prefill.hot_session_hit,
     }
 }
 
@@ -359,17 +360,19 @@ pub(crate) async fn m5_anthropic_messages_handler(
     let stop_sequences = req.stop_sequences;
 
     tokio::task::spawn_blocking(move || {
-        let _guard = st.exec_lock.lock();
         let tx_err = tx.clone();
         let mut driver = Mistral5EventDriver::new(tools, stop_sequences, req_id.0, tx);
         let mut utf8_dec = Utf8StreamDecoder::new();
         let eos = st.model.tokenizer.eos_id().0;
         let mut non_eos_tokens = 0usize;
         let mut hit_eos = false;
+        let cancel_prefill = cancel_bg.clone();
 
-        let res = st
-            .model
-            .generate_mtp(&prompt_ids, max_tokens, sample, 512, |tok| {
+        let res = st.sessions.generate_session(
+            &prompt_ids,
+            max_tokens,
+            sample,
+            |tok| {
                 if cancel_bg.is_cancelled() {
                     return false;
                 }
@@ -380,20 +383,22 @@ pub(crate) async fn m5_anthropic_messages_handler(
                 non_eos_tokens += 1;
                 let piece = utf8_dec.push_bytes(st.model.tokenizer.token_bytes(TokenId(tok)));
                 driver.push_text(&piece)
-            });
+            },
+            || cancel_prefill.is_cancelled(),
+        );
 
         match res {
-            Ok((_, dec_metrics)) => {
+            Ok((_, dec_metrics, prefill_rep)) => {
                 let tail_utf8 = utf8_dec.finish();
                 if !tail_utf8.is_empty() {
                     let _ = driver.push_text(&tail_utf8);
                 }
                 let hit_max = !hit_eos && non_eos_tokens >= max_tokens;
-                let metrics = metrics_from_m5(&dec_metrics);
+                let metrics = metrics_from_m5(&dec_metrics, &prefill_rep);
                 driver.finish(
                     hit_max,
                     dec_metrics.prompt_tokens,
-                    0,
+                    prefill_rep.cached_tokens,
                     non_eos_tokens,
                     metrics,
                 );

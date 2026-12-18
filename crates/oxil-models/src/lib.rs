@@ -43,8 +43,9 @@ pub use media::{
 };
 pub use media_video::MediaExpansion;
 pub use mistral5::{
-    Mistral5Config, Mistral5DecodeStats, Mistral5ExpertFormat, Mistral5KvMode, Mistral5LoadOptions,
-    Mistral5Model, Mistral5SampleParams, TekkenTokenizer, encode_mistral5_chat,
+    M5CacheMode, M5HotPoolConfig, M5PoolStats, M5PrefillReport, Mistral5Config,
+    Mistral5DecodeStats, Mistral5ExpertFormat, Mistral5KvMode, Mistral5LoadOptions, Mistral5Model,
+    Mistral5SampleParams, Mistral5SessionManager, TekkenTokenizer, encode_mistral5_chat,
     parse_mistral5_completion,
 };
 pub use mmap_file::{MmapFile, MmapTensor2D, PreadFile, SafetensorsMmap, TensorMeta};

@@ -323,7 +323,6 @@ kernel void oxil_m5_dsa_topk_select(
   threadgroup uint prefix_lo;
   threadgroup uint prefix_hi;
   threadgroup uint k_rem;
-  threadgroup atomic_uint out_cnt;
 
   if (tid == 0u) { prefix_lo = 0u; prefix_hi = 0xFFFFFFFFu; k_rem = p.topk; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -362,23 +361,56 @@ kernel void oxil_m5_dsa_topk_select(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  // Emit all keys strictly > threshold, then fill exact remaining slots with keys == threshold.
+  // Deterministic zero-atomic emit: strictly ascending key-index order for bit-exact reproducibility
+  // and sequential L2 KV cache coalescing across every run & split-K bucket!
   const uint thresh = prefix_lo;
-  if (tid == 0u) atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
+  const uint blk = (causal_len + 255u) / 256u;
+  const uint b_start = tid * blk;
+  const uint b_end = metal::min(causal_len, b_start + blk);
+
+  uint my_gt = 0u;
+  uint my_eq = 0u;
+  for (uint j = b_start; j < b_end; ++j) {
+    const uint key = m5_f2u_order(row[j]);
+    if (key > thresh) my_gt += 1u;
+    else if (key == thresh) my_eq += 1u;
+  }
+
+  threadgroup uint sh_gt[256];
+  threadgroup uint sh_eq[256];
+  threadgroup uint total_gt;
+  sh_gt[tid] = my_gt;
+  sh_eq[tid] = my_eq;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint j = tid; j < causal_len; j += 256u) {
-    if (m5_f2u_order(row[j]) > thresh) {
-      const uint slot = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
-      if (slot < p.topk) out[slot] = int(j);
+  if (tid == 0u) {
+    uint acc_gt = 0u;
+    uint acc_eq = 0u;
+    for (uint i = 0u; i < 256u; ++i) {
+      const uint g = sh_gt[i];
+      const uint e = sh_eq[i];
+      sh_gt[i] = acc_gt;
+      sh_eq[i] = acc_eq;
+      acc_gt += g;
+      acc_eq += e;
     }
+    total_gt = acc_gt;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint j = tid; j < causal_len; j += 256u) {
-    if (m5_f2u_order(row[j]) == thresh) {
-      const uint slot = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
-      if (slot < p.topk) out[slot] = int(j);
+  uint gt_pos = sh_gt[tid];
+  uint eq_pos = sh_eq[tid];
+  const uint gt_total = total_gt;
+  const uint eq_quota = (p.topk > gt_total) ? (p.topk - gt_total) : 0u;
+  for (uint j = b_start; j < b_end; ++j) {
+    const uint key = m5_f2u_order(row[j]);
+    if (key > thresh) {
+      if (gt_pos < p.topk) out[gt_pos++] = int(j);
+    } else if (key == thresh) {
+      if (eq_pos < eq_quota) {
+        out[gt_total + eq_pos] = int(j);
+        eq_pos += 1u;
+      }
     }
   }
 }

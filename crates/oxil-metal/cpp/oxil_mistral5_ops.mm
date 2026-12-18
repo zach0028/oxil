@@ -742,7 +742,7 @@ void m5_encode_mtp_layer(
       true, true,
       m.idx_q_ln_w, m.idx_q_ln_b, m.idx_k_ln_w, m.idx_k_ln_b,
       m.idx_wq_b, m.idx_wk, m.idx_w_proj,
-      e.mtp_dsa_cache,
+      e.active_slot().mtp_dsa_cache,
       sc, L.norm1, sc, L.upd1, L, T, mtp_pos_start);
 
   m5_encode_rmsnorm(s, psos, sc, L.upd1, sc, L.streams, m.ffn_norm, sc, L.norm1, T, e.dim, true, e.norm_eps);

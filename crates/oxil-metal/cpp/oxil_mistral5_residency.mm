@@ -156,25 +156,27 @@ std::uint64_t sum_buf_bytes(const std::vector<id<MTLBuffer>>& v) {
   return total;
 }
 
-void populate_residency_set(
-    const Mistral5EngineImpl& eng,
-    const OxilCommandStream& s,
+void populate_weights_residency(
     const std::vector<id<MTLBuffer>>& weight_bufs,
     id<MTLResidencySet> set) API_AVAILABLE(macos(15.0)) {
 #if OXIL_HAS_METAL32_SDK
   [set removeAllAllocations];
-  auto add = [&](id<MTLBuffer> b) {
+  for (id<MTLBuffer> b : weight_bufs) {
     if (b) [set addAllocation:b];
-  };
-  for (id<MTLBuffer> b : weight_bufs) add(b);
-  for (const auto& g : eng.gdp_states) {
-    add(g.conv_state); add(g.ssm_state);
-    add(g.step_conv_snap);
-    add(g.spec_k_buf); add(g.spec_v_buf); add(g.spec_g_buf); add(g.spec_beta_buf);
   }
-  for (const auto& c : eng.dsa_caches) { add(c.kv_buf); add(c.idx_k_buf); }
-  add(eng.mtp_dsa_cache.kv_buf); add(eng.mtp_dsa_cache.idx_k_buf);
-  add(eng.last_hidden_buf); add(eng.saved_hidden_buf); add(eng.mtp_work_hidden);
+  [set commit];
+#else
+  (void)weight_bufs; (void)set;
+#endif
+}
+
+void populate_scratch_residency(
+    const Mistral5EngineImpl& eng,
+    const OxilCommandStream& s,
+    id<MTLResidencySet> set) API_AVAILABLE(macos(15.0)) {
+#if OXIL_HAS_METAL32_SDK
+  [set removeAllAllocations];
+  auto add = [&](id<MTLBuffer> b) { if (b) [set addAllocation:b]; };
   add(eng.tok_id_buf); add(eng.logits_buf);
   add(eng.argmax_v_buf); add(eng.argmax_i_buf); add(eng.argmax_out_buf);
   add(eng.scratch_buf); add(eng.dsa_scores_buf);
@@ -182,7 +184,31 @@ void populate_residency_set(
   s.add_internal_residency(set);
   [set commit];
 #else
-  (void)eng; (void)s; (void)weight_bufs; (void)set;
+  (void)eng; (void)s; (void)set;
+#endif
+}
+
+void populate_slot_bucket_residency(
+    const Mistral5EngineImpl& eng,
+    std::size_t bucket,
+    id<MTLResidencySet> set) API_AVAILABLE(macos(15.0)) {
+#if OXIL_HAS_METAL32_SDK
+  [set removeAllAllocations];
+  auto add = [&](id<MTLBuffer> b) { if (b) [set addAllocation:b]; };
+  for (const auto& kv : eng.slots) {
+    if ((kv.first & (Mistral5EngineImpl::kSlotResBuckets - 1u)) != bucket) continue;
+    const auto& sl = *kv.second;
+    for (const auto& g : sl.gdp_states) {
+      add(g.conv_state); add(g.ssm_state); add(g.step_conv_snap);
+      add(g.spec_k_buf); add(g.spec_v_buf); add(g.spec_g_buf); add(g.spec_beta_buf);
+    }
+    for (const auto& c : sl.dsa_caches) { add(c.kv_buf); add(c.idx_k_buf); }
+    add(sl.mtp_dsa_cache.kv_buf); add(sl.mtp_dsa_cache.idx_k_buf);
+    add(sl.last_hidden_buf); add(sl.saved_hidden_buf); add(sl.mtp_work_hidden);
+  }
+  [set commit];
+#else
+  (void)eng; (void)bucket; (void)set;
 #endif
 }
 
@@ -579,60 +605,121 @@ Mistral5PsoTable& mistral5_psos() {
   return tbl;
 }
 
-void Mistral5EngineImpl::sync_residency_and_attach_stage(OxilCommandStream& s, std::size_t stage_idx) {
+void Mistral5EngineImpl::mark_slot_bucket_dirty(std::uint32_t slot_id) {
+#if OXIL_HAS_METAL32_SDK
+  slot_bucket_dirty[slot_id & (kSlotResBuckets - 1u)] = true;
+#else
+  (void)slot_id;
+#endif
+}
+
+void Mistral5EngineImpl::clear_slot_bucket(std::uint32_t slot_id) {
+#if OXIL_HAS_METAL32_SDK
+  const std::size_t b = slot_id & (kSlotResBuckets - 1u);
+  if (@available(macOS 15.0, *)) {
+    if (slot_bucket_res_set[b]) {
+      [slot_bucket_res_set[b] removeAllAllocations];
+      [slot_bucket_res_set[b] commit];
+    }
+  }
+  slot_bucket_dirty[b] = true;
+#else
+  (void)slot_id;
+#endif
+}
+
+void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
+    OxilCommandStream& s,
+    std::size_t stage_idx,
+    const std::uint32_t* slot_ids,
+    std::size_t n_slots) {
 #if OXIL_HAS_METAL32_SDK
   if (@available(macOS 15.0, *)) {
     if (!OxilContext::instance().caps().has_residency_set) return;
-    if (engine_res_dirty) {
-      id<MTLDevice> dev = OxilContext::instance().device();
+    id<MTLDevice> dev = OxilContext::instance().device();
+    // Tier 1: immutable model weights (committed ONCE at boot!)
+    if (weights_res_dirty) {
       for (std::size_t i = 0; i < stages.size(); ++i) {
         if (!stages[i].res_set) {
           MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
-          desc.label = [NSString stringWithFormat:@"oxil.m5.stage.%zu", i];
+          desc.label = [NSString stringWithFormat:@"oxil.m5.weights.%zu", i];
           desc.initialCapacity = 512;
           NSError* err = nil;
           stages[i].res_set = [dev newResidencySetWithDescriptor:desc error:&err];
         }
         if (stages[i].res_set) {
-          populate_residency_set(*this, s, stages[i].weight_bufs, stages[i].res_set);
+          populate_weights_residency(stages[i].weight_bufs, stages[i].res_set);
         }
       }
       if (mtp.enabled) {
         if (!mtp_res_set) {
           MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
-          desc.label = @"oxil.m5.mtp";
+          desc.label = @"oxil.m5.mtp_weights";
           desc.initialCapacity = 256;
           NSError* err = nil;
           mtp_res_set = [dev newResidencySetWithDescriptor:desc error:&err];
         }
         if (mtp_res_set) {
-          populate_residency_set(*this, s, mtp_weight_bufs, mtp_res_set);
+          populate_weights_residency(mtp_weight_bufs, mtp_res_set);
         }
       }
+      weights_res_dirty = false;
+    }
+    // Tier 2: shared engine scratch / logits / argmax / uniform ring
+    if (engine_res_dirty || !scratch_res_set) {
+      if (!scratch_res_set) {
+        MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
+        desc.label = @"oxil.m5.scratch";
+        desc.initialCapacity = 32;
+        NSError* err = nil;
+        scratch_res_set = [dev newResidencySetWithDescriptor:desc error:&err];
+      }
+      if (scratch_res_set) populate_scratch_residency(*this, s, scratch_res_set);
       engine_res_dirty = false;
     }
+    // Tier 3: <= 8 slot residency buckets (max 10 sets total per CB even at B=32!)
+    id<MTLResidencySet> sets[2 + kSlotResBuckets];
+    std::size_t n_sets = 0u;
     if (stage_idx < stages.size() && stages[stage_idx].res_set) {
-      s.use_residency_set(stages[stage_idx].res_set);
+      sets[n_sets++] = stages[stage_idx].res_set;
+    } else if (stage_idx == stages.size() && mtp_res_set) {
+      sets[n_sets++] = mtp_res_set;
     }
+    if (scratch_res_set) sets[n_sets++] = scratch_res_set;
+    std::uint8_t seen_b = 0u;
+    for (std::size_t k = 0u; k < n_slots; ++k) {
+      const std::size_t b = slot_ids[k] & (kSlotResBuckets - 1u);
+      const std::uint8_t mask = static_cast<std::uint8_t>(1u << b);
+      if (seen_b & mask) continue;
+      seen_b |= mask;
+      if (slot_bucket_dirty[b] || !slot_bucket_res_set[b]) {
+        if (!slot_bucket_res_set[b]) {
+          MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
+          desc.label = [NSString stringWithFormat:@"oxil.m5.slot_b%zu", b];
+          desc.initialCapacity = 256;
+          NSError* err = nil;
+          slot_bucket_res_set[b] = [dev newResidencySetWithDescriptor:desc error:&err];
+        }
+        if (slot_bucket_res_set[b]) {
+          populate_slot_bucket_residency(*this, b, slot_bucket_res_set[b]);
+        }
+        slot_bucket_dirty[b] = false;
+      }
+      if (slot_bucket_res_set[b]) sets[n_sets++] = slot_bucket_res_set[b];
+    }
+    if (n_sets > 0u) s.use_residency_sets(sets, n_sets);
   }
 #else
-  (void)s; (void)stage_idx;
+  (void)s; (void)stage_idx; (void)slot_ids; (void)n_slots;
 #endif
 }
 
+void Mistral5EngineImpl::sync_residency_and_attach_stage(OxilCommandStream& s, std::size_t stage_idx) {
+  sync_residency_and_attach_stage_slots(s, stage_idx, &active_slot_id, 1u);
+}
+
 void Mistral5EngineImpl::sync_residency_and_attach_mtp(OxilCommandStream& s) {
-#if OXIL_HAS_METAL32_SDK
-  if (@available(macOS 15.0, *)) {
-    if (!OxilContext::instance().caps().has_residency_set) return;
-    if (engine_res_dirty || !mtp_res_set) {
-      engine_res_dirty = true;
-      sync_residency_and_attach_stage(s, stages.size());
-    }
-    if (mtp_res_set) s.use_residency_set(mtp_res_set);
-  }
-#else
-  (void)s;
-#endif
+  sync_residency_and_attach_stage_slots(s, stages.size(), &active_slot_id, 1u);
 }
 
 }  // namespace oxil::metal

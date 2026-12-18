@@ -7,7 +7,7 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
@@ -19,8 +19,8 @@ use axum::{Json, Router};
 use oxil_backend::TokenId;
 use oxil_engine::current_phys_footprint;
 use oxil_models::{
-    Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams, Utf8StreamDecoder,
-    encode_mistral5_chat, parse_mistral5_completion,
+    M5HotPoolConfig, Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams,
+    Mistral5SessionManager, Utf8StreamDecoder, encode_mistral5_chat, parse_mistral5_completion,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -32,6 +32,7 @@ use crate::anthropic::count_tokens_handler;
 use crate::compat::{CompatJson, cors_middleware};
 use crate::constraints::resolve_openai_constraint;
 use crate::mistral5_anthropic::{StopSequenceFilter, m5_anthropic_messages_handler};
+use crate::mistral5_sse::Mistral5SseParser;
 use crate::openai::convert_messages;
 use crate::routes::{ApiError, ModelSummary, ModelsListResponse, ServerDefaults};
 use crate::schema::{
@@ -47,32 +48,40 @@ pub struct Mistral5AppState {
     pub model_id: String,
     /// Pure Direct Metal 4 Mistral 5 model.
     pub model: Arc<Mistral5Model>,
+    /// Multi-slot `HotSessionPool` (`4` slots + `Esc` rewind + `parked_side` + `M5S1` NVMe store).
+    pub sessions: Arc<Mistral5SessionManager>,
     /// Server-level sampling and reasoning defaults.
     pub defaults: ServerDefaults,
-    /// Serializes GPU execution + tracks last token prefix for hot Turn-2 continuation.
-    pub(crate) exec_lock: Mutex<Vec<u32>>,
 }
 
 impl Mistral5AppState {
-    /// Creates a new shared Mistral 5 server state.
-    #[must_use]
-    pub fn new(model_id: String, model: Mistral5Model, defaults: ServerDefaults) -> Self {
-        Self {
+    /// Creates a new shared Mistral 5 server state with `HotSessionPool` and optional NVMe store.
+    pub fn new(
+        model_id: String,
+        model: Mistral5Model,
+        pool_cfg: M5HotPoolConfig,
+        defaults: ServerDefaults,
+    ) -> Result<Self, oxil_models::ModelError> {
+        let model = Arc::new(model);
+        let sessions = Arc::new(Mistral5SessionManager::new(Arc::clone(&model), pool_cfg)?);
+        Ok(Self {
             model_id,
-            model: Arc::new(model),
+            model,
+            sessions,
             defaults,
-            exec_lock: Mutex::new(Vec::new()),
-        }
+        })
     }
 }
 
 /// Loads a Mistral 5 checkpoint and serves it over HTTP until Ctrl-C.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_mistral5(
     model_root: &Path,
     host: &str,
     port: u16,
     kv_mode: Mistral5KvMode,
     enable_mtp: bool,
+    pool_cfg: M5HotPoolConfig,
     defaults: ServerDefaults,
 ) -> Result<(), Box<dyn Error>> {
     let model_id = model_root
@@ -84,6 +93,9 @@ pub async fn serve_mistral5(
         checkpoint = %model_root.display(),
         ?kv_mode,
         mtp = enable_mtp,
+        hot_slots = pool_cfg.max_slots,
+        hot_checkpoints = pool_cfg.max_checkpoints,
+        ssd_cache_dir = ?pool_cfg.ssd_cache_dir,
         "loading Mistral 5 (NemoChonk) on pure Direct Metal 4"
     );
     let model = Mistral5Model::load(
@@ -94,13 +106,27 @@ pub async fn serve_mistral5(
             quantize_trunk_fp8: true,
         },
     )?;
-    let state = Arc::new(Mistral5AppState::new(model_id.clone(), model, defaults));
+    let state = Arc::new(Mistral5AppState::new(
+        model_id.clone(),
+        model,
+        pool_cfg,
+        defaults,
+    )?);
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = TcpListener::bind(addr).await?;
-    info!(%addr, model = %model_id, "oxil-server listening (Mistral 5 Direct Metal 4)");
+    let pool_st = state.sessions.pool_stats();
+    info!(
+        %addr,
+        model = %model_id,
+        ssd_enabled = pool_st.ssd_enabled,
+        ssd_chunks = pool_st.ssd_chunk_count,
+        "oxil-server listening (Mistral 5 Direct Metal 4)"
+    );
+    let state_shutdown = Arc::clone(&state);
     axum::serve(listener, build_mistral5_router(state))
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
+            state_shutdown.sessions.flush_ssd();
         })
         .await?;
     Ok(())
@@ -121,20 +147,9 @@ pub fn build_mistral5_router(state: Arc<Mistral5AppState>) -> Router {
         .with_state(state)
 }
 
-/// Returns the byte length of `s` guaranteed not to cut a trailing prefix of `tag`.
-pub(crate) fn safe_prefix_before_tag(s: &str, tag: &str) -> usize {
-    let max_k = s.len().min(tag.len().saturating_sub(1));
-    for k in (1..=max_k).rev() {
-        let start = s.len() - k;
-        if s.is_char_boundary(start) && tag.starts_with(&s[start..]) {
-            return start;
-        }
-    }
-    s.len()
-}
-
 async fn m5_health_handler(State(state): State<Arc<Mistral5AppState>>) -> Json<serde_json::Value> {
     let mem = state.model.mem_stats().ok();
+    let pool = state.sessions.pool_stats();
     let backend = if mem.as_ref().is_some_and(|m| m.used_metal4) {
         "direct-metal4"
     } else {
@@ -154,6 +169,13 @@ async fn m5_health_handler(State(state): State<Arc<Mistral5AppState>>) -> Json<s
         "max_context_tokens": state.model.config.max_position_embeddings,
         "phys_footprint_bytes": current_phys_footprint().as_bytes(),
         "kv_cache_bytes": mem.as_ref().map_or(0, |m| m.kv_cache_bytes),
+        "hot_slots_active": pool.hot_slots_active,
+        "hot_slots_max": pool.hot_slots_max,
+        "hot_pool_bytes": pool.hot_pool_bytes,
+        "parked_side_active": pool.parked_side_active,
+        "ssd_cache_enabled": pool.ssd_enabled,
+        "ssd_cached_chunks": pool.ssd_chunk_count,
+        "ssd_total_bytes": pool.ssd_total_bytes,
         "memory_pressure": "ok",
     }))
 }
@@ -272,7 +294,6 @@ async fn m5_chat_handler(
         let mname = model_name.clone();
         let tools_bg = tools.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = st.exec_lock.lock();
             let mut stream_state = Mistral5SseParser::new(!tools_bg.is_empty());
             let mut stop_filter = StopSequenceFilter::new(stop_sequences);
             let mut utf8_dec = Utf8StreamDecoder::new();
@@ -305,9 +326,12 @@ async fn m5_chat_handler(
             };
             let eos = st.model.tokenizer.eos_id().0;
             let mut non_eos_tokens = 0usize;
-            let res = st
-                .model
-                .generate_mtp(&prompt_ids, max_tokens, sample, 512, |tok| {
+            let cancel_prefill = cancel_bg.clone();
+            let res = st.sessions.generate_session(
+                &prompt_ids,
+                max_tokens,
+                sample,
+                |tok| {
                     if cancel_bg.is_cancelled() || tok == eos {
                         return false;
                     }
@@ -335,7 +359,9 @@ async fn m5_chat_handler(
                         }
                     }
                     true
-                });
+                },
+                || cancel_prefill.is_cancelled(),
+            );
             let tail_utf8 = utf8_dec.finish();
             if !tail_utf8.is_empty() {
                 for (c, r) in stream_state.push_text(&tail_utf8) {
@@ -396,7 +422,7 @@ async fn m5_chat_handler(
                 }
             }
             let fin = match res {
-                Ok((_, dec_metrics)) => {
+                Ok((_, dec_metrics, prefill_rep)) => {
                     let finish = if hit_stop_seq {
                         "stop"
                     } else if emitted_tool_calls {
@@ -431,18 +457,20 @@ async fn m5_chat_handler(
                             prompt_tokens: dec_metrics.prompt_tokens,
                             completion_tokens: non_eos_tokens,
                             total_tokens: dec_metrics.prompt_tokens + non_eos_tokens,
-                            prompt_tokens_details: PromptTokensDetails { cached_tokens: 0 },
+                            prompt_tokens_details: PromptTokensDetails {
+                                cached_tokens: prefill_rep.cached_tokens,
+                            },
                         }),
                         x_oxil: Some(OxilMetricsJson {
                             ttft_ms: dec_metrics.prefill_ms,
                             decode_tok_s: dec_metrics.decode_tok_s(),
-                            hypic_prefix_reused_tokens: 0,
-                            hypic_stitched_tokens: 0,
-                            hypic_recomputed_tokens: dec_metrics.prompt_tokens,
-                            ssd_hydrated_chunks: 0,
+                            hypic_prefix_reused_tokens: prefill_rep.prefix_reused_tokens,
+                            hypic_stitched_tokens: prefill_rep.stitched_tokens,
+                            hypic_recomputed_tokens: prefill_rep.recomputed_tokens,
+                            ssd_hydrated_chunks: prefill_rep.ssd_hydrated_chunks,
                             mtp_enabled: dec_metrics.mtp_used,
                             mtp_acceptance_rate: mtp_acc,
-                            hot_session_hit: false,
+                            hot_session_hit: prefill_rep.hot_session_hit,
                         }),
                     }
                 }
@@ -475,19 +503,25 @@ async fn m5_chat_handler(
     let t0 = Instant::now();
     let stops_bg = stop_sequences.clone();
     let has_tools_bg = !tools.is_empty();
-    let (toks, dec_metrics) = tokio::task::spawn_blocking(move || {
-        let _guard = st.exec_lock.lock();
+    let (toks, dec_metrics, prefill_rep) = tokio::task::spawn_blocking(move || {
         if stops_bg.is_empty() {
-            return st
-                .model
-                .generate_mtp(&prompt_ids, max_tokens, sample, 512, |_| true);
+            return st.sessions.generate_session(
+                &prompt_ids,
+                max_tokens,
+                sample,
+                |_| true,
+                || false,
+            );
         }
         let mut parser = Mistral5SseParser::new(has_tools_bg);
         let mut stop_f = StopSequenceFilter::new(stops_bg);
         let mut utf8_dec = Utf8StreamDecoder::new();
         let eos_id = st.model.tokenizer.eos_id().0;
-        st.model
-            .generate_mtp(&prompt_ids, max_tokens, sample, 512, |tok| {
+        st.sessions.generate_session(
+            &prompt_ids,
+            max_tokens,
+            sample,
+            |tok| {
                 if tok == eos_id {
                     return false;
                 }
@@ -500,7 +534,9 @@ async fn m5_chat_handler(
                     }
                 }
                 true
-            })
+            },
+            || false,
+        )
     })
     .await
     .map_err(|e| ApiError(oxil_engine::EngineError::InvalidRequest(e.to_string())))?
@@ -584,190 +620,21 @@ async fn m5_chat_handler(
             prompt_tokens: dec_metrics.prompt_tokens,
             completion_tokens: tids.len(),
             total_tokens: dec_metrics.prompt_tokens + tids.len(),
-            prompt_tokens_details: PromptTokensDetails { cached_tokens: 0 },
+            prompt_tokens_details: PromptTokensDetails {
+                cached_tokens: prefill_rep.cached_tokens,
+            },
         },
         x_oxil: OxilMetricsJson {
             ttft_ms: dec_metrics.prefill_ms,
             decode_tok_s: dec_metrics.decode_tok_s(),
-            hypic_prefix_reused_tokens: 0,
-            hypic_stitched_tokens: 0,
-            hypic_recomputed_tokens: dec_metrics.prompt_tokens,
-            ssd_hydrated_chunks: 0,
+            hypic_prefix_reused_tokens: prefill_rep.prefix_reused_tokens,
+            hypic_stitched_tokens: prefill_rep.stitched_tokens,
+            hypic_recomputed_tokens: prefill_rep.recomputed_tokens,
+            ssd_hydrated_chunks: prefill_rep.ssd_hydrated_chunks,
             mtp_enabled: dec_metrics.mtp_used,
             mtp_acceptance_rate: mtp_acc,
-            hot_session_hit: false,
+            hot_session_hit: prefill_rep.hot_session_hit,
         },
     };
     Ok(Json(resp).into_response())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum M5SsePhase {
-    Start,
-    InThink,
-    Content,
-    BufferingTools,
-}
-
-type SseTextDelta = (Option<String>, Option<String>);
-
-/// Incremental `O(1)`-per-token SSE parser for `[THINK]`/`[/THINK]` and `[TOOL_CALLS]`.
-pub(crate) struct Mistral5SseParser {
-    phase: M5SsePhase,
-    has_tools: bool,
-    buf: String,
-}
-
-impl Mistral5SseParser {
-    pub(crate) const fn new(has_tools: bool) -> Self {
-        Self {
-            phase: M5SsePhase::Start,
-            has_tools,
-            buf: String::new(),
-        }
-    }
-
-    pub(crate) fn push_text(&mut self, piece: &str) -> Vec<SseTextDelta> {
-        self.buf.push_str(piece);
-        let mut out = Vec::new();
-        loop {
-            match self.phase {
-                M5SsePhase::Start => {
-                    if self.buf.starts_with("[THINK]") {
-                        self.buf.drain(.."[THINK]".len());
-                        self.phase = M5SsePhase::InThink;
-                    } else if !"[THINK]".starts_with(&self.buf) {
-                        self.phase = M5SsePhase::Content;
-                    } else {
-                        break;
-                    }
-                }
-                M5SsePhase::InThink => {
-                    if let Some(close_idx) = self.buf.find("[/THINK]") {
-                        if close_idx > 0 {
-                            out.push((None, Some(self.buf[..close_idx].to_owned())));
-                        }
-                        self.buf.drain(..close_idx + "[/THINK]".len());
-                        self.phase = M5SsePhase::Content;
-                    } else {
-                        let safe = safe_prefix_before_tag(&self.buf, "[/THINK]");
-                        if safe > 0 {
-                            let chunk = self.buf[..safe].to_owned();
-                            self.buf.drain(..safe);
-                            out.push((None, Some(chunk)));
-                        }
-                        break;
-                    }
-                }
-                M5SsePhase::Content => {
-                    if self.has_tools {
-                        if let Some(tc_idx) = self.buf.find("[TOOL_CALLS]") {
-                            if tc_idx > 0 {
-                                out.push((Some(self.buf[..tc_idx].to_owned()), None));
-                                self.buf.drain(..tc_idx);
-                            }
-                            self.phase = M5SsePhase::BufferingTools;
-                            break;
-                        }
-                        let safe = safe_prefix_before_tag(&self.buf, "[TOOL_CALLS]");
-                        if safe > 0 {
-                            let chunk = self.buf[..safe].to_owned();
-                            self.buf.drain(..safe);
-                            out.push((Some(chunk), None));
-                        }
-                    } else if !self.buf.is_empty() {
-                        out.push((Some(std::mem::take(&mut self.buf)), None));
-                    }
-                    break;
-                }
-                M5SsePhase::BufferingTools => break,
-            }
-        }
-        out
-    }
-
-    pub(crate) fn finish(mut self) -> (Vec<SseTextDelta>, Option<String>) {
-        let mut out = Vec::new();
-        match self.phase {
-            M5SsePhase::Start | M5SsePhase::Content => {
-                if !self.buf.is_empty() {
-                    out.push((Some(std::mem::take(&mut self.buf)), None));
-                }
-                (out, None)
-            }
-            M5SsePhase::InThink => {
-                if !self.buf.is_empty() {
-                    out.push((None, Some(std::mem::take(&mut self.buf))));
-                }
-                (out, None)
-            }
-            M5SsePhase::BufferingTools => (out, Some(self.buf)),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sse_parser_handles_split_utf8_emoji_think_tags_and_tool_calls() {
-        let mut dec = Utf8StreamDecoder::new();
-        let mut parser = Mistral5SseParser::new(true);
-        let raw = "[THI\
-                   NK]Check 🚀 café[/THI\
-                   NK]Done 🎉[TOOL_CA\
-                   LLS]read_file[ARGS]{\"path\":\"a.rs\"}";
-        let bytes = raw.as_bytes();
-        let mut think = String::new();
-        let mut content = String::new();
-        // Feed 1 byte at a time to stress every UTF-8 multi-byte and tag split boundary.
-        for &b in bytes {
-            let s = dec.push_bytes(&[b]);
-            for (c, r) in parser.push_text(&s) {
-                if let Some(cs) = c {
-                    content.push_str(&cs);
-                }
-                if let Some(rs) = r {
-                    think.push_str(&rs);
-                }
-            }
-        }
-        let rem = dec.finish();
-        for (c, r) in parser.push_text(&rem) {
-            if let Some(cs) = c {
-                content.push_str(&cs);
-            }
-            if let Some(rs) = r {
-                think.push_str(&rs);
-            }
-        }
-        let (flushed, raw_tc) = parser.finish();
-        for (c, r) in flushed {
-            if let Some(cs) = c {
-                content.push_str(&cs);
-            }
-            if let Some(rs) = r {
-                think.push_str(&rs);
-            }
-        }
-        assert_eq!(think, "Check 🚀 café");
-        assert_eq!(content, "Done 🎉");
-        let tools = vec![json!({"type":"function","function":{"name":"read_file"}})];
-        let (_, extra, calls) = parse_mistral5_completion(&raw_tc.unwrap_or_default(), &tools);
-        assert_eq!(extra, "");
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "read_file");
-        assert_eq!(calls[0].arguments_json, r#"{"path":"a.rs"}"#);
-    }
-
-    #[test]
-    fn sse_parser_flushes_partial_tag_prefix_at_eof() {
-        let mut parser = Mistral5SseParser::new(false);
-        let emitted = parser.push_text("[THI");
-        assert_eq!(emitted, Vec::<SseTextDelta>::new());
-        let (flushed, raw_tc) = parser.finish();
-        assert!(raw_tc.is_none());
-        assert_eq!(flushed, vec![(Some("[THI".to_owned()), None)]);
-    }
 }

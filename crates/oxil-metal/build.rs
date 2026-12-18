@@ -3,6 +3,7 @@
 fn main() {
     let watched = [
         "src/ffi.rs",
+        "src/ffi_m5.rs",
         "cpp/oxil_types.hpp",
         "cpp/oxil_context.hpp",
         "cpp/oxil_context.mm",
@@ -27,8 +28,10 @@ fn main() {
         "cpp/oxil_v018_verify.mm",
         "cpp/oxil_v019_verify.mm",
         "cpp/oxil_mistral5.hpp",
+        "cpp/oxil_mistral5_state.hpp",
         "cpp/oxil_mistral5_runtime.hpp",
         "cpp/oxil_mistral5_init.mm",
+        "cpp/oxil_mistral5_state.mm",
         "cpp/oxil_mistral5_residency.mm",
         "cpp/oxil_mistral5_ops.mm",
         "cpp/oxil_mistral5_concurrent.mm",
@@ -72,7 +75,7 @@ fn main() {
         println!("cargo:rerun-if-changed={file}");
     }
 
-    cxx_build::bridge("src/ffi.rs")
+    cxx_build::bridges(["src/ffi.rs", "src/ffi_m5.rs"])
         .file("cpp/oxil_context.mm")
         .file("cpp/oxil_encoder.mm")
         .file("cpp/oxil_arena.mm")
@@ -90,6 +93,7 @@ fn main() {
         .file("cpp/oxil_v018_verify.mm")
         .file("cpp/oxil_v019_verify.mm")
         .file("cpp/oxil_mistral5_init.mm")
+        .file("cpp/oxil_mistral5_state.mm")
         .file("cpp/oxil_mistral5_residency.mm")
         .file("cpp/oxil_mistral5_ops.mm")
         .file("cpp/oxil_mistral5_concurrent.mm")

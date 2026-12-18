@@ -10,6 +10,7 @@ mod mistral5_bench;
 mod mistral5_oracle;
 mod mistral5_oracle_math;
 mod mistral5_quant;
+mod mistral5_session_bench;
 mod oracle;
 mod qwen4_verify;
 
