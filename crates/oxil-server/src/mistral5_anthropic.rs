@@ -343,7 +343,7 @@ pub(crate) async fn m5_anthropic_messages_handler(
     let temp = req
         .temperature
         .or(state.defaults.temperature)
-        .unwrap_or(0.0);
+        .unwrap_or(1.0);
     let sample = Mistral5SampleParams {
         temperature: temp,
         top_p: req.top_p.or(state.defaults.top_p).unwrap_or(1.0),
@@ -368,6 +368,8 @@ pub(crate) async fn m5_anthropic_messages_handler(
     let cancel_bg = cancel.clone();
     let st = Arc::clone(&state);
     let stop_sequences = req.stop_sequences;
+    let is_stream = req.stream;
+    let tools_count = tools.len();
 
     tokio::spawn(async move {
         let tx_err = tx.clone();
@@ -423,6 +425,22 @@ pub(crate) async fn m5_anthropic_messages_handler(
                     let _ = driver.push_text(&tail_utf8);
                 }
                 let hit_max = !hit_eos && non_eos_tokens >= max_tokens;
+                let finish_lbl = if hit_max { "max_tokens" } else { "end_turn" };
+                st.log_request_telemetry(
+                    req_id.0,
+                    if is_stream {
+                        "anthropic_sse"
+                    } else {
+                        "anthropic_json"
+                    },
+                    &dec_metrics,
+                    &prefill_rep,
+                    non_eos_tokens,
+                    tools_count,
+                    &[],
+                    temp,
+                    finish_lbl,
+                );
                 let metrics = metrics_from_m5(&dec_metrics, &prefill_rep);
                 driver.finish(
                     hit_max,

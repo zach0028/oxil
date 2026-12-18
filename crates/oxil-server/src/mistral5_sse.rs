@@ -151,6 +151,7 @@ pub(crate) fn build_m5_openai_sse(
     max_tokens: usize,
     tools: Vec<serde_json::Value>,
     stop_sequences: Vec<String>,
+    temp: f32,
 ) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
     let cancel_bg = cancel.clone();
@@ -325,8 +326,10 @@ pub(crate) fn build_m5_openai_sse(
             let _ = send_delta(Some(tail), None, None);
         }
         let mut emitted_tool_calls = false;
+        let mut tool_names_out = Vec::new();
         if !hit_stop_seq && !pending_calls.is_empty() {
             emitted_tool_calls = true;
+            tool_names_out = pending_calls.iter().map(|tc| tc.name.clone()).collect();
             let deltas: Vec<OpenAiToolCallDelta> = pending_calls
                 .into_iter()
                 .enumerate()
@@ -357,6 +360,17 @@ pub(crate) fn build_m5_openai_sse(
         } else {
             0.0
         };
+        state.log_request_telemetry(
+            req_id,
+            "openai_sse",
+            &dec_metrics,
+            &prefill_rep,
+            non_eos_tokens,
+            tools.len(),
+            &tool_names_out,
+            temp,
+            finish,
+        );
         let fin = ChatChunkResponse {
             id: completion_id,
             object: "chat.completion.chunk",

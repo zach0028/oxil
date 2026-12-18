@@ -4,7 +4,9 @@
 //! `[TOOL_CALLS]` + live prefix-continuation) with zero coupling to the Qwen4 `libmlx` path.
 
 use std::error::Error;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
@@ -53,6 +55,8 @@ pub struct Mistral5AppState {
     pub defaults: ServerDefaults,
     /// Whether local filesystem / `file://` media paths are permitted for image inputs.
     pub allow_local_media: bool,
+    /// Optional `telemetry.jsonl` sink for `oxil stats` and `oxil status --watch`.
+    pub telemetry_path: Option<PathBuf>,
 }
 
 impl Mistral5AppState {
@@ -66,6 +70,10 @@ impl Mistral5AppState {
         allow_local_media: bool,
         max_batch_size: usize,
     ) -> Result<Self, oxil_models::ModelError> {
+        let telemetry_path = pool_cfg
+            .ssd_cache_dir
+            .as_ref()
+            .map(|d| d.join("telemetry.jsonl"));
         let model = Arc::new(model);
         let sessions = Arc::new(Mistral5SessionManager::new(Arc::clone(&model), pool_cfg)?);
         let batch = Mistral5BatchWorker::spawn(Arc::clone(&sessions), max_batch_size)?;
@@ -76,7 +84,102 @@ impl Mistral5AppState {
             batch,
             defaults,
             allow_local_media,
+            telemetry_path,
         })
+    }
+
+    /// Logs one Mistral 5 request to `server.log` and appends a `TelemetryRow`-compatible JSONL record.
+    #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+    pub(crate) fn log_request_telemetry(
+        &self,
+        req_id: u64,
+        endpoint: &str,
+        dec: &oxil_models::Mistral5DecodeStats,
+        pre: &oxil_models::M5PrefillReport,
+        completion_tokens: usize,
+        tools_in: usize,
+        tools_out: &[String],
+        temp: f32,
+        finish_reason: &str,
+    ) {
+        let mtp_acc = if dec.draft_proposed > 0 {
+            dec.draft_accepted as f64 / dec.draft_proposed as f64
+        } else {
+            0.0
+        };
+        let al = dec.avg_accept_len();
+        let dec_ts = dec.decode_tok_s();
+        let mode = pre.cache_mode.as_str();
+        let phys_gb = current_phys_footprint().as_bytes() as f64 / 1e9;
+        let tools_label = if tools_out.is_empty() {
+            "-".to_owned()
+        } else {
+            tools_out.join(",")
+        };
+        info!(
+            id = req_id,
+            endpoint,
+            mode,
+            prompt = dec.prompt_tokens,
+            cached = pre.cached_tokens,
+            recomp = pre.recomputed_tokens,
+            stitch = pre.stitched_tokens,
+            hot = pre.hot_session_hit,
+            ssd_r = pre.ssd_hydrated_chunks,
+            ssd_w = pre.ssd_recorded_chunks,
+            pre_ms = format!("{:.1}", dec.prefill_ms),
+            comp = completion_tokens,
+            dec_ts = format!("{dec_ts:.2}"),
+            mtp_acc = format!("{mtp_acc:.3}"),
+            al = format!("{al:.2}"),
+            tools_in,
+            tools_out = %tools_label,
+            temp = format!("{temp:.2}"),
+            finish = finish_reason,
+            phys_gb = format!("{phys_gb:.2}"),
+            "mistral5 request telemetry"
+        );
+        if let Some(ref path) = self.telemetry_path {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u64, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            let row = json!({
+                "ts_unix_ms": ts_ms,
+                "id": req_id,
+                "endpoint": endpoint,
+                "architecture": "mistral5_nemochonk",
+                "cache_mode": mode,
+                "hot_hit": pre.hot_session_hit,
+                "prompt_tokens": dec.prompt_tokens,
+                "cached_tokens": pre.cached_tokens,
+                "prefix_reused_tokens": pre.prefix_reused_tokens,
+                "stitched_tokens": pre.stitched_tokens,
+                "recomputed_tokens": pre.recomputed_tokens,
+                "ssd_hydrated_chunks": pre.ssd_hydrated_chunks,
+                "ssd_recorded_chunks": pre.ssd_recorded_chunks,
+                "ttft_ms": dec.prefill_ms,
+                "prefill_ms": dec.prefill_ms,
+                "decode_ms": dec.decode_ms,
+                "completion_tokens": completion_tokens,
+                "decode_tok_s": dec_ts,
+                "mtp_enabled": dec.mtp_used,
+                "mtp_acceptance_rate": mtp_acc,
+                "spec_al": al,
+                "tools_in": tools_in,
+                "tool_calls_out": tools_out,
+                "temp": temp,
+                "gpu_active_gb_after": phys_gb,
+                "finish_reason": finish_reason,
+            });
+            if let Ok(line) = serde_json::to_string(&row)
+                && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        }
     }
 }
 
@@ -400,7 +503,7 @@ async fn m5_chat_handler(
     let temp = req
         .temperature
         .or(state.defaults.temperature)
-        .unwrap_or(0.0);
+        .unwrap_or(1.0);
     let sample = Mistral5SampleParams {
         temperature: temp,
         top_p: req.top_p.or(state.defaults.top_p).unwrap_or(1.0),
@@ -439,6 +542,7 @@ async fn m5_chat_handler(
             max_tokens,
             tools,
             stop_sequences,
+            temp,
         ));
     }
 
@@ -558,6 +662,21 @@ async fn m5_chat_handler(
     } else {
         0.0
     };
+    let tool_names: Vec<String> = tool_calls_out
+        .iter()
+        .map(|tc| tc.function.name.clone())
+        .collect();
+    state.log_request_telemetry(
+        req_id.0,
+        "openai_json",
+        &dec_metrics,
+        &prefill_rep,
+        tids.len(),
+        tools.len(),
+        &tool_names,
+        temp,
+        finish_reason,
+    );
     let resp = ChatCompletionResponse {
         id: completion_id,
         object: "chat.completion",

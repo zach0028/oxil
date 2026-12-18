@@ -132,6 +132,24 @@ pub fn setup_opencode(ep: &ServerEndpoint) -> Result<(), String> {
         input_modalities.push(json!("image"));
     }
 
+    let is_m5 = {
+        let lower = ep.model_id.to_ascii_lowercase();
+        lower.contains("nemochonk") || lower.contains("mistral5")
+    };
+    let variants = if is_m5 {
+        json!({
+            "low":   { "reasoningEffort": "low",   "reasoning_effort": "low",   "enable_thinking": true, "temperature": 1.0, "top_p": 1.0 },
+            "high":  { "reasoningEffort": "high",  "reasoning_effort": "high",  "enable_thinking": true, "temperature": 1.0, "top_p": 1.0 },
+            "xhigh": { "reasoningEffort": "xhigh", "reasoning_effort": "xhigh", "enable_thinking": true, "temperature": 1.0, "top_p": 1.0 }
+        })
+    } else {
+        json!({
+            "off":   { "reasoningEffort": "none",  "reasoning_effort": "off",   "enable_thinking": false, "temperature": 0.7, "top_p": 0.8,  "top_k": 20 },
+            "low":   { "reasoningEffort": "low",   "reasoning_effort": "low",   "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
+            "high":  { "reasoningEffort": "high",  "reasoning_effort": "high",  "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
+            "xhigh": { "reasoningEffort": "xhigh", "reasoning_effort": "xhigh", "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 }
+        })
+    };
     let model_entry = json!({
         "name": format!("{} (oxil)", ep.model_id),
         "tool_call": true,
@@ -139,12 +157,7 @@ pub fn setup_opencode(ep: &ServerEndpoint) -> Result<(), String> {
         "attachment": ep.vision_loaded,
         "modalities": { "input": input_modalities, "output": ["text"] },
         "limit": { "context": ep.context_length, "output": 65536 },
-        "variants": {
-            "off":   { "reasoningEffort": "none",  "reasoning_effort": "off",   "enable_thinking": false, "temperature": 0.7, "top_p": 0.8,  "top_k": 20 },
-            "low":   { "reasoningEffort": "low",   "reasoning_effort": "low",   "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
-            "high":  { "reasoningEffort": "high",  "reasoning_effort": "high",  "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 },
-            "xhigh": { "reasoningEffort": "xhigh", "reasoning_effort": "xhigh", "enable_thinking": true,  "temperature": 1.0, "top_p": 0.95, "top_k": 20 }
-        }
+        "variants": variants
     });
 
     let mut models = Map::new();
