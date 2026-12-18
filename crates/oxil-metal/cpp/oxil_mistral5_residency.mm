@@ -40,6 +40,7 @@ inline float bf16_to_f32_cpu(std::uint16_t h) {
 }
 
 inline std::uint8_t f32_to_fp8_e4m3_cpu(float v) {
+  if (!std::isfinite(v)) return 0u;
   if (v > 448.0f) v = 448.0f;
   if (v < -448.0f) v = -448.0f;
   std::uint32_t bits = 0u;
@@ -59,7 +60,7 @@ inline std::uint8_t f32_to_fp8_e4m3_cpu(float v) {
   const std::uint32_t lsb = (frac >> 20u) & 1u;
   std::uint32_t m = (frac + 0x7FFFFu + lsb) >> 20u;
   if (m >= 8u) { m = 0u; exp += 1; }
-  if (exp >= 15 && m >= 7u) { exp = 15; m = 6u; }
+  if (exp > 15 || (exp == 15 && m >= 7u)) { exp = 15; m = 6u; }
   if (exp <= 0) return sign;
   return static_cast<std::uint8_t>(sign | (static_cast<std::uint32_t>(exp) << 3u) | (m & 7u));
 }
@@ -232,6 +233,9 @@ M5GpuLinear m5_resolve_linear(
     return out;
   }
   if (d.format == 2u && quantize_bf16_to_fp8 && (d.in_dim % 32u) == 0u) {
+    if (d.s_shard >= eng.shards.size()) {
+      throw std::runtime_error("oxil-metal m5: linear scale shard out of range");
+    }
     const std::size_t n_blk = K / 32u;
     const auto* w_bf16 = reinterpret_cast<const std::uint16_t*>(
         static_cast<const std::uint8_t*>(eng.shards[d.w_shard].mmap_ptr) + d.w_offset);
@@ -334,6 +338,10 @@ M5BufRef m5_build_router_bias_f32(
     std::vector<id<MTLBuffer>>& used_bufs) {
   if (r.dtype == 2u) {
     return m5_resolve_buf_ref(eng, dev, r, num_experts * sizeof(float), used_bufs);
+  }
+  if (r.shard_idx >= eng.shards.size() ||
+      r.byte_offset + std::size_t(num_experts) * 2u > eng.shards[r.shard_idx].mmap_len) {
+    throw std::runtime_error("oxil-metal m5: router bias tensor out of range");
   }
   std::vector<float> tmp(num_experts);
   const auto* src = reinterpret_cast<const std::uint16_t*>(
@@ -588,6 +596,7 @@ void Mistral5EngineImpl::sync_residency_and_attach_mtp(OxilCommandStream& s) {
   if (@available(macOS 15.0, *)) {
     if (!OxilContext::instance().caps().has_residency_set) return;
     if (engine_res_dirty || !mtp_res_set) {
+      engine_res_dirty = true;
       sync_residency_and_attach_stage(s, stages.size());
     }
     if (mtp_res_set) s.use_residency_set(mtp_res_set);

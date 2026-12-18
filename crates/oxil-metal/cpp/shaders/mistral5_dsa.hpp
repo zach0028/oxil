@@ -35,6 +35,7 @@ struct M5DsaParams {
 
 // Encode FP32 value to exact OCP FP8 E4M3fn byte (RTNE, clamped to [-448, 448]).
 inline uint8_t m5_f32_to_fp8_e4m3(float v) {
+  if (!metal::isfinite(v)) return 0u;
   v = metal::clamp(v, -448.0f, 448.0f);
   const uint bits = as_type<uint>(v);
   const uint sign = (bits >> 24u) & 0x80u;
@@ -52,15 +53,15 @@ inline uint8_t m5_f32_to_fp8_e4m3(float v) {
   const uint lsb = (frac >> 20u) & 1u;
   uint m = (frac + 0x7FFFFu + lsb) >> 20u;
   if (m >= 8u) { m = 0u; exp += 1; }
-  if (exp >= 15 && m >= 7u) { exp = 15; m = 6u; }
+  if (exp > 15 || (exp == 15 && m >= 7u)) { exp = 15; m = 6u; }
   if (exp <= 0) return uint8_t(sign);
   return uint8_t(sign | (uint(exp) << 3u) | (m & 7u));
 }
 
 inline float m5_ue8m0_ceil_scale(float amax, float floor_val) {
-  const float a = metal::max(amax, floor_val);
-  const float sc = a * (1.0f / 448.0f);
-  const uint bits = (as_type<uint>(sc) + 0x7FFFFFu) & 0x7F800000u;
+  const float a = metal::isfinite(amax) ? metal::max(amax, floor_val) : floor_val;
+  const float sc = metal::min(a * (1.0f / 448.0f), as_type<float>(0x7F000000u));
+  const uint bits = metal::min((as_type<uint>(sc) + 0x7FFFFFu) & 0x7F800000u, 0x7F000000u);
   return as_type<float>(bits);
 }
 
@@ -85,12 +86,13 @@ kernel void oxil_m5_layernorm(
 
   float sum = 0.0f;
   for (uint d = tid; d < D; d += 256u) sum += m5_bf16_ld(xr[d]);
-  threadgroup float sh[8];
+  threadgroup float sh_sum[8];
+  threadgroup float sh_var[8];
   sum = simd_sum(sum);
-  if (lane == 0u) sh[sg] = sum;
+  if (lane == 0u) sh_sum[sg] = sum;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float mean = 0.0f;
-  for (uint i = 0u; i < 8u; ++i) mean += sh[i];
+  for (uint i = 0u; i < 8u; ++i) mean += sh_sum[i];
   mean /= float(D);
 
   float var = 0.0f;
@@ -99,10 +101,10 @@ kernel void oxil_m5_layernorm(
     var += diff * diff;
   }
   var = simd_sum(var);
-  if (lane == 0u) sh[sg] = var;
+  if (lane == 0u) sh_var[sg] = var;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float tot_var = 0.0f;
-  for (uint i = 0u; i < 8u; ++i) tot_var += sh[i];
+  for (uint i = 0u; i < 8u; ++i) tot_var += sh_var[i];
   const float inv = metal::rsqrt(tot_var / float(D) + eps);
   for (uint d = tid; d < D; d += 256u) {
     const float y = (m5_bf16_ld(xr[d]) - mean) * inv * m5_bf16_ld(weight[d]) + m5_bf16_ld(bias[d]);
@@ -128,23 +130,25 @@ kernel void oxil_m5_dsa_idx_k_write(
   const uint t = tgp;
   if (t >= p.T) return;
   const float x = m5_bf16_ld(k_raw[size_t(t) * 128u + size_t(tid)]);
-  threadgroup float sh[4];
+  threadgroup float sh_sum[4];
+  threadgroup float sh_var[4];
+  threadgroup float sh_am[4];
   float s = simd_sum(x);
-  if (lane == 0u) sh[sg] = s;
+  if (lane == 0u) sh_sum[sg] = s;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float mean = (sh[0] + sh[1] + sh[2] + sh[3]) * (1.0f / 128.0f);
+  const float mean = (sh_sum[0] + sh_sum[1] + sh_sum[2] + sh_sum[3]) * (1.0f / 128.0f);
 
   const float diff = x - mean;
   float v = simd_sum(diff * diff);
-  if (lane == 0u) sh[sg] = v;
+  if (lane == 0u) sh_var[sg] = v;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float inv = metal::rsqrt((sh[0] + sh[1] + sh[2] + sh[3]) * (1.0f / 128.0f) + p.ln_eps);
+  const float inv = metal::rsqrt((sh_var[0] + sh_var[1] + sh_var[2] + sh_var[3]) * (1.0f / 128.0f) + p.ln_eps);
   const float normed = m5_bf16_round(diff * inv * m5_bf16_ld(k_ln_w[tid]) + m5_bf16_ld(k_ln_b[tid]));
 
   float am = simd_max(fabs(normed));
-  if (lane == 0u) sh[sg] = am;
+  if (lane == 0u) sh_am[sg] = am;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float amax = metal::max(metal::max(sh[0], sh[1]), metal::max(sh[2], sh[3]));
+  const float amax = metal::max(metal::max(sh_am[0], sh_am[1]), metal::max(sh_am[2], sh_am[3]));
   const float scale = m5_ue8m0_ceil_scale(amax, 1e-10f);
   const float inv_sc = (scale == 0.0f) ? 0.0f : (1.0f / scale);
 

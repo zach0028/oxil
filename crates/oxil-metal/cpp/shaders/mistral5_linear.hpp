@@ -289,7 +289,8 @@ kernel void oxil_m5_fp8_gemv_t4(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup ushort Xs[4][1024];
+  // Pad each 32-element (64B) block to 36 ushorts (72B = 18 banks) to eliminate 16-way SRAM bank conflicts.
+  threadgroup ushort Xs[4][1152];
   const uint r0 = (tgp * 8u + sg) * 2u;
   const uint r1 = r0 + 1u;
   const bool ok0 = (r0 < p.N);
@@ -310,16 +311,17 @@ kernel void oxil_m5_fp8_gemv_t4(
     const uint chunk_v4 = chunk >> 2u;
     if (tid < chunk_v4) {
       const uint c = tid << 2u;
-      *reinterpret_cast<threadgroup ushort4*>(&Xs[0][c]) =
+      const uint sidx = (tid >> 3u) * 36u + ((tid & 7u) << 2u);
+      *reinterpret_cast<threadgroup ushort4*>(&Xs[0][sidx]) =
           *reinterpret_cast<const device ushort4*>(x + size_t(k0 + c));
-      *reinterpret_cast<threadgroup ushort4*>(&Xs[1][c]) =
+      *reinterpret_cast<threadgroup ushort4*>(&Xs[1][sidx]) =
           *reinterpret_cast<const device ushort4*>(x + size_t(p.K) + size_t(k0 + c));
       if (p.T > 2u) {
-        *reinterpret_cast<threadgroup ushort4*>(&Xs[2][c]) =
+        *reinterpret_cast<threadgroup ushort4*>(&Xs[2][sidx]) =
             *reinterpret_cast<const device ushort4*>(x + size_t(2u * p.K) + size_t(k0 + c));
       }
       if (p.T > 3u) {
-        *reinterpret_cast<threadgroup ushort4*>(&Xs[3][c]) =
+        *reinterpret_cast<threadgroup ushort4*>(&Xs[3][sidx]) =
             *reinterpret_cast<const device ushort4*>(x + size_t(3u * p.K) + size_t(k0 + c));
       }
     }
@@ -331,10 +333,11 @@ kernel void oxil_m5_fp8_gemv_t4(
       const float scb = m5_ue8m0(srb[blk]);
       const device uchar4* wba = reinterpret_cast<const device uchar4*>(wra + (blk << 5u));
       const device uchar4* wbb = reinterpret_cast<const device uchar4*>(wrb + (blk << 5u));
-      const threadgroup ushort4* x0 = reinterpret_cast<const threadgroup ushort4*>(&Xs[0][lane << 5u]);
-      const threadgroup ushort4* x1 = reinterpret_cast<const threadgroup ushort4*>(&Xs[1][lane << 5u]);
-      const threadgroup ushort4* x2 = reinterpret_cast<const threadgroup ushort4*>(&Xs[2][lane << 5u]);
-      const threadgroup ushort4* x3 = reinterpret_cast<const threadgroup ushort4*>(&Xs[3][lane << 5u]);
+      const uint lane_off = lane * 36u;
+      const threadgroup ushort4* x0 = reinterpret_cast<const threadgroup ushort4*>(&Xs[0][lane_off]);
+      const threadgroup ushort4* x1 = reinterpret_cast<const threadgroup ushort4*>(&Xs[1][lane_off]);
+      const threadgroup ushort4* x2 = reinterpret_cast<const threadgroup ushort4*>(&Xs[2][lane_off]);
+      const threadgroup ushort4* x3 = reinterpret_cast<const threadgroup ushort4*>(&Xs[3][lane_off]);
       if (p.T == 4u) {
         float sa0 = 0.0f, sa1 = 0.0f, sa2 = 0.0f, sa3 = 0.0f;
         float sb0 = 0.0f, sb1 = 0.0f, sb2 = 0.0f, sb3 = 0.0f;

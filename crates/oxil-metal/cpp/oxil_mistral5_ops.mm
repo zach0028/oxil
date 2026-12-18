@@ -82,8 +82,12 @@ M5ScratchLayout compute_scratch_layout(const Mistral5EngineImpl& e, std::uint32_
   cur = align256(L.final_h + std::size_t(T) * D * 2u);
 
   const std::size_t sk = (T >= 16u) ? 1u : 16u;
-  L.ws0 = alloc(std::max<std::size_t>(std::size_t(T) * H * 128u * 2u, std::size_t(T) * 4096u * 2u));
-  L.ws1 = alloc(std::max<std::size_t>(std::size_t(T) * H * HH * 128u * 2u, std::size_t(T) * e.hidden_dim * 2u));
+  const std::size_t dsa_q_dim = std::size_t(e.n_heads) * e.head_dim;
+  const std::size_t moe_lat_all = std::size_t(e.moe_top_k) * e.moe_latent_dim;
+  L.ws0 = alloc(std::max<std::size_t>(std::size_t(T) * H * 128u * 2u, std::size_t(T) * dsa_q_dim * 2u));
+  L.ws1 = alloc(std::max<std::size_t>(
+      std::max<std::size_t>(std::size_t(T) * H * HH * 128u * 2u, std::size_t(T) * e.hidden_dim * 2u),
+      std::size_t(T) * moe_lat_all * 2u));
   L.ws2 = alloc(std::max<std::size_t>(std::size_t(T) * H * HH * 64u * 2u, std::size_t(T) * e.moe_top_k * e.moe_inter_dim * 2u));
   L.ws3 = alloc(std::max<std::size_t>(std::size_t(T) * H * 64u * 2u, std::size_t(T) * D * 2u));
   L.ws4 = alloc(std::max<std::size_t>(std::size_t(T) * H * 2u, std::size_t(T) * 2u * D * 2u));

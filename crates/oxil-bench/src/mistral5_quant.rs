@@ -61,6 +61,9 @@ fn f32_to_ue8m0(s: f32) -> u8 {
 #[inline]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn f32_to_fp8_e4m3(mut v: f32) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
     v = v.clamp(-448.0, 448.0);
     let bits = v.to_bits();
     let sign = ((bits >> 24) & 0x80) as u8;
@@ -81,7 +84,7 @@ fn f32_to_fp8_e4m3(mut v: f32) -> u8 {
         m = 0;
         exp += 1;
     }
-    if exp >= 15 && m >= 7 {
+    if exp > 15 || (exp == 15 && m >= 7) {
         exp = 15;
         m = 6;
     }

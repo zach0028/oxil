@@ -18,8 +18,8 @@ use axum::{Json, Router};
 use oxil_backend::TokenId;
 use oxil_engine::current_phys_footprint;
 use oxil_models::{
-    Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams, encode_mistral5_chat,
-    parse_mistral5_completion,
+    Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams, Utf8StreamDecoder,
+    encode_mistral5_chat, parse_mistral5_completion,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -32,8 +32,8 @@ use crate::openai::convert_messages;
 use crate::routes::{ApiError, ServerDefaults};
 use crate::schema::{
     AssistantMessageOut, ChatChoice, ChatChunkChoice, ChatChunkResponse, ChatCompletionRequest,
-    ChatCompletionResponse, ChatDelta, OpenAiFunctionCallOut, OpenAiToolCallOut, OpenAiUsage,
-    PromptTokensDetails,
+    ChatCompletionResponse, ChatDelta, OpenAiFunctionCallOut, OpenAiToolCallDelta,
+    OpenAiToolCallOut, OpenAiUsage, PromptTokensDetails,
 };
 use crate::sse::{CancelOnDropSseStream, OxilMetricsJson, next_request_id, unix_timestamp_secs};
 
@@ -205,12 +205,15 @@ async fn m5_chat_handler(
         let st = Arc::clone(&state);
         let cid = completion_id.clone();
         let mname = model_name.clone();
+        let tools_bg = tools.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = st.exec_lock.lock();
-            let mut emitted_think = 0usize;
-            let mut emitted_content = 0usize;
-            let mut acc_ids: Vec<TokenId> = Vec::new();
-            let send_delta = |content: Option<String>, reasoning: Option<String>| -> bool {
+            let mut stream_state = Mistral5SseParser::new(!tools_bg.is_empty());
+            let mut utf8_dec = Utf8StreamDecoder::new();
+            let send_delta = |content: Option<String>,
+                              reasoning: Option<String>,
+                              tool_calls: Option<Vec<OpenAiToolCallDelta>>|
+             -> bool {
                 let chunk = ChatChunkResponse {
                     id: cid.clone(),
                     object: "chat.completion.chunk",
@@ -222,7 +225,7 @@ async fn m5_chat_handler(
                             role: None,
                             content,
                             reasoning_content: reasoning,
-                            tool_calls: None,
+                            tool_calls,
                         },
                         finish_reason: None,
                     }],
@@ -235,61 +238,64 @@ async fn m5_chat_handler(
                 }
             };
             let eos = st.model.tokenizer.eos_id().0;
+            let mut non_eos_tokens = 0usize;
             let res = st
                 .model
                 .generate_mtp(&prompt_ids, max_tokens, sample, 512, |tok| {
                     if cancel_bg.is_cancelled() || tok == eos {
                         return false;
                     }
-                    acc_ids.push(TokenId(tok));
-                    let full = st.model.tokenizer.decode(&acc_ids, false);
-                    if let Some(after_open) = full.strip_prefix("[THINK]") {
-                        if let Some(close_idx) = after_open.find("[/THINK]") {
-                            let rsn_full = &after_open[..close_idx];
-                            if rsn_full.len() > emitted_think
-                                && rsn_full.is_char_boundary(emitted_think)
-                            {
-                                let d = rsn_full[emitted_think..].to_owned();
-                                emitted_think = rsn_full.len();
-                                if !send_delta(None, Some(d)) {
-                                    return false;
-                                }
-                            }
-                            let cnt_full = &after_open[close_idx + 8..];
-                            if cnt_full.len() > emitted_content
-                                && cnt_full.is_char_boundary(emitted_content)
-                            {
-                                let d = cnt_full[emitted_content..].to_owned();
-                                emitted_content = cnt_full.len();
-                                if !send_delta(Some(d), None) {
-                                    return false;
-                                }
-                            }
-                        } else {
-                            let safe = safe_prefix_before_tag(after_open, "[/THINK]");
-                            if safe > emitted_think && after_open.is_char_boundary(emitted_think) {
-                                let d = after_open[emitted_think..safe].to_owned();
-                                emitted_think = safe;
-                                if !send_delta(None, Some(d)) {
-                                    return false;
-                                }
-                            }
-                        }
-                    } else if (full.len() >= 7 || !"[THINK]".starts_with(&full))
-                        && full.len() > emitted_content
-                        && full.is_char_boundary(emitted_content)
-                    {
-                        let d = full[emitted_content..].to_owned();
-                        emitted_content = full.len();
-                        if !send_delta(Some(d), None) {
+                    non_eos_tokens += 1;
+                    let piece = utf8_dec.push_bytes(st.model.tokenizer.token_bytes(TokenId(tok)));
+                    if piece.is_empty() {
+                        return true;
+                    }
+                    for (c, r) in stream_state.push_text(&piece) {
+                        if !send_delta(c, r, None) {
                             return false;
                         }
                     }
                     true
                 });
+            let tail_utf8 = utf8_dec.finish();
+            if !tail_utf8.is_empty() {
+                for (c, r) in stream_state.push_text(&tail_utf8) {
+                    let _ = send_delta(c, r, None);
+                }
+            }
+            let (flushed, buffered_tools_raw) = stream_state.finish();
+            for (c, r) in flushed {
+                let _ = send_delta(c, r, None);
+            }
+            let mut emitted_tool_calls = false;
+            if let Some(raw_tc) = buffered_tools_raw {
+                let (_r, extra_text, parsed_calls) = parse_mistral5_completion(&raw_tc, &tools_bg);
+                if !extra_text.is_empty() {
+                    let _ = send_delta(Some(extra_text), None, None);
+                }
+                if !parsed_calls.is_empty() {
+                    emitted_tool_calls = true;
+                    let deltas: Vec<OpenAiToolCallDelta> = parsed_calls
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, tc)| OpenAiToolCallDelta {
+                            index,
+                            id: tc.id,
+                            kind: "function",
+                            function: OpenAiFunctionCallOut {
+                                name: tc.name,
+                                arguments: tc.arguments_json,
+                            },
+                        })
+                        .collect();
+                    let _ = send_delta(None, None, Some(deltas));
+                }
+            }
             let fin = match res {
                 Ok((_, dec_metrics)) => {
-                    let finish = if dec_metrics.completion_tokens >= max_tokens {
+                    let finish = if emitted_tool_calls {
+                        "tool_calls"
+                    } else if non_eos_tokens >= max_tokens {
                         "length"
                     } else {
                         "stop"
@@ -317,8 +323,8 @@ async fn m5_chat_handler(
                         }],
                         usage: Some(OpenAiUsage {
                             prompt_tokens: dec_metrics.prompt_tokens,
-                            completion_tokens: dec_metrics.completion_tokens,
-                            total_tokens: dec_metrics.prompt_tokens + dec_metrics.completion_tokens,
+                            completion_tokens: non_eos_tokens,
+                            total_tokens: dec_metrics.prompt_tokens + non_eos_tokens,
                             prompt_tokens_details: PromptTokensDetails { cached_tokens: 0 },
                         }),
                         x_oxil: Some(OxilMetricsJson {
@@ -334,24 +340,19 @@ async fn m5_chat_handler(
                         }),
                     }
                 }
-                Err(_) => ChatChunkResponse {
-                    id: cid,
-                    object: "chat.completion.chunk",
-                    created,
-                    model: mname,
-                    choices: vec![ChatChunkChoice {
-                        index: 0,
-                        delta: ChatDelta {
-                            role: None,
-                            content: None,
-                            reasoning_content: None,
-                            tool_calls: None,
-                        },
-                        finish_reason: Some("stop"),
-                    }],
-                    usage: None,
-                    x_oxil: None,
-                },
+                Err(err) => {
+                    let err_payload = json!({
+                        "error": {
+                            "message": err.to_string(),
+                            "type": "server_error"
+                        }
+                    });
+                    if let Ok(line) = serde_json::to_string(&err_payload) {
+                        let _ = tx.send(Ok(Event::default().data(line)));
+                    }
+                    let _ = tx.send(Ok(Event::default().data("[DONE]")));
+                    return;
+                }
             };
             if let Ok(line) = serde_json::to_string(&fin) {
                 let _ = tx.send(Ok(Event::default().data(line)));
@@ -395,9 +396,10 @@ async fn m5_chat_handler(
             },
         })
         .collect();
+    let hit_eos = toks.last().copied() == Some(eos);
     let finish_reason = if !tool_calls_out.is_empty() {
         "tool_calls"
-    } else if dec_metrics.completion_tokens >= max_tokens {
+    } else if !hit_eos && tids.len() >= max_tokens {
         "length"
     } else {
         "stop"
@@ -431,8 +433,8 @@ async fn m5_chat_handler(
         }],
         usage: OpenAiUsage {
             prompt_tokens: dec_metrics.prompt_tokens,
-            completion_tokens: dec_metrics.completion_tokens,
-            total_tokens: dec_metrics.prompt_tokens + dec_metrics.completion_tokens,
+            completion_tokens: tids.len(),
+            total_tokens: dec_metrics.prompt_tokens + tids.len(),
             prompt_tokens_details: PromptTokensDetails { cached_tokens: 0 },
         },
         x_oxil: OxilMetricsJson {
@@ -448,4 +450,175 @@ async fn m5_chat_handler(
         },
     };
     Ok(Json(resp).into_response())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum M5SsePhase {
+    Start,
+    InThink,
+    Content,
+    BufferingTools,
+}
+
+type SseTextDelta = (Option<String>, Option<String>);
+
+/// Incremental `O(1)`-per-token SSE parser for `[THINK]`/`[/THINK]` and `[TOOL_CALLS]`.
+struct Mistral5SseParser {
+    phase: M5SsePhase,
+    has_tools: bool,
+    buf: String,
+}
+
+impl Mistral5SseParser {
+    const fn new(has_tools: bool) -> Self {
+        Self {
+            phase: M5SsePhase::Start,
+            has_tools,
+            buf: String::new(),
+        }
+    }
+
+    fn push_text(&mut self, piece: &str) -> Vec<SseTextDelta> {
+        self.buf.push_str(piece);
+        let mut out = Vec::new();
+        loop {
+            match self.phase {
+                M5SsePhase::Start => {
+                    if self.buf.starts_with("[THINK]") {
+                        self.buf.drain(.."[THINK]".len());
+                        self.phase = M5SsePhase::InThink;
+                    } else if !"[THINK]".starts_with(&self.buf) {
+                        self.phase = M5SsePhase::Content;
+                    } else {
+                        break;
+                    }
+                }
+                M5SsePhase::InThink => {
+                    if let Some(close_idx) = self.buf.find("[/THINK]") {
+                        if close_idx > 0 {
+                            out.push((None, Some(self.buf[..close_idx].to_owned())));
+                        }
+                        self.buf.drain(..close_idx + "[/THINK]".len());
+                        self.phase = M5SsePhase::Content;
+                    } else {
+                        let safe = safe_prefix_before_tag(&self.buf, "[/THINK]");
+                        if safe > 0 {
+                            let chunk = self.buf[..safe].to_owned();
+                            self.buf.drain(..safe);
+                            out.push((None, Some(chunk)));
+                        }
+                        break;
+                    }
+                }
+                M5SsePhase::Content => {
+                    if self.has_tools {
+                        if let Some(tc_idx) = self.buf.find("[TOOL_CALLS]") {
+                            if tc_idx > 0 {
+                                out.push((Some(self.buf[..tc_idx].to_owned()), None));
+                                self.buf.drain(..tc_idx);
+                            }
+                            self.phase = M5SsePhase::BufferingTools;
+                            break;
+                        }
+                        let safe = safe_prefix_before_tag(&self.buf, "[TOOL_CALLS]");
+                        if safe > 0 {
+                            let chunk = self.buf[..safe].to_owned();
+                            self.buf.drain(..safe);
+                            out.push((Some(chunk), None));
+                        }
+                    } else if !self.buf.is_empty() {
+                        out.push((Some(std::mem::take(&mut self.buf)), None));
+                    }
+                    break;
+                }
+                M5SsePhase::BufferingTools => break,
+            }
+        }
+        out
+    }
+
+    fn finish(mut self) -> (Vec<SseTextDelta>, Option<String>) {
+        let mut out = Vec::new();
+        match self.phase {
+            M5SsePhase::Start | M5SsePhase::Content => {
+                if !self.buf.is_empty() {
+                    out.push((Some(std::mem::take(&mut self.buf)), None));
+                }
+                (out, None)
+            }
+            M5SsePhase::InThink => {
+                if !self.buf.is_empty() {
+                    out.push((None, Some(std::mem::take(&mut self.buf))));
+                }
+                (out, None)
+            }
+            M5SsePhase::BufferingTools => (out, Some(self.buf)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_parser_handles_split_utf8_emoji_think_tags_and_tool_calls() {
+        let mut dec = Utf8StreamDecoder::new();
+        let mut parser = Mistral5SseParser::new(true);
+        let raw = "[THI\
+                   NK]Check 🚀 café[/THI\
+                   NK]Done 🎉[TOOL_CA\
+                   LLS]read_file[ARGS]{\"path\":\"a.rs\"}";
+        let bytes = raw.as_bytes();
+        let mut think = String::new();
+        let mut content = String::new();
+        // Feed 1 byte at a time to stress every UTF-8 multi-byte and tag split boundary.
+        for &b in bytes {
+            let s = dec.push_bytes(&[b]);
+            for (c, r) in parser.push_text(&s) {
+                if let Some(cs) = c {
+                    content.push_str(&cs);
+                }
+                if let Some(rs) = r {
+                    think.push_str(&rs);
+                }
+            }
+        }
+        let rem = dec.finish();
+        for (c, r) in parser.push_text(&rem) {
+            if let Some(cs) = c {
+                content.push_str(&cs);
+            }
+            if let Some(rs) = r {
+                think.push_str(&rs);
+            }
+        }
+        let (flushed, raw_tc) = parser.finish();
+        for (c, r) in flushed {
+            if let Some(cs) = c {
+                content.push_str(&cs);
+            }
+            if let Some(rs) = r {
+                think.push_str(&rs);
+            }
+        }
+        assert_eq!(think, "Check 🚀 café");
+        assert_eq!(content, "Done 🎉");
+        let tools = vec![json!({"type":"function","function":{"name":"read_file"}})];
+        let (_, extra, calls) = parse_mistral5_completion(&raw_tc.unwrap_or_default(), &tools);
+        assert_eq!(extra, "");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments_json, r#"{"path":"a.rs"}"#);
+    }
+
+    #[test]
+    fn sse_parser_flushes_partial_tag_prefix_at_eof() {
+        let mut parser = Mistral5SseParser::new(false);
+        let emitted = parser.push_text("[THI");
+        assert_eq!(emitted, Vec::<SseTextDelta>::new());
+        let (flushed, raw_tc) = parser.finish();
+        assert!(raw_tc.is_none());
+        assert_eq!(flushed, vec![(Some("[THI".to_owned()), None)]);
+    }
 }

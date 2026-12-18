@@ -50,6 +50,11 @@ Mistral5EngineImpl::~Mistral5EngineImpl() {
     }
 #endif
     stages.clear();
+    blocks.clear();
+    mtp = M5GpuMtp{};
+    lm_head = M5GpuLinear{};
+    wide_readout_logit = M5BufRef{};
+    final_norm = M5BufRef{};
     mtp_weight_bufs.clear();
     gdp_states.clear();
     dsa_caches.clear();
@@ -74,6 +79,24 @@ Mistral5EngineImpl::~Mistral5EngineImpl() {
 void Mistral5EngineImpl::ensure_kv_capacity(std::uint32_t needed_pos, bool include_mtp) {
   id<MTLDevice> dev = OxilContext::instance().device();
   const std::size_t row_bytes = (kv_mode == 0u) ? 528u : 288u;
+  bool any_grow = false;
+  for (const auto& c : dsa_caches) {
+    if (c.cap < needed_pos) { any_grow = true; break; }
+  }
+  if (!any_grow && include_mtp && mtp.enabled && mtp_dsa_cache.cap < needed_pos) {
+    any_grow = true;
+  }
+  if (!any_grow) return;
+#if OXIL_HAS_METAL32_SDK
+  // Drop old residency references before reallocating KV buffers so old slabs free immediately.
+  if (@available(macOS 15.0, *)) {
+    for (auto& st : stages) {
+      if (st.res_set) [st.res_set removeAllAllocations];
+    }
+    if (mtp_res_set) [mtp_res_set removeAllAllocations];
+    engine_res_dirty = true;
+  }
+#endif
   auto grow_one = [&](M5DsaLayerCache& c) {
     if (c.cap >= needed_pos) return;
     std::uint32_t new_cap = (c.cap == 0u) ? 4096u : c.cap;
@@ -95,9 +118,6 @@ void Mistral5EngineImpl::ensure_kv_capacity(std::uint32_t needed_pos, bool inclu
     c.kv_buf = n_kv;
     c.idx_k_buf = n_ik;
     c.cap = new_cap;
-#if OXIL_HAS_METAL32_SDK
-    engine_res_dirty = true;
-#endif
   };
   for (auto& c : dsa_caches) grow_one(c);
   if (include_mtp && mtp.enabled) grow_one(mtp_dsa_cache);
@@ -124,6 +144,10 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     (void)mistral5_psos();
 
     auto eng = std::make_unique<Mistral5EngineImpl>();
+    if (init.dim == 0u || init.vocab_size == 0u || init.num_residuals == 0u ||
+        init.num_residuals > 4u || init.moe_num_experts > 512u || init.moe_top_k > 16u) {
+      throw std::runtime_error("oxil-metal m5: unsupported model dimensions in init descriptor");
+    }
     eng->dim = init.dim;
     eng->hidden_dim = init.hidden_dim;
     eng->vocab_size = init.vocab_size;
@@ -175,6 +199,7 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
                                                   options:MTLResourceStorageModeShared
                                               deallocator:nil];
         if (!buf) {
+          sh.windows.clear();
           ::munmap(ptr, aligned);
           throw std::runtime_error("oxil-metal m5: window newBufferWithBytesNoCopy failed: " + path);
         }
@@ -187,8 +212,15 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     const bool q_fp8 = init.quantize_trunk_fp8;
     // ALL embedding lookups (trunk + MTP) run zero-copy on CPU directly from mmap_ptr.
     // Saves 1.61 GB of GPU residency across both trunk and MTP residency sets!
+    if (init.tok_embeddings.shard_idx >= eng->shards.size()) {
+      throw std::runtime_error("oxil-metal m5: tok_embeddings shard_idx out of range");
+    }
     eng->tok_emb_shard = init.tok_embeddings.shard_idx;
     eng->tok_emb_file_off = static_cast<std::size_t>(init.tok_embeddings.byte_offset);
+    const std::size_t emb_bytes = std::size_t(eng->vocab_size) * eng->dim * 2u;
+    if (eng->tok_emb_file_off + emb_bytes > eng->shards[eng->tok_emb_shard].mmap_len) {
+      throw std::runtime_error("oxil-metal m5: tok_embeddings range exceeds mapped shard");
+    }
     std::vector<id<MTLBuffer>> head_bufs;
     eng->wide_readout_logit = m5_resolve_buf_ref(
         *eng, dev, init.wide_readout_logit, eng->num_residuals * 2u, head_bufs);
@@ -347,12 +379,14 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
 
     eng->last_hidden_buf = [dev newBufferWithLength:std::size_t(4u) * eng->dim * 2u options:MTLResourceStorageModeShared];
     eng->saved_hidden_buf = [dev newBufferWithLength:std::size_t(eng->dim) * 2u options:MTLResourceStorageModeShared];
-    eng->mtp_work_hidden = [dev newBufferWithLength:std::size_t(eng->dim) * 2u options:MTLResourceStorageModeShared];
+    // Sized for up to 4 tokens so `commit_spec` (rem <= 4) never writes past buffer end.
+    eng->mtp_work_hidden = [dev newBufferWithLength:std::size_t(4u) * eng->dim * 2u options:MTLResourceStorageModeShared];
     std::memset(eng->saved_hidden_buf.contents, 0, eng->saved_hidden_buf.length);
     eng->tok_id_buf = [dev newBufferWithLength:512u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
     eng->logits_buf = [dev newBufferWithLength:std::size_t(4u) * eng->vocab_size * sizeof(float) options:MTLResourceStorageModeShared];
-    eng->argmax_v_buf = [dev newBufferWithLength:4u * 256u * sizeof(float) options:MTLResourceStorageModeShared];
-    eng->argmax_i_buf = [dev newBufferWithLength:4u * 256u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
+    const std::size_t argmax_blocks = (std::size_t(eng->vocab_size) + 1023u) / 1024u;
+    eng->argmax_v_buf = [dev newBufferWithLength:4u * argmax_blocks * sizeof(float) options:MTLResourceStorageModeShared];
+    eng->argmax_i_buf = [dev newBufferWithLength:4u * argmax_blocks * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
     eng->argmax_out_buf = [dev newBufferWithLength:4u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
     eng->ensure_scratch(4u, 4096u);
 

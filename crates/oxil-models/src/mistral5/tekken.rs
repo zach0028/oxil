@@ -225,9 +225,10 @@ fn next_tekken_piece(text: &str, pos: usize, t: &TekkenTables) -> usize {
         && t.is_punct_other(c1)
     {
         let mut end = c0_end + c1.len_utf8();
-        for (rel, c) in text[end..].char_indices() {
+        let run_start = end;
+        for (rel, c) in text[run_start..].char_indices() {
             if t.is_punct_other(c) {
-                end = end + rel + c.len_utf8();
+                end = run_start + rel + c.len_utf8();
             } else {
                 break;
             }
@@ -534,5 +535,12 @@ mod tests {
             out,
             vec!["Hello", "World", " ", "1", "234", "567", " café", "!"]
         );
+    }
+
+    #[test]
+    fn pretokenizer_handles_space_followed_by_multi_punct_and_utf8() {
+        let mut out = Vec::new();
+        pretokenize_tekken(" ... --- ```é ```rust", &mut out);
+        assert_eq!(out, vec![" ...", " ---", " ```", "é", " ```", "rust"]);
     }
 }

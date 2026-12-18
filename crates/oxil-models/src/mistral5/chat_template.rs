@@ -138,6 +138,12 @@ pub fn parse_mistral5_completion(
             cursor = "";
             break;
         };
+        if let Some(earlier_tc) = after_tc[..args_pos].find("[TOOL_CALLS]") {
+            let cut = tc_pos + "[TOOL_CALLS]".len() + earlier_tc;
+            text_out.push_str(&cursor[tc_pos..cut]);
+            cursor = &cursor[cut..];
+            continue;
+        }
         let raw_name = after_tc[..args_pos].trim();
         let name = raw_name
             .split("[CALL_ID]")
@@ -145,11 +151,14 @@ pub fn parse_mistral5_completion(
             .unwrap_or(raw_name)
             .trim();
         let after_args = &after_tc[args_pos + "[ARGS]".len()..];
-        let next_tc = after_args.find("[TOOL_CALLS]").unwrap_or(after_args.len());
-        let args_str = after_args[..next_tc].trim();
+        let trimmed_lead = after_args.len() - after_args.trim_start().len();
+        let json_slice = &after_args[trimmed_lead..];
         let valid_name = !name.is_empty()
             && (declared_tools.is_empty() || has_declared_tool(declared_tools, name));
-        if valid_name && let Ok(val) = serde_json::from_str::<serde_json::Value>(args_str) {
+        let mut stream =
+            serde_json::Deserializer::from_str(json_slice).into_iter::<serde_json::Value>();
+        if valid_name && let Some(Ok(val)) = stream.next() {
+            let consumed = trimmed_lead + stream.byte_offset();
             let arguments_json = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
             let call_idx = calls.len();
             calls.push(ParsedToolCall {
@@ -158,13 +167,15 @@ pub fn parse_mistral5_completion(
                 arguments: val,
                 arguments_json,
             });
+            cursor = &after_args[consumed..];
         } else {
+            let next_tc = after_args.find("[TOOL_CALLS]").unwrap_or(after_args.len());
             text_out.push_str(
                 &cursor
                     [tc_pos..tc_pos + "[TOOL_CALLS]".len() + args_pos + "[ARGS]".len() + next_tc],
             );
+            cursor = &after_args[next_tc..];
         }
-        cursor = &after_args[next_tc..];
     }
     text_out.push_str(cursor);
 
@@ -190,5 +201,23 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "get_weather");
         assert_eq!(calls[0].arguments_json, r#"{"city":"Paris"}"#);
+    }
+
+    #[test]
+    fn parses_tool_calls_with_literal_tag_in_args_prose_and_trailing_text() {
+        let raw = r#"Mentioning [TOOL_CALLS] in prose before [TOOL_CALLS]write_file[ARGS]{"body":"contains [TOOL_CALLS] literal"} trailing note."#;
+        let tools = vec![serde_json::json!({"type":"function","function":{"name":"write_file"}})];
+        let (think, text, calls) = parse_mistral5_completion(raw, &tools);
+        assert_eq!(think, None);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "write_file");
+        assert_eq!(
+            calls[0].arguments_json,
+            r#"{"body":"contains [TOOL_CALLS] literal"}"#
+        );
+        assert_eq!(
+            text,
+            "Mentioning [TOOL_CALLS] in prose before  trailing note."
+        );
     }
 }
