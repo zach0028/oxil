@@ -624,54 +624,92 @@ void verify_qsa_score_blocks_l16_and_select_stress(id<MTLDevice> dev) {
   }
 }
 
+id attach_verify_residency_m4(OxilCommandStream& stream, const OxilArena& arena) {
+#if OXIL_HAS_METAL32_SDK
+  if (!stream.using_metal4()) return nil;
+  if (@available(macOS 15.0, *)) {
+    MTLResidencySetDescriptor* desc = [[MTLResidencySetDescriptor alloc] init];
+    desc.label = @"oxil.metal.v019verify.transient";
+    desc.initialCapacity = 16;
+    NSError* err = nil;
+    id<MTLResidencySet> set = [OxilContext::instance().device()
+        newResidencySetWithDescriptor:desc error:&err];
+    if (!set) throw std::runtime_error("oxil-metal: failed to create v019 verify residency set");
+    auto add_buf = [&](id<MTLBuffer> b) {
+      if (!b) return;
+      id<MTLAllocation> alloc = (b.heap != nil)
+          ? static_cast<id<MTLAllocation>>(b.heap)
+          : static_cast<id<MTLAllocation>>(b);
+      [set addAllocation:alloc];
+    };
+    add_buf(arena.private_buf());
+    add_buf(arena.shared_buf());
+    stream.add_internal_residency(set);
+    [set commit];
+    stream.use_residency_set(set);
+    return set;
+  }
+  return nil;
+#else
+  (void)stream; (void)arena;
+  return nil;
+#endif
+}
+
 void verify_qgemm_uint4_unroll_and_dense_l16(id<MTLDevice> dev) {
   struct QCase { std::uint32_t m, n, k, gs; };
-  for (const auto& qc : std::vector<QCase>{{8u,2048u,2048u,64u},{12u,2048u,256u,32u},{16u,2048u,256u,128u},{24u,2048u,256u,64u},{32u,2048u,256u,64u},{32u,256u,64u,64u}}) {
-    OxilArena arena(dev, 8ULL << 20, 8ULL << 20);
-    OxilCommandStream stream(false, /*attach_weights=*/false);
-    SharedBump shb;
-    const std::uint64_t bx = std::uint64_t(qc.m) * qc.k * 2u, bw = std::uint64_t(qc.n) * (qc.k / 2u);
-    const std::uint64_t bs = std::uint64_t(qc.n) * (qc.k / qc.gs) * 2u, by = std::uint64_t(qc.m) * qc.n * 2u;
-    const auto ox = shb.alloc(bx), ow = shb.alloc(bw), os = shb.alloc(bs);
-    const auto ob = shb.alloc(bs), oy = shb.alloc(by), oarg = shb.alloc(std::uint64_t(qc.m) * 4u);
-    VerifyRng19 rng;
-    rng.fill_bf(arena, ox, bx / 2u, 1.0f); rng.fill_u8(arena, ow, bw);
-    rng.fill_bf(arena, os, bs / 2u, 0.05f); rng.fill_bf(arena, ob, bs / 2u, 0.05f);
-    stream.begin();
-    encode_qgemm_auto(stream, arena, arena.shared_ref(ox, bx), arena.shared_ref(ow, bw),
-                      arena.shared_ref(os, bs), arena.shared_ref(ob, bs), arena.shared_ref(oy, by),
-                      qc.m, qc.n, qc.k, 4u, qc.gs);
-    const bool do_arg = (qc.k >= 128u && qc.n == 2048u && qc.gs == 64u);
-    if (do_arg) {
-      stream.barrier();
-      encode_lm_head_argmax(stream, arena, arena.shared_ref(ox, bx), arena.shared_ref(ow, bw),
-                            arena.shared_ref(os, bs), arena.shared_ref(ob, bs),
-                            qc.m, qc.n, qc.k, 4u, qc.gs, arena.shared_ref(oarg, std::uint64_t(qc.m) * 4u));
-    }
-    stream.commit_and_wait();
-    const auto* xp = static_cast<const std::uint16_t*>(arena.shared_ptr(ox));
-    const auto* wp = static_cast<const std::uint8_t*>(arena.shared_ptr(ow));
-    const auto* sp = static_cast<const std::uint16_t*>(arena.shared_ptr(os));
-    const auto* bp = static_cast<const std::uint16_t*>(arena.shared_ptr(ob));
-    const auto* yp = static_cast<const std::uint16_t*>(arena.shared_ptr(oy));
-    double err2 = 0.0, ref2 = 0.0;
-    for (std::uint32_t r = 0; r < qc.m; ++r) {
-      for (std::uint32_t c = 0; c < qc.n; c += (qc.k == 2048u ? 31u : 7u)) {
-        const float ref = dot_q_bf16(wp, sp, bp, xp + r * qc.k, c, qc.k, 4u, qc.gs);
-        const double e = double(bf16_to_f32_v(yp[r * qc.n + c])) - double(ref);
-        err2 += e * e; ref2 += double(ref) * ref;
-      }
+  std::vector<bool> m4_modes = {false};
+  if (OxilContext::instance().caps().has_metal4_nax) m4_modes.push_back(true);
+  for (bool use_m4 : m4_modes) {
+    for (const auto& qc : std::vector<QCase>{{8u,2048u,2048u,64u},{12u,2048u,256u,32u},{16u,2048u,256u,128u},{24u,2048u,256u,64u},{32u,2048u,256u,64u},{32u,257u,64u,64u}}) {
+      OxilArena arena(dev, 8ULL << 20, 8ULL << 20);
+      OxilCommandStream stream(use_m4, /*attach_weights=*/false);
+      SharedBump shb;
+      const std::uint64_t bx = std::uint64_t(qc.m) * qc.k * 2u, bw = std::uint64_t(qc.n) * (qc.k / 2u);
+      const std::uint64_t bs = std::uint64_t(qc.n) * (qc.k / qc.gs) * 2u, by = std::uint64_t(qc.m) * qc.n * 2u;
+      const auto ox = shb.alloc(bx), ow = shb.alloc(bw), os = shb.alloc(bs);
+      const auto ob = shb.alloc(bs), oy = shb.alloc(by), oarg = shb.alloc(std::uint64_t(qc.m) * 4u);
+      VerifyRng19 rng;
+      rng.fill_bf(arena, ox, bx / 2u, 1.0f); rng.fill_u8(arena, ow, bw);
+      rng.fill_bf(arena, os, bs / 2u, 0.05f); rng.fill_bf(arena, ob, bs / 2u, 0.05f);
+      stream.begin();
+      id res_keep = attach_verify_residency_m4(stream, arena);
+      encode_qgemm_auto(stream, arena, arena.shared_ref(ox, bx), arena.shared_ref(ow, bw),
+                        arena.shared_ref(os, bs), arena.shared_ref(ob, bs), arena.shared_ref(oy, by),
+                        qc.m, qc.n, qc.k, 4u, qc.gs);
+      const bool do_arg = (qc.k >= 128u && qc.n == 2048u && qc.gs == 64u);
       if (do_arg) {
-        const auto* arg = static_cast<const std::uint32_t*>(arena.shared_ptr(oarg));
-        float best_v = -1e30f;
-        for (std::uint32_t c = 0; c < qc.n; ++c) best_v = std::max(best_v, bf16_to_f32_v(yp[r * qc.n + c]));
-        if (std::fabs(bf16_to_f32_v(yp[r * qc.n + arg[r]]) - best_v) > 2e-2f * (std::fabs(best_v) + 1.0f)) {
-          throw std::runtime_error("Coup2 lm_head_argmax uint4 unroll mismatch");
+        stream.barrier();
+        encode_lm_head_argmax(stream, arena, arena.shared_ref(ox, bx), arena.shared_ref(ow, bw),
+                              arena.shared_ref(os, bs), arena.shared_ref(ob, bs),
+                              qc.m, qc.n, qc.k, 4u, qc.gs, arena.shared_ref(oarg, std::uint64_t(qc.m) * 4u));
+      }
+      stream.commit_and_wait();
+      (void)res_keep;
+      const auto* xp = static_cast<const std::uint16_t*>(arena.shared_ptr(ox));
+      const auto* wp = static_cast<const std::uint8_t*>(arena.shared_ptr(ow));
+      const auto* sp = static_cast<const std::uint16_t*>(arena.shared_ptr(os));
+      const auto* bp = static_cast<const std::uint16_t*>(arena.shared_ptr(ob));
+      const auto* yp = static_cast<const std::uint16_t*>(arena.shared_ptr(oy));
+      double err2 = 0.0, ref2 = 0.0;
+      for (std::uint32_t r = 0; r < qc.m; ++r) {
+        for (std::uint32_t c = 0; c < qc.n; c += (qc.k == 2048u ? 31u : 7u)) {
+          const float ref = dot_q_bf16(wp, sp, bp, xp + r * qc.k, c, qc.k, 4u, qc.gs);
+          const double e = double(bf16_to_f32_v(yp[r * qc.n + c])) - double(ref);
+          err2 += e * e; ref2 += double(ref) * ref;
+        }
+        if (do_arg) {
+          const auto* arg = static_cast<const std::uint32_t*>(arena.shared_ptr(oarg));
+          float best_v = -1e30f;
+          for (std::uint32_t c = 0; c < qc.n; ++c) best_v = std::max(best_v, bf16_to_f32_v(yp[r * qc.n + c]));
+          if (std::fabs(bf16_to_f32_v(yp[r * qc.n + arg[r]]) - best_v) > 2e-2f * (std::fabs(best_v) + 1.0f)) {
+            throw std::runtime_error("Coup2 lm_head_argmax uint4 unroll mismatch");
+          }
         }
       }
-    }
-    if (std::sqrt(err2) / (std::sqrt(ref2) + 1e-12) >= 6e-3) {
-      throw std::runtime_error("Coup2 QGEMM uint4 parity failed");
+      if (std::sqrt(err2) / (std::sqrt(ref2) + 1e-12) >= 6e-3) {
+        throw std::runtime_error(use_m4 ? "Coup2 QGEMM Q4 NAX M4 parity failed" : "Coup2 QGEMM uint4 parity failed");
+      }
     }
   }
   for (std::uint32_t m : {8u, 12u, 16u, 24u, 32u}) {

@@ -51,6 +51,9 @@ pub struct HealthInfo {
     /// Active Metal GPU memory in bytes.
     #[serde(default)]
     pub gpu_active_bytes: u64,
+    /// Live KV cache footprint in bytes when exposed by `/health`.
+    #[serde(default)]
+    pub kv_cache_bytes: u64,
     /// Current memory pressure label (`"Normal"`, `"Warn"`, `"Critical"`).
     #[serde(default)]
     pub memory_pressure: Option<String>,

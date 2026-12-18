@@ -77,11 +77,10 @@ void encode_qgemm_impl(
   QgemmParams params{m, n, k, gs, bits, prefix_rows, tail_start, dtype_flags, y_stride, y_col_off, 0u, 0u};
   auto& ctx = OxilContext::instance();
 
-  const bool nax_q4 = (bits == 4u && gs == 64u && prefix_rows == 0u &&
-      (k % 256u) == 0u && (w.offset % 128u) == 0u);
-  const bool nax_q68 = ((bits == 6u || bits == 8u) && (k % 64u) == 0u && (w.offset % 16u) == 0u);
+  const bool nax_q468 = ((bits == 4u || bits == 6u || bits == 8u) &&
+      (k % 64u) == 0u && (w.offset % 16u) == 0u);
   if (stream.using_metal4() && ctx.caps().has_metal4_nax && variant == 0u &&
-      m >= 3u && (nax_q4 || nax_q68)) {
+      m >= 3u && nax_q468) {
     const bool x_f16 = ((dtype_flags & 1u) != 0u);
     const std::uint32_t tm_i = (m <= 8u) ? 0u : ((m <= 16u) ? 1u : 2u);
     const std::uint32_t tm = (tm_i == 0u) ? 8u : ((tm_i == 1u) ? 16u : 32u);
@@ -92,7 +91,7 @@ void encode_qgemm_impl(
       const std::string fn = std::string("oxil_qgemm_q") + std::to_string(bits) +
           (x_f16 ? "_f16_nax_m4" : "_nax_m4") +
           ((tm == 32u) ? "_l32" : ((tm == 16u) ? "_l16" : ""));
-      pso = ctx.get_pipeline(fn + "_v5", kQgemmM4NaxSource, fn.c_str(), 40u);
+      pso = ctx.get_pipeline(fn + "_v6", kQgemmM4NaxSource, fn.c_str(), 40u);
       s_nax_q_pso[b_i][x_f16 ? 1 : 0][tm_i] = pso;
     }
     stream.set_pipeline(pso);
@@ -213,7 +212,7 @@ void encode_dense_bf16_auto(
       const char* fn = x_f16
           ? (l32 ? "oxil_dense_f16_nax_m4_l32" : "oxil_dense_f16_nax_m4")
           : (l32 ? "oxil_dense_bf16_nax_m4_l32" : "oxil_dense_bf16_nax_m4");
-      pso = ctx.get_pipeline(std::string(fn) + "_v5", kQgemmM4NaxSource, fn, 40u);
+      pso = ctx.get_pipeline(std::string(fn) + "_v6", kQgemmM4NaxSource, fn, 40u);
       s_nax_dense_pso[x_f16 ? 1 : 0][l32 ? 1 : 0] = pso;
     }
     stream.set_pipeline(pso);
@@ -376,7 +375,7 @@ bool oxil_metal_selftest() {
                                  "oxil_qgemm_q8_f16_nax_m4", "oxil_qgemm_q8_f16_nax_m4_l16", "oxil_qgemm_q8_f16_nax_m4_l32",
                                  "oxil_dense_bf16_nax_m4", "oxil_dense_bf16_nax_m4_l32",
                                  "oxil_dense_f16_nax_m4", "oxil_dense_f16_nax_m4_l32"}) {
-            if (!ctx.get_pipeline(std::string(fn) + "_v5", kQgemmM4NaxSource, fn, 40u)) return false;
+            if (!ctx.get_pipeline(std::string(fn) + "_v6", kQgemmM4NaxSource, fn, 40u)) return false;
           }
         }
         ctx.flush_binary_archive();

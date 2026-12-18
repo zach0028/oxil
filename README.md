@@ -236,6 +236,7 @@ oxil config                   # view & edit model, cache, and sampling defaults
 oxil cache                    # NVMe HYPIC SSD cache usage (`oxil cache clear --restart`)
 oxil status --watch           # live refreshing RAM / GPU / telemetry TUI dashboard
 oxil bench --markdown         # standardized Apple Silicon benchmark card (or --quick)
+oxil bench --long             # adaptive 32K-256K TQ4 long-context + NIAH + HotSession card (or --context 128k)
 oxil stats                    # TTFT, decode tok/s, hot-session hit rate
 oxil upgrade                  # check GitHub Releases & upgrade Homebrew install (restarts server)
 oxil stop                     # graceful shutdown + NVMe SSD cache flush

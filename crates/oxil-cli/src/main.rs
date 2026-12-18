@@ -4,6 +4,8 @@ mod agent_kind;
 mod agents;
 mod ask;
 mod bench;
+mod bench_helpers;
+mod bench_long;
 mod cache;
 mod checkpoint_info;
 mod client;
@@ -184,6 +186,12 @@ enum Commands {
         /// Fast ~10s 4-gate smoke benchmark instead of the full 6-gate 16K/HYPIC suite.
         #[arg(long)]
         quick: bool,
+        /// Adaptive long-context + NIAH + HotSession card calibrated to your Mac's RAM.
+        #[arg(long)]
+        long: bool,
+        /// Target context size for `--long` (e.g. `32k`, `64k`, `128k`, `256k`, `512k`; implies `--long`).
+        #[arg(long, value_name = "SIZE")]
+        context: Option<String>,
         /// Also print a ready-to-paste Markdown table for GitHub Hardware Benchmark issues.
         #[arg(long)]
         markdown: bool,
@@ -460,9 +468,23 @@ fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), String> {
         ),
         Commands::Bench {
             quick,
+            long,
+            context,
             markdown,
             out_json,
-        } => bench::cmd_bench(cfg, quick, markdown, out_json.as_deref()),
+        } => {
+            if quick && (long || context.is_some()) {
+                return Err(
+                    "cannot combine `--quick` with `--long` or `--context`; pick one benchmark mode"
+                        .to_owned(),
+                );
+            }
+            if long || context.is_some() {
+                bench_long::cmd_bench_long(cfg, context.as_deref(), markdown, out_json.as_deref())
+            } else {
+                bench::cmd_bench(cfg, quick, markdown, out_json.as_deref())
+            }
+        }
         Commands::Launch {
             dry_run,
             tool,

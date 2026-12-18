@@ -435,3 +435,47 @@ fn native_macos_host_probes_succeed_without_path_dependency() {
         "expected dotted macOS version, got {os:?}"
     );
 }
+
+#[test]
+fn bench_cli_parses_long_and_context_and_rejects_quick_combo() -> Result<(), String> {
+    let parsed = Cli::try_parse_from([
+        "oxil",
+        "bench",
+        "--long",
+        "--context",
+        "128k",
+        "--markdown",
+        "--out-json",
+        "/tmp/long.json",
+    ])
+    .map_err(|e| e.to_string())?;
+    let Commands::Bench {
+        quick,
+        long,
+        context,
+        markdown,
+        out_json,
+    } = parsed.command
+    else {
+        return Err("expected Bench command".to_owned());
+    };
+    assert!(!quick && long && markdown);
+    assert_eq!(context.as_deref(), Some("128k"));
+    assert_eq!(out_json.as_deref(), Some(Path::new("/tmp/long.json")));
+
+    let conflict =
+        Cli::try_parse_from(["oxil", "bench", "--quick", "--long"]).map_err(|e| e.to_string())?;
+    let cfg = crate::server::ServerConfig::from_env(None, None, None, None, false, false);
+    let Err(err) = crate::dispatch(&cfg, conflict.command) else {
+        return Err("expected error for --quick + --long".to_owned());
+    };
+    assert!(err.contains("--quick") && err.contains("--long"));
+
+    let conflict_ctx = Cli::try_parse_from(["oxil", "bench", "--quick", "--context", "64k"])
+        .map_err(|e| e.to_string())?;
+    let Err(err_ctx) = crate::dispatch(&cfg, conflict_ctx.command) else {
+        return Err("expected error for --quick + --context".to_owned());
+    };
+    assert!(err_ctx.contains("--quick") && err_ctx.contains("--context"));
+    Ok(())
+}

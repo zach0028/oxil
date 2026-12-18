@@ -4,8 +4,9 @@ namespace oxil::metal {
 
 // Tier 2 (Apple10/Apple11 M5/M6, macOS 26.2+): Metal 4.0 MPP Neural Accelerators!
 // Hardware `matmul2d_descriptor(TM, 32, 64)` covering `TM in {8, 16, 32}` (1-pass up to `B=32`!)
-// across 4-bit (`uint4b_format`), 6-bit & 8-bit (cooperative 4 KB SRAM dequant -> `threadgroup tensor`
-// -> hardware NAX `multiply_accumulate`), AND dense `bfloat`/`half`, for both BF16 & F16 checkpoints!
+// across 4-bit, 6-bit & 8-bit affine (`gs in {32, 64, 128}`, arbitrary `prefix_rows`, cooperative
+// 4 KB SRAM dequant -> `threadgroup tensor` -> hardware NAX `multiply_accumulate`), AND dense
+// `bfloat`/`half`, for both BF16 & F16 checkpoints!
 inline const char* kQgemmM4NaxSource = R"(
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -35,105 +36,12 @@ inline ushort nax_st16(float v, bool is_f16) {
   return is_f16 ? as_type<ushort>(half(v)) : as_type<ushort>(bfloat(v));
 }
 
-template <typename XT, ushort TM>
-inline void qgemm_q4_nax_impl(
-    device XT* x,
-    device uint8_t* w,
-    const device ushort* scales,
-    const device ushort* biases,
-    device ushort* y,
-    constant QgemmParams& p,
-    uint2 tgp,
-    uint tid,
-    threadgroup float* x_sum_s) {
-  constexpr ushort TN = 32;
-  constexpr ushort BK = 64;
-  const uint row0 = tgp.x * TM;
-  const uint col0 = tgp.y * TN;
-  if (row0 >= p.M || col0 >= p.N) return;
-
-  const int m_rem = int(min(uint(TM), p.M - row0));
-  const int n_rem = int(min(uint(TN), p.N - col0));
-  const uint n_groups = p.K / BK;
-  const bool w_f16 = ((p.flags & 2u) != 0u);
-  const bool y_f16 = ((p.flags & 4u) != 0u);
-
-  auto ta = tensor(x + ulong(row0) * p.K, dextents<int, 2>{int(p.K), m_rem}, array<int, 2>{1, int(p.K)});
-  auto tb = tensor<device metal::uint4b_format, dextents<int, 2>, tensor_inline>(
-      w + ulong(col0) * (p.K / 2u),
-      dextents<int, 2>{int(p.K), n_rem},
-      array<int, 2>{1, int(p.K)});
-
-  constexpr auto desc = matmul2d_descriptor(
-      TM, TN, BK, false, true, false, matmul2d_descriptor::mode::multiply);
-  matmul2d<desc, execution_simdgroups<4>> op;
-  auto a0 = ta.template slice<BK, dynamic_extent>(0, 0);
-  auto b0 = tb.template slice<BK, dynamic_extent>(0, 0);
-  auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
-#pragma unroll
-  for (ushort i = 0; i < acc.get_capacity(); ++i) {
-    if (acc.is_valid_element(i)) acc[i] = 0.0f;
-  }
-
-  const uint xr = tid >> 4u;
-  const uint xc = (tid & 15u) * 4u;
-  constexpr uint M_REPS = TM / 8u;
-
-  for (uint g = 0u; g < n_groups; ++g) {
-    const uint k = g * BK;
-    for (uint mr = 0u; mr < M_REPS; ++mr) {
-      const uint r = xr + mr * 8u;
-      float ps = 0.0f;
-      if (r < uint(m_rem)) {
-        const device XT* xp = x + ulong(row0 + r) * p.K + k + xc;
-        ps = (float(xp[0]) + float(xp[1])) + (float(xp[2]) + float(xp[3]));
-      }
-      ps += simd_shuffle_xor(ps, 1);
-      ps += simd_shuffle_xor(ps, 2);
-      ps += simd_shuffle_xor(ps, 4);
-      ps += simd_shuffle_xor(ps, 8);
-      if ((tid & 15u) == 0u) x_sum_s[r] = ps;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    auto sa = ta.template slice<BK, dynamic_extent>(int(k), 0);
-    auto sb = tb.template slice<BK, dynamic_extent>(int(k), 0);
-    auto part = op.template get_destination_cooperative_tensor<decltype(sa), decltype(sb), float>();
-    op.run(sa, sb, part);
-#pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) {
-      if (!acc.is_valid_element(i)) continue;
-      auto idx = acc.get_multidimensional_index(i);
-      const uint lr = uint(idx[1]);
-      const uint c = col0 + uint(idx[0]);
-      if (lr < uint(m_rem) && c < p.N) {
-        const float sc = nax_ld16(scales[ulong(c) * n_groups + g], w_f16);
-        const float bi = nax_ld16(biases[ulong(c) * n_groups + g], w_f16);
-        acc[i] = fma(part[i], sc, fma(x_sum_s[lr], bi, acc[i]));
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  const ulong y_stride = ulong((p.y_stride != 0u) ? p.y_stride : p.N);
-  const ulong y_col_off = ulong(p.y_col_off);
-#pragma unroll
-  for (ushort i = 0; i < acc.get_capacity(); ++i) {
-    if (!acc.is_valid_element(i)) continue;
-    auto idx = acc.get_multidimensional_index(i);
-    const uint r = row0 + uint(idx[1]);
-    const uint c = col0 + uint(idx[0]);
-    if (r < p.M && c < p.N) {
-      y[ulong(r) * y_stride + y_col_off + c] = nax_st16(acc[i], y_f16);
-    }
-  }
-}
-
-// Hardware NAX for 6-bit (`oQ6e` / `MLX-6bit`) and 8-bit (`oQ8e` / GDN / QSA / `lm_head` Q8):
-// Cooperatively dequantizes `[32 x 64]` affine weights into 4 KB threadgroup SRAM (fusing scale
-// and bias ONCE per weight element) and runs native `matmul2d` hardware `multiply_accumulate`!
+// Unified hardware NAX for 4-bit (`oQ4e`/`MLX-4bit`, `gs in {32,64,128}`), 6-bit (`oQ6e`/`MLX-6bit`),
+// and 8-bit (`oQ8e`/GDN/QSA/`lm_head` Q8): cooperatively dequantizes `[32 x 64]` affine weights
+// into 4 KB threadgroup SRAM (fusing scale & bias ONCE per weight element, supporting arbitrary
+// `group_size` and `prefix_rows`) and runs native `matmul2d` hardware `multiply_accumulate`!
 template <typename XT, uint BITS, ushort TM>
-inline void qgemm_q68_nax_impl(
+inline void qgemm_q468_nax_impl(
     device XT* x,
     const device uint8_t* w,
     const device ushort* scales,
@@ -195,6 +103,22 @@ inline void qgemm_q68_nax_impl(
         dst[1] = vec<XT, 4>(fma(float4(as_type<uchar4>(wv.y)), sc, bi));
         dst[2] = vec<XT, 4>(fma(float4(as_type<uchar4>(wv.z)), sc, bi));
         dst[3] = vec<XT, 4>(fma(float4(as_type<uchar4>(wv.w)), sc, bi));
+      } else if constexpr (BITS == 4u) {
+        const uint2 wv = reinterpret_cast<const device uint2*>(w_row + (ulong(k0) >> 1u))[0];
+        const uint32_t u0 = wv.x;
+        const bfloat2 a04 = as_type<bfloat2>((u0 & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        const bfloat2 a15 = as_type<bfloat2>(((u0 >> 4u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        const bfloat2 a26 = as_type<bfloat2>(((u0 >> 8u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        const bfloat2 a37 = as_type<bfloat2>(((u0 >> 12u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        dst[0] = vec<XT, 4>(fma(float4(a04.x, a15.x, a26.x, a37.x), sc, bi));
+        dst[1] = vec<XT, 4>(fma(float4(a04.y, a15.y, a26.y, a37.y), sc, bi));
+        const uint32_t u1 = wv.y;
+        const bfloat2 b04 = as_type<bfloat2>((u1 & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        const bfloat2 b15 = as_type<bfloat2>(((u1 >> 4u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        const bfloat2 b26 = as_type<bfloat2>(((u1 >> 8u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        const bfloat2 b37 = as_type<bfloat2>(((u1 >> 12u) & 0x000F000Fu) | 0x43004300u) - bfloat2(128.0bf);
+        dst[2] = vec<XT, 4>(fma(float4(b04.x, b15.x, b26.x, b37.x), sc, bi));
+        dst[3] = vec<XT, 4>(fma(float4(b04.y, b15.y, b26.y, b37.y), sc, bi));
       } else {
         const device uint32_t* up =
             reinterpret_cast<const device uint32_t*>(w_row + ulong(k0) * 3ULL / 4ULL);
@@ -283,49 +207,38 @@ inline void dense_nax_impl(
   }
 }
 
-#define OXIL_NAX_Q4_KERNEL(NAME, XT, TM)                                                        \
-kernel void NAME(                                                                               \
-    device XT* x [[buffer(0)]], device uint8_t* w [[buffer(1)]],                                \
-    const device ushort* scales [[buffer(2)]], const device ushort* biases [[buffer(3)]],       \
-    device ushort* y [[buffer(4)]], constant QgemmParams& p [[buffer(5)]],                      \
-    uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {     \
-  threadgroup float x_sum_s[TM];                                                                \
-  qgemm_q4_nax_impl<XT, TM>(x, w, scales, biases, y, p, tgp, tid, x_sum_s);                     \
-}
-
-#define OXIL_NAX_Q68_KERNEL(NAME, XT, BITS, TM)                                                 \
+#define OXIL_NAX_Q_KERNEL(NAME, XT, BITS, TM)                                                   \
 kernel void NAME(                                                                               \
     device XT* x [[buffer(0)]], const device uint8_t* w [[buffer(1)]],                          \
     const device ushort* scales [[buffer(2)]], const device ushort* biases [[buffer(3)]],       \
     device ushort* y [[buffer(4)]], constant QgemmParams& p [[buffer(5)]],                      \
     uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {     \
   alignas(16) threadgroup XT wb[32 * 64];                                                       \
-  qgemm_q68_nax_impl<XT, BITS, TM>(x, w, scales, biases, y, p, tgp, tid, wb);                   \
+  qgemm_q468_nax_impl<XT, BITS, TM>(x, w, scales, biases, y, p, tgp, tid, wb);                  \
 }
 
-OXIL_NAX_Q4_KERNEL(oxil_qgemm_q4_nax_m4, bfloat, 8)
-OXIL_NAX_Q4_KERNEL(oxil_qgemm_q4_nax_m4_l16, bfloat, 16)
-OXIL_NAX_Q4_KERNEL(oxil_qgemm_q4_nax_m4_l32, bfloat, 32)
-OXIL_NAX_Q4_KERNEL(oxil_qgemm_q4_f16_nax_m4, half, 8)
-OXIL_NAX_Q4_KERNEL(oxil_qgemm_q4_f16_nax_m4_l16, half, 16)
-OXIL_NAX_Q4_KERNEL(oxil_qgemm_q4_f16_nax_m4_l32, half, 32)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q4_nax_m4, bfloat, 4u, 8)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q4_nax_m4_l16, bfloat, 4u, 16)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q4_nax_m4_l32, bfloat, 4u, 32)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q4_f16_nax_m4, half, 4u, 8)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q4_f16_nax_m4_l16, half, 4u, 16)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q4_f16_nax_m4_l32, half, 4u, 32)
 
-OXIL_NAX_Q68_KERNEL(oxil_qgemm_q6_nax_m4, bfloat, 6u, 8)
-OXIL_NAX_Q68_KERNEL(oxil_qgemm_q6_nax_m4_l16, bfloat, 6u, 16)
-OXIL_NAX_Q68_KERNEL(oxil_qgemm_q6_nax_m4_l32, bfloat, 6u, 32)
-OXIL_NAX_Q68_KERNEL(oxil_qgemm_q6_f16_nax_m4, half, 6u, 8)
-OXIL_NAX_Q68_KERNEL(oxil_qgemm_q6_f16_nax_m4_l16, half, 6u, 16)
-OXIL_NAX_Q68_KERNEL(oxil_qgemm_q6_f16_nax_m4_l32, half, 6u, 32)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q6_nax_m4, bfloat, 6u, 8)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q6_nax_m4_l16, bfloat, 6u, 16)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q6_nax_m4_l32, bfloat, 6u, 32)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q6_f16_nax_m4, half, 6u, 8)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q6_f16_nax_m4_l16, half, 6u, 16)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q6_f16_nax_m4_l32, half, 6u, 32)
 
-OXIL_NAX_Q68_KERNEL(oxil_qgemm_q8_nax_m4, bfloat, 8u, 8)
-OXIL_NAX_Q68_KERNEL(oxil_qgemm_q8_nax_m4_l16, bfloat, 8u, 16)
-OXIL_NAX_Q68_KERNEL(oxil_qgemm_q8_nax_m4_l32, bfloat, 8u, 32)
-OXIL_NAX_Q68_KERNEL(oxil_qgemm_q8_f16_nax_m4, half, 8u, 8)
-OXIL_NAX_Q68_KERNEL(oxil_qgemm_q8_f16_nax_m4_l16, half, 8u, 16)
-OXIL_NAX_Q68_KERNEL(oxil_qgemm_q8_f16_nax_m4_l32, half, 8u, 32)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q8_nax_m4, bfloat, 8u, 8)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q8_nax_m4_l16, bfloat, 8u, 16)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q8_nax_m4_l32, bfloat, 8u, 32)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q8_f16_nax_m4, half, 8u, 8)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q8_f16_nax_m4_l16, half, 8u, 16)
+OXIL_NAX_Q_KERNEL(oxil_qgemm_q8_f16_nax_m4_l32, half, 8u, 32)
 
-#undef OXIL_NAX_Q4_KERNEL
-#undef OXIL_NAX_Q68_KERNEL
+#undef OXIL_NAX_Q_KERNEL
 
 kernel void oxil_dense_bf16_nax_m4(
     device bfloat* x [[buffer(0)]], device bfloat* w [[buffer(1)]],
