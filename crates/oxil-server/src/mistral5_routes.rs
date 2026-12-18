@@ -331,8 +331,21 @@ pub async fn serve_mistral5(
     )?;
     let t_warm = std::time::Instant::now();
     let bos = model.tokenizer.bos_id().0;
-    let warm_toks = [bos, bos];
-    let _ = model.prefill(&warm_toks, 2, false, enable_mtp)?;
+    let mtp_active = model.mtp_enabled();
+    // Warm T=16 chunked MMA prefill + MTP verify/commit pipelines so request #1 hits <300 ms TTFT.
+    let warm_toks = [bos; 16];
+    let _ = model.prefill(&warm_toks, 16, false, mtp_active)?;
+    if mtp_active {
+        let _ = model.engine().mtp_draft(bos, 3);
+        let _ = model
+            .engine()
+            .forward(&[bos, bos, bos, bos], false, false, true, false, &mut []);
+        let _ = model.engine().commit_spec(&[bos]);
+    } else {
+        let _ = model
+            .engine()
+            .forward(&[bos], false, false, false, false, &mut []);
+    }
     model.reset_cache()?;
     info!(
         warmup_ms = format!("{:.1}", t_warm.elapsed().as_secs_f64() * 1000.0),
@@ -491,24 +504,34 @@ async fn m5_chat_handler(
         req.response_format.as_ref(),
     )
     .map_err(ApiError)?;
-    if constraint.is_some() {
-        return Err(ApiError(oxil_engine::EngineError::InvalidRequest(
-            "structured JSON schema and forced tool_choice constraints are not yet supported on Mistral 5 checkpoints"
-                .into(),
-        )));
-    }
     let (enable_thinking, req_effort) = req.resolve_reasoning_controls();
-    let effort = state.defaults.resolve_effort(enable_thinking, req_effort);
+    // Mistral 5 official default is `reasoning_effort="high"` (`low`/`high`/`max`), while
+    // explicit `enable_thinking: false` or `reasoning_effort: "low"|"off"` still selects `"low"`.
+    let effort = if enable_thinking.is_none()
+        && req_effort.is_none()
+        && state.defaults.reasoning_effort.is_none()
+    {
+        ReasoningEffort::High
+    } else {
+        state.defaults.resolve_effort(enable_thinking, req_effort)
+    };
     let max_tokens = req.effective_max_tokens().clamp(1, 32_768);
     let temp = req
         .temperature
         .or(state.defaults.temperature)
         .unwrap_or(1.0);
+    let min_p = if temp > 0.0 {
+        req.min_p
+            .filter(|v| v.is_finite())
+            .map_or(0.005, |v| v.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
     let sample = Mistral5SampleParams {
         temperature: temp,
         top_p: req.top_p.or(state.defaults.top_p).unwrap_or(1.0),
         top_k: req.top_k.or(state.defaults.top_k).unwrap_or(0),
-        min_p: if temp > 0.0 { 0.005 } else { 0.0 },
+        min_p,
         seed: req.seed.unwrap_or(42),
     };
     let stop_sequences = match req.stop {
@@ -530,7 +553,7 @@ async fn m5_chat_handler(
         let cancel = CancellationToken::new();
         let ev_rx = state
             .batch
-            .submit(prepared, max_tokens, sample, cancel.clone());
+            .submit(prepared, max_tokens, sample, constraint, cancel.clone());
         return Ok(build_m5_openai_sse(
             Arc::clone(&state),
             ev_rx,
@@ -550,7 +573,7 @@ async fn m5_chat_handler(
     let _cancel_guard = cancel.clone().drop_guard();
     let mut ev_rx = state
         .batch
-        .submit(prepared, max_tokens, sample, cancel.clone());
+        .submit(prepared, max_tokens, sample, constraint, cancel.clone());
     let eos_id = state.model.tokenizer.eos_id().0;
     let mut toks = Vec::with_capacity(max_tokens.min(1024));
     let mut stop_checker = (!stop_sequences.is_empty()).then(|| {

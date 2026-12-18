@@ -33,7 +33,8 @@ use crate::media::MediaInput;
 use crate::qwen4::{ResolvedVisionMode, VisionMode};
 
 pub use batch::{
-    M5_MAX_BATCH_STREAMS, M5YieldableOutcome, Mistral5BatchSlotGuard, default_m5_max_batch_size,
+    M5_BATCH_PERSIST_MIN_TOKENS, M5_MAX_BATCH_STREAMS, M5PreparedBatchSlot, M5SlotCheckpoint,
+    M5YieldableOutcome, Mistral5BatchSlotGuard, default_m5_max_batch_size,
 };
 pub use chat_template::{
     M5ImageGrid, encode_mistral5_chat, encode_mistral5_chat_multimodal, parse_mistral5_completion,

@@ -171,11 +171,34 @@ pub fn encode_mistral5_chat_multimodal(
     let ordered = reorder_tool_results(messages);
     let last_idx = ordered.len().saturating_sub(1);
     let mut emitted_first_user_preamble = false;
-    for (idx, msg) in ordered.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < ordered.len() {
+        let msg = &ordered[idx];
         match msg.role {
             ChatRole::System | ChatRole::Developer => {
+                // Coalesce consecutive system/developer blocks (e.g. Claude Code multi-block
+                // `system: [...]` with `CLAUDE.md` and cache breakpoints) into one canonical
+                // `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]` block matching `InstructTokenizerV15`.
                 ids.push(sys_open);
+                let mut wrote_any = !msg.content.is_empty() || !msg.parts.is_empty();
                 push_msg_parts(&mut ids, &mut media_spans, &mut grid_cursor, msg);
+                while idx + 1 < ordered.len()
+                    && matches!(
+                        ordered[idx + 1].role,
+                        ChatRole::System | ChatRole::Developer
+                    )
+                {
+                    idx += 1;
+                    let next_non_empty =
+                        !ordered[idx].content.is_empty() || !ordered[idx].parts.is_empty();
+                    if wrote_any && next_non_empty {
+                        ids.extend(tok.encode_ordinary("\n\n"));
+                    }
+                    if next_non_empty {
+                        push_msg_parts(&mut ids, &mut media_spans, &mut grid_cursor, &ordered[idx]);
+                        wrote_any = true;
+                    }
+                }
                 ids.push(sys_close);
             }
             ChatRole::User => {
@@ -212,6 +235,7 @@ pub fn encode_mistral5_chat_multimodal(
                 ids.push(tool_res_close);
             }
         }
+        idx += 1;
     }
     if !emitted_first_user_preamble {
         emit_preamble(&mut ids, &mut emitted_first_user_preamble);
@@ -379,5 +403,75 @@ mod tests {
         assert_eq!(norm[0]["function"]["description"], "Read file");
         assert_eq!(norm[0]["function"]["parameters"]["required"][0], "path");
         assert_eq!(norm[1]["function"]["name"], "write_file");
+    }
+
+    #[test]
+    fn coalesces_consecutive_system_blocks_into_single_system_prompt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let dir = std::env::temp_dir().join(format!(
+            "oxil_m5_sys_coalesce_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let specials: Vec<serde_json::Value> = (0u32..40u32)
+            .map(|rank| {
+                let s = match rank {
+                    1 => "<s>",
+                    2 => "</s>",
+                    3 => "[INST]",
+                    4 => "[/INST]",
+                    17 => "[SYSTEM_PROMPT]",
+                    18 => "[/SYSTEM_PROMPT]",
+                    36 => "[MODEL_SETTINGS]",
+                    37 => "[/MODEL_SETTINGS]",
+                    _ => "<ctrl>",
+                };
+                serde_json::json!({"rank": rank, "token_str": s, "is_control": true})
+            })
+            .collect();
+        let vocab: Vec<serde_json::Value> = (0u8..128u8)
+            .map(|b| {
+                let enc = format!(
+                    "{}{}==",
+                    B64[usize::from(b >> 2)] as char,
+                    B64[usize::from((b & 0x03) << 4)] as char
+                );
+                serde_json::json!({"rank": u32::from(b), "token_bytes": enc})
+            })
+            .collect();
+        let path = dir.join("tekken.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "config": {
+                    "pattern": ".*",
+                    "default_vocab_size": 168,
+                    "default_num_special_tokens": 40
+                },
+                "special_tokens": specials,
+                "vocab": vocab
+            })
+            .to_string(),
+        )?;
+        let tok = TekkenTokenizer::load(&dir)?;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let msgs = vec![
+            ChatMessage::text(ChatRole::System, "Block A"),
+            ChatMessage::text(ChatRole::System, "Block B"),
+            ChatMessage::text(ChatRole::User, "Hi"),
+        ];
+        let ids = encode_mistral5_chat(&tok, &msgs, None, ReasoningEffort::High);
+        let sys_open_count = ids.iter().filter(|&&id| id == TokenId(17)).count();
+        let sys_close_count = ids.iter().filter(|&&id| id == TokenId(18)).count();
+        assert_eq!(sys_open_count, 1);
+        assert_eq!(sys_close_count, 1);
+        let decoded = tok.decode(&ids, false);
+        assert!(decoded.contains("[SYSTEM_PROMPT]Block A\n\nBlock B[/SYSTEM_PROMPT]"));
+        Ok(())
     }
 }

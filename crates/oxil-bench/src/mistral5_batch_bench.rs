@@ -246,12 +246,10 @@ pub fn run_batch_verify(
     let mut swarm_slots = Vec::new();
     let mut swarm_toks = Vec::new();
     for sp in [&swarm_p1, &swarm_p2, &swarm_p3] {
-        if let Some((sl, tok, _, rep)) =
-            sessions.prepare_batch_slot(sp, None, steps, false, || false)?
-        {
-            swarm_cached += rep.cached_tokens;
-            swarm_slots.push(sl);
-            swarm_toks.push(tok);
+        if let Some(prep) = sessions.prepare_batch_slot(sp, None, steps, false, || false)? {
+            swarm_cached += prep.prefill.cached_tokens;
+            swarm_slots.push(prep.slot);
+            swarm_toks.push(prep.first_argmax);
         }
     }
     let swarm_ids: Vec<u32> = swarm_slots

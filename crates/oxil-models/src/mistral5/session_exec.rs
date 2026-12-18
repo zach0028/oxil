@@ -703,7 +703,7 @@ impl Mistral5SessionManager {
         })
     }
 
-    fn maybe_record_chunk_to_ssd(
+    pub(crate) fn maybe_record_chunk_to_ssd(
         &self,
         slot_id: u32,
         chunk: &M5PromptChunk,

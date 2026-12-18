@@ -8,6 +8,7 @@ mod decode_dispatch;
 mod emitter;
 mod grammar;
 mod grammar_lex;
+mod grammar_m5;
 mod grammar_schema;
 mod grammar_schema_mask;
 #[cfg(test)]
@@ -28,6 +29,7 @@ mod types;
 mod worker;
 
 pub use grammar::validate_constraint;
+pub use grammar_m5::Mistral5ConstrainedDecoder;
 pub use grammar_types::{StructuredOutputConstraint, ToolConstraintSpec};
 pub use memory::{
     MemoryGuard, MemoryGuardConfig, MemoryPressureLevel, current_phys_footprint,

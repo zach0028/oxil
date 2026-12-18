@@ -232,6 +232,7 @@ pub(crate) enum AnthropicOutBlock {
 #[allow(clippy::struct_field_names)]
 pub(crate) struct AnthropicUsage {
     pub input_tokens: usize,
+    pub cache_creation_input_tokens: usize,
     pub cache_read_input_tokens: usize,
     pub output_tokens: usize,
 }

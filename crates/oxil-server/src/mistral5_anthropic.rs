@@ -193,7 +193,8 @@ impl Mistral5EventDriver {
         matched.is_none()
     }
 
-    /// Flushes remaining parser/stop buffers, emits parsed `[TOOL_CALLS]`, and sends `Finished`.
+    /// Flushes remaining parser/stop buffers, emits parsed `[TOOL_CALLS]`, sends `Finished`,
+    /// and returns `(finish_label, emitted_tool_names)` for accurate telemetry logging.
     pub(crate) fn finish(
         self,
         hit_max_tokens: bool,
@@ -201,7 +202,7 @@ impl Mistral5EventDriver {
         cached_tokens: usize,
         completion_tokens: usize,
         metrics: InferenceMetrics,
-    ) {
+    ) -> (&'static str, Vec<String>) {
         let Self {
             parser,
             mut stops,
@@ -263,21 +264,23 @@ impl Mistral5EventDriver {
                 reasoning: String::new(),
             });
         }
+        let mut tool_names = Vec::new();
         if matched_stop.is_none() {
             for (idx, mut tc) in pending_calls.into_iter().enumerate() {
                 emitted_tools = true;
+                tool_names.push(tc.name.clone());
                 tc.id = format!("toolu_oxil_m5_{req_id}_{idx}");
                 let _ = tx.send(GenerationEvent::ToolCall(tc));
             }
         }
-        let finish_reason = if let Some(seq) = matched_stop {
-            FinishReason::StopSequence(seq)
+        let (finish_reason, finish_lbl) = if let Some(seq) = matched_stop {
+            (FinishReason::StopSequence(seq), "stop_sequence")
         } else if emitted_tools {
-            FinishReason::ToolCalls
+            (FinishReason::ToolCalls, "tool_use")
         } else if hit_max_tokens {
-            FinishReason::Length
+            (FinishReason::Length, "max_tokens")
         } else {
-            FinishReason::Stop
+            (FinishReason::Stop, "end_turn")
         };
         let _ = tx.send(GenerationEvent::Finished {
             finish_reason,
@@ -288,6 +291,7 @@ impl Mistral5EventDriver {
             },
             metrics,
         });
+        (finish_lbl, tool_names)
     }
 }
 
@@ -328,16 +332,15 @@ pub(crate) async fn m5_anthropic_messages_handler(
         req.output_config.as_ref().and_then(|c| c.format.as_ref()),
     )
     .map_err(ApiError)?;
-    if constraint.is_some() {
-        return Err(ApiError(EngineError::InvalidRequest(
-            "structured JSON schema and forced tool_choice constraints are not yet supported on Mistral 5 checkpoints"
-                .into(),
-        )));
-    }
     let effort = resolve_anthropic_effort(
         req.thinking.as_ref(),
         req.output_config.as_ref(),
-        state.defaults.reasoning_effort,
+        Some(
+            state
+                .defaults
+                .reasoning_effort
+                .unwrap_or(oxil_models::ReasoningEffort::High),
+        ),
     );
     let max_tokens = req.max_tokens.clamp(1, 32_768);
     let temp = req
@@ -364,7 +367,7 @@ pub(crate) async fn m5_anthropic_messages_handler(
     let cancel = CancellationToken::new();
     let mut ev_rx = state
         .batch
-        .submit(prepared, max_tokens, sample, cancel.clone());
+        .submit(prepared, max_tokens, sample, constraint, cancel.clone());
     let cancel_bg = cancel.clone();
     let st = Arc::clone(&state);
     let stop_sequences = req.stop_sequences;
@@ -425,7 +428,14 @@ pub(crate) async fn m5_anthropic_messages_handler(
                     let _ = driver.push_text(&tail_utf8);
                 }
                 let hit_max = !hit_eos && non_eos_tokens >= max_tokens;
-                let finish_lbl = if hit_max { "max_tokens" } else { "end_turn" };
+                let metrics = metrics_from_m5(&dec_metrics, &prefill_rep);
+                let (finish_lbl, tool_names) = driver.finish(
+                    hit_max,
+                    dec_metrics.prompt_tokens,
+                    prefill_rep.cached_tokens,
+                    non_eos_tokens,
+                    metrics,
+                );
                 st.log_request_telemetry(
                     req_id.0,
                     if is_stream {
@@ -437,17 +447,9 @@ pub(crate) async fn m5_anthropic_messages_handler(
                     &prefill_rep,
                     non_eos_tokens,
                     tools_count,
-                    &[],
+                    &tool_names,
                     temp,
                     finish_lbl,
-                );
-                let metrics = metrics_from_m5(&dec_metrics, &prefill_rep);
-                driver.finish(
-                    hit_max,
-                    dec_metrics.prompt_tokens,
-                    prefill_rep.cached_tokens,
-                    non_eos_tokens,
-                    metrics,
                 );
             }
             Err(err) => {
@@ -550,7 +552,8 @@ mod tests {
         assert!(events.iter().any(|e| {
             e["type"] == "message_delta"
                 && e["delta"]["stop_reason"] == "tool_use"
-                && e["usage"]["input_tokens"] == 128
+                && e["usage"]["input_tokens"] == 64
+                && e["usage"]["cache_creation_input_tokens"] == 0
                 && e["usage"]["cache_read_input_tokens"] == 64
                 && e["usage"]["output_tokens"] == 32
         }));
@@ -579,6 +582,8 @@ mod tests {
             let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
             assert_eq!(v["stop_reason"], "stop_sequence");
             assert_eq!(v["stop_sequence"], "DONE!");
+            assert_eq!(v["usage"]["input_tokens"], 10);
+            assert_eq!(v["usage"]["cache_creation_input_tokens"], 0);
             assert_eq!(v["usage"]["cache_read_input_tokens"], 10);
             assert_eq!(v["content"][0]["type"], "thinking");
             assert_eq!(v["content"][0]["thinking"], "plan");

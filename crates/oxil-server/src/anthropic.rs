@@ -393,6 +393,7 @@ pub(crate) async fn collect_anthropic_json(
     }
     blocks.extend(tool_uses);
     let (stop_reason, stop_sequence) = anthropic_stop_reason(&finish_reason);
+    let cached_input = usage.cached_tokens.min(usage.prompt_tokens);
     let body = AnthropicMessageResponse {
         id,
         kind: "message",
@@ -402,8 +403,9 @@ pub(crate) async fn collect_anthropic_json(
         stop_reason,
         stop_sequence,
         usage: AnthropicUsage {
-            input_tokens: usage.prompt_tokens,
-            cache_read_input_tokens: usage.cached_tokens,
+            input_tokens: usage.prompt_tokens.saturating_sub(cached_input),
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: cached_input,
             output_tokens: usage.completion_tokens,
         },
         x_oxil: OxilMetricsJson::from(metrics),

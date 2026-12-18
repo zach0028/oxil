@@ -149,6 +149,9 @@ pub struct ChatCompletionRequest {
     /// Top-K truncation count (`-1` or `0` disables top-K truncation).
     #[serde(default, deserialize_with = "deserialize_optional_top_k")]
     pub top_k: Option<usize>,
+    /// Optional `min_p` probability floor (`0.005` is Mistral 5's official recommendation).
+    #[serde(default)]
+    pub min_p: Option<f32>,
     /// Optional literal stop string(s).
     #[serde(default)]
     pub stop: Option<StopParam>,

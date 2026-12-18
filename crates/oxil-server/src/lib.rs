@@ -6,6 +6,7 @@ mod compat;
 mod constraints;
 mod mistral5_anthropic;
 mod mistral5_batch;
+mod mistral5_constrained;
 mod mistral5_routes;
 mod mistral5_sse;
 mod openai;

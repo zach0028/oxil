@@ -43,8 +43,9 @@ pub use media::{
 };
 pub use media_video::MediaExpansion;
 pub use mistral5::{
-    M5_MAX_BATCH_STREAMS, M5CacheMode, M5EncodedImage, M5HotPoolConfig, M5ImageGrid,
-    M5MultimodalPrompt, M5PoolStats, M5PrefillReport, M5VisionEncodeStats, M5YieldableOutcome,
+    M5_BATCH_PERSIST_MIN_TOKENS, M5_MAX_BATCH_STREAMS, M5CacheMode, M5EncodedImage,
+    M5HotPoolConfig, M5ImageGrid, M5MultimodalPrompt, M5PoolStats, M5PrefillReport,
+    M5PreparedBatchSlot, M5SlotCheckpoint, M5VisionEncodeStats, M5YieldableOutcome,
     Mistral5BatchSlotGuard, Mistral5Config, Mistral5DecodeStats, Mistral5ExpertFormat,
     Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams,
     Mistral5SessionManager, Mistral5VisionConfig, Mistral5VisionTower, SplitMix64, TekkenTokenizer,
