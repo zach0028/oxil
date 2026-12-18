@@ -342,7 +342,7 @@ fn push_anthropic_assistant(out: &mut Vec<ChatMessage>, content: &AnthropicConte
     }
 }
 
-async fn collect_anthropic_json(
+pub(crate) async fn collect_anthropic_json(
     mut rx: mpsc::UnboundedReceiver<GenerationEvent>,
     id: String,
     model: String,

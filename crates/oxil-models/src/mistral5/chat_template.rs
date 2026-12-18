@@ -7,6 +7,49 @@ use crate::chat_template::{ChatMessage, ChatRole, ReasoningEffort};
 use crate::mistral5::tekken::TekkenTokenizer;
 use crate::tool_call::{ParsedToolCall, has_declared_tool};
 
+/// Normalizes OpenAI (`{"type":"function","function":{...}}`) and Anthropic
+/// (`{"name":...,"description":...,"input_schema":{...}}`) tool schemas into Mistral v15's
+/// canonical `[AVAILABLE_TOOLS]` function declaration format.
+fn normalize_mistral5_tools(tools: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    tools
+        .iter()
+        .map(|tool| {
+            let Some(obj) = tool.as_object() else {
+                return tool.clone();
+            };
+            if obj
+                .get("function")
+                .is_some_and(serde_json::Value::is_object)
+            {
+                return tool.clone();
+            }
+            let Some(name) = obj.get("name").and_then(serde_json::Value::as_str) else {
+                return tool.clone();
+            };
+            let mut func = serde_json::Map::new();
+            func.insert(
+                "name".to_owned(),
+                serde_json::Value::String(name.to_owned()),
+            );
+            if let Some(desc) = obj.get("description") {
+                func.insert("description".to_owned(), desc.clone());
+            }
+            if let Some(params) = obj.get("parameters").or_else(|| obj.get("input_schema")) {
+                func.insert("parameters".to_owned(), params.clone());
+            } else {
+                func.insert(
+                    "parameters".to_owned(),
+                    serde_json::json!({"type": "object", "properties": {}}),
+                );
+            }
+            serde_json::json!({
+                "type": "function",
+                "function": serde_json::Value::Object(func),
+            })
+        })
+        .collect()
+}
+
 /// Encodes a chat conversation into Mistral v15 Tekken token IDs matching `InstructTokenizerV15`.
 #[must_use]
 pub fn encode_mistral5_chat(
@@ -54,7 +97,7 @@ pub fn encode_mistral5_chat(
                     emitted_first_user_preamble = true;
                     if let Some(tools) = tools_json
                         && !tools.is_empty()
-                        && let Ok(s) = serde_json::to_string(tools)
+                        && let Ok(s) = serde_json::to_string(&normalize_mistral5_tools(tools))
                     {
                         ids.push(tools_open);
                         ids.extend(tok.encode_ordinary(&s));
@@ -219,5 +262,34 @@ mod tests {
             text,
             "Mentioning [TOOL_CALLS] in prose before  trailing note."
         );
+    }
+
+    #[test]
+    fn normalizes_anthropic_input_schema_tools_for_mistral_v15() {
+        let an_tools = vec![
+            serde_json::json!({
+                "name": "read_file",
+                "description": "Read file",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"]
+                }
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }),
+        ];
+        let norm = normalize_mistral5_tools(&an_tools);
+        assert_eq!(norm.len(), 2);
+        assert_eq!(norm[0]["type"], "function");
+        assert_eq!(norm[0]["function"]["name"], "read_file");
+        assert_eq!(norm[0]["function"]["description"], "Read file");
+        assert_eq!(norm[0]["function"]["parameters"]["required"][0], "path");
+        assert_eq!(norm[1]["function"]["name"], "write_file");
     }
 }
