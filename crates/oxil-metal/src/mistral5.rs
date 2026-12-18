@@ -1,0 +1,100 @@
+//! Safe Rust wrapper over the pure Direct Metal 4 Mistral 5 (`NemoChonk`) execution engine.
+
+use crate::{MetalError, ffi::raw};
+
+pub use raw::{
+    M5BlockDesc, M5DraftOut, M5EngineInitDesc, M5ExpertDesc, M5LinearDesc, M5MemStats, M5MtpDesc,
+    M5StepOut, M5TensorRef,
+};
+
+/// Compiles all 27 Mistral 5 Metal 3/4 shaders into the binary archive and runs the MXFP4 kernel self-test.
+#[must_use]
+pub fn selftest() -> bool {
+    raw::oxil_metal_m5_selftest()
+}
+
+/// Owned handle to a zero-copy Direct Metal 4 Mistral 5 engine (`Send + Sync`, mutex-guarded in C++).
+pub struct Mistral5MetalEngine {
+    handle: u64,
+}
+
+impl Mistral5MetalEngine {
+    /// Creates a Direct Metal 4 Mistral 5 engine from validated shard paths and tensor offsets.
+    pub fn create(init: &M5EngineInitDesc) -> Result<Self, MetalError> {
+        let handle = raw::oxil_metal_m5_create(init)?;
+        Ok(Self { handle })
+    }
+
+    /// Resets GDP recurrent/conv states and DSA/MTP KV cache lengths to `0`.
+    pub fn reset_cache(&self) -> Result<(), MetalError> {
+        raw::oxil_metal_m5_reset_cache(self.handle)?;
+        Ok(())
+    }
+
+    /// Runs a forward pass on `tokens` (`1..=512` tokens for prefill, `1` for decode, `1..=4` for verify).
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    pub fn forward(
+        &self,
+        tokens: &[u32],
+        copy_last_logits: bool,
+        copy_all_logits: bool,
+        save_spec_snapshots: bool,
+        sync_mtp_prefill: bool,
+        out_logits: &mut [f32],
+    ) -> Result<M5StepOut, MetalError> {
+        Ok(raw::oxil_metal_m5_forward(
+            self.handle,
+            tokens,
+            copy_last_logits,
+            copy_all_logits,
+            save_spec_snapshots,
+            sync_mtp_prefill,
+            out_logits,
+        )?)
+    }
+
+    /// Runs `depth` (`1..=3`) sequential MTP draft steps in a single Metal 4 command buffer.
+    pub fn mtp_draft(&self, first_token: u32, depth: u32) -> Result<M5DraftOut, MetalError> {
+        Ok(raw::oxil_metal_m5_mtp_draft(
+            self.handle,
+            first_token,
+            depth,
+        )?)
+    }
+
+    /// Commits `accepted_tokens` (`1..=L`) from the last speculative verify step and syncs MTP KV cache.
+    pub fn commit_spec(&self, accepted_tokens: &[u32]) -> Result<(), MetalError> {
+        raw::oxil_metal_m5_commit_spec(self.handle, accepted_tokens)?;
+        Ok(())
+    }
+
+    /// Returns live memory usage, KV positions, and Metal 4 status.
+    pub fn mem_stats(&self) -> Result<M5MemStats, MetalError> {
+        Ok(raw::oxil_metal_m5_mem_stats(self.handle)?)
+    }
+
+    /// Copies the last committed post-norm hidden state `[dim]` into `out_hidden` (FP32).
+    pub fn copy_last_hidden(&self, out_hidden: &mut [f32]) -> Result<(), MetalError> {
+        raw::oxil_metal_m5_copy_last_hidden(self.handle, out_hidden)?;
+        Ok(())
+    }
+}
+
+impl Drop for Mistral5MetalEngine {
+    fn drop(&mut self) {
+        raw::oxil_metal_m5_destroy(self.handle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m5_metal4_shaders_and_mxfp4_selftest() {
+        assert!(
+            selftest(),
+            "Mistral 5 Metal 4 shader compilation + MXFP4 selftest failed"
+        );
+    }
+}

@@ -26,6 +26,18 @@ fn main() {
         "cpp/oxil_qwen4_fitq.mm",
         "cpp/oxil_v018_verify.mm",
         "cpp/oxil_v019_verify.mm",
+        "cpp/oxil_mistral5.hpp",
+        "cpp/oxil_mistral5_runtime.hpp",
+        "cpp/oxil_mistral5_init.mm",
+        "cpp/oxil_mistral5_residency.mm",
+        "cpp/oxil_mistral5_ops.mm",
+        "cpp/oxil_mistral5_exec.mm",
+        "cpp/shaders/mistral5_common.hpp",
+        "cpp/shaders/mistral5_linear.hpp",
+        "cpp/shaders/mistral5_gdp.hpp",
+        "cpp/shaders/mistral5_dsa.hpp",
+        "cpp/shaders/mistral5_moe.hpp",
+        "cpp/shaders/mistral5_moe_grouped.hpp",
         "cpp/shaders/qgemm_m3.hpp",
         "cpp/shaders/qgemm_m3_argmax.hpp",
         "cpp/shaders/qgemm_m3_qmv.hpp",
@@ -69,6 +81,10 @@ fn main() {
         .file("cpp/oxil_qwen4_fitq.mm")
         .file("cpp/oxil_v018_verify.mm")
         .file("cpp/oxil_v019_verify.mm")
+        .file("cpp/oxil_mistral5_init.mm")
+        .file("cpp/oxil_mistral5_residency.mm")
+        .file("cpp/oxil_mistral5_ops.mm")
+        .file("cpp/oxil_mistral5_exec.mm")
         .include("cpp")
         .flag("-fobjc-arc")
         .flag_if_supported("-std=c++20")

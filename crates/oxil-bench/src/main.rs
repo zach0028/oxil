@@ -4,6 +4,10 @@ mod batch_bench;
 mod dflash_compare;
 mod hypic_bench;
 mod metrics;
+mod mistral5_bench;
+mod mistral5_oracle;
+mod mistral5_oracle_math;
+mod mistral5_quant;
 mod oracle;
 mod qwen4_verify;
 
@@ -15,6 +19,8 @@ use batch_bench::{BatchBenchOpts, run_batch_bench};
 use clap::{Parser, Subcommand};
 use hypic_bench::{HypicBenchOpts, run_hypic_bench};
 use metrics::{LatencySummary, QualityGate, SmokeBenchReport};
+use mistral5_bench::{Mistral5BenchOpts, run_mistral5_bench};
+use mistral5_quant::run_mistral5_quant_q3;
 use oracle::{OracleOpts, run_oracle};
 use oxil_backend::{ComputeBackend, MlxBackend, TensorShape};
 use oxil_engine::current_phys_footprint;
@@ -191,6 +197,51 @@ enum Command {
         #[arg(long, default_value_t = false)]
         no_warmup: bool,
     },
+    /// Benchmarks & audits Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`) on Direct Metal 4.
+    Mistral5 {
+        /// Path to the local Mistral 5 checkpoint directory (`params.json` + `tekken.json`).
+        #[arg(long)]
+        model_dir: PathBuf,
+        /// Mode: `parity`, `speed`, `niah`, or `soak`.
+        #[arg(long, default_value = "parity")]
+        mode: String,
+        /// DSA KV cache mode (`fp8` or `tq4`).
+        #[arg(long, default_value = "fp8")]
+        kv_quant: String,
+        /// Prefill chunk size (`1..=512`, default `512` for grouped MoE + MMA saturation).
+        #[arg(long, default_value_t = 512)]
+        chunk_size: usize,
+        /// Max decode tokens per test.
+        #[arg(long, default_value_t = 128)]
+        max_tokens: usize,
+        /// Target context length for `niah` mode (e.g. `32768`, `131072`, `524288`).
+        #[arg(long, default_value_t = 32768)]
+        ctx_len: usize,
+        /// Keep `qscale_weight` trunk layers in BF16 instead of FP8 on load.
+        #[arg(long, default_value_t = false)]
+        no_fp8_trunk: bool,
+        /// Disable integrated `MTP depth=3` speculative decoding.
+        #[arg(long, default_value_t = false)]
+        no_mtp: bool,
+        /// Optional path to dump FP32 first-token logits for external KL comparison.
+        #[arg(long)]
+        dump_logits: Option<PathBuf>,
+        /// Optional path to reference FP32 logits `.f32` file for KL comparison.
+        #[arg(long)]
+        compare_logits: Option<PathBuf>,
+        /// Number of turns in `soak` mode.
+        #[arg(long, default_value_t = 12)]
+        soak_turns: usize,
+    },
+    /// Quantizes Mistral 5 MXFP4 checkpoint into `Q3-Mixed` (`3-bit` affine `gs=64` trunk experts + MXFP4 MTP).
+    Mistral5Quant {
+        /// Input native Mistral 5 checkpoint directory.
+        #[arg(long)]
+        input_dir: PathBuf,
+        /// Output directory for `Q3-Mixed` pack.
+        #[arg(long)]
+        output_dir: PathBuf,
+    },
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -341,6 +392,49 @@ fn main() -> Result<(), Box<dyn Error>> {
                 warmup: !no_warmup,
             })?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Some(Command::Mistral5 {
+            model_dir,
+            mode,
+            kv_quant,
+            chunk_size,
+            max_tokens,
+            ctx_len,
+            no_fp8_trunk,
+            no_mtp,
+            dump_logits,
+            compare_logits,
+            soak_turns,
+        }) => {
+            let kv_mode = match kv_quant.to_ascii_lowercase().as_str() {
+                "fp8" => oxil_models::Mistral5KvMode::Fp8,
+                "tq4" | "turboquant4" => oxil_models::Mistral5KvMode::Tq4,
+                other => {
+                    return Err(format!(
+                        "unsupported mistral5 --kv-quant '{other}' (expected 'fp8' or 'tq4')"
+                    )
+                    .into());
+                }
+            };
+            run_mistral5_bench(&Mistral5BenchOpts {
+                model_dir,
+                mode,
+                kv_mode,
+                chunk_size,
+                max_tokens,
+                ctx_len,
+                quantize_trunk_fp8: !no_fp8_trunk,
+                enable_mtp: !no_mtp,
+                dump_logits,
+                compare_logits,
+                soak_turns,
+            })?;
+        }
+        Some(Command::Mistral5Quant {
+            input_dir,
+            output_dir,
+        }) => {
+            run_mistral5_quant_q3(&input_dir, &output_dir)?;
         }
         None => run_smoke(cli.dim, cli.iters)?,
     }

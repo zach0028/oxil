@@ -297,10 +297,191 @@ pub(crate) mod raw {
         taps_is_f16: bool,
     }
 
+    #[derive(Clone, Default)]
+    struct M5TensorRef {
+        shard_idx: u32,
+        byte_offset: u64,
+        dtype: u32,
+    }
+
+    #[derive(Clone, Default)]
+    struct M5LinearDesc {
+        w_shard: u32,
+        w_offset: u64,
+        s_shard: u32,
+        s_offset: u64,
+        out_dim: u32,
+        in_dim: u32,
+        format: u32,
+    }
+
+    #[derive(Clone, Default)]
+    struct M5ExpertDesc {
+        w1_shard: u32,
+        w1_off: u64,
+        s1_shard: u32,
+        s1_off: u64,
+        b1_shard: u32,
+        b1_off: u64,
+        w2_shard: u32,
+        w2_off: u64,
+        s2_shard: u32,
+        s2_off: u64,
+        b2_shard: u32,
+        b2_off: u64,
+    }
+
+    #[derive(Clone, Default)]
+    struct M5BlockDesc {
+        block_idx: u32,
+        is_dsa: bool,
+        ffn_kind: u8,
+        use_sparse: bool,
+        has_indexer: bool,
+        attn_read_logit: M5TensorRef,
+        attn_write_logit: M5TensorRef,
+        attn_ret_logit: M5TensorRef,
+        attn_norm: M5TensorRef,
+        gdp_wq: M5LinearDesc,
+        gdp_wk: M5LinearDesc,
+        gdp_wv: M5LinearDesc,
+        gdp_wo_gate: M5LinearDesc,
+        gdp_w_decay: M5LinearDesc,
+        gdp_w_beta: M5LinearDesc,
+        gdp_wo: M5LinearDesc,
+        gdp_q_conv: M5TensorRef,
+        gdp_k_conv: M5TensorRef,
+        gdp_v_conv: M5TensorRef,
+        gdp_a_log: M5TensorRef,
+        gdp_dt_bias: M5TensorRef,
+        gdp_o_norm: M5TensorRef,
+        dsa_wq: M5LinearDesc,
+        dsa_wk: M5LinearDesc,
+        dsa_wv: M5LinearDesc,
+        dsa_wo: M5LinearDesc,
+        idx_q_ln_w: M5TensorRef,
+        idx_q_ln_b: M5TensorRef,
+        idx_k_ln_w: M5TensorRef,
+        idx_k_ln_b: M5TensorRef,
+        idx_wq_b: M5LinearDesc,
+        idx_wk: M5LinearDesc,
+        idx_w_proj: M5LinearDesc,
+        ffn_read_logit: M5TensorRef,
+        ffn_write_logit: M5TensorRef,
+        ffn_ret_logit: M5TensorRef,
+        ffn_norm: M5TensorRef,
+        dense_w1: M5LinearDesc,
+        dense_w2: M5LinearDesc,
+        shortcut_read_logit: M5TensorRef,
+        shortcut_norm: M5TensorRef,
+        moe_gate: M5LinearDesc,
+        moe_router_bias: M5TensorRef,
+        moe_down: M5LinearDesc,
+        moe_up: M5LinearDesc,
+        moe_latent_norm: M5TensorRef,
+        shared_w1: M5LinearDesc,
+        shared_w2: M5LinearDesc,
+        experts_is_q3: bool,
+        experts: Vec<M5ExpertDesc>,
+    }
+
+    #[derive(Clone, Default)]
+    struct M5MtpDesc {
+        enabled: bool,
+        depth: u32,
+        is_moe: bool,
+        shortcut_moe: bool,
+        norm_e: M5TensorRef,
+        norm_h: M5TensorRef,
+        final_norm: M5TensorRef,
+        input_proj: M5LinearDesc,
+        attn_norm: M5TensorRef,
+        ffn_norm: M5TensorRef,
+        dsa_wq: M5LinearDesc,
+        dsa_wk: M5LinearDesc,
+        dsa_wv: M5LinearDesc,
+        dsa_wo: M5LinearDesc,
+        idx_q_ln_w: M5TensorRef,
+        idx_q_ln_b: M5TensorRef,
+        idx_k_ln_w: M5TensorRef,
+        idx_k_ln_b: M5TensorRef,
+        idx_wq_b: M5LinearDesc,
+        idx_wk: M5LinearDesc,
+        idx_w_proj: M5LinearDesc,
+        shortcut_norm: M5TensorRef,
+        moe_gate: M5LinearDesc,
+        moe_router_bias: M5TensorRef,
+        moe_down: M5LinearDesc,
+        moe_up: M5LinearDesc,
+        moe_latent_norm: M5TensorRef,
+        shared_w1: M5LinearDesc,
+        shared_w2: M5LinearDesc,
+        experts_is_q3: bool,
+        experts: Vec<M5ExpertDesc>,
+    }
+
+    #[derive(Clone)]
+    struct M5EngineInitDesc {
+        shard_paths: Vec<String>,
+        dim: u32,
+        hidden_dim: u32,
+        vocab_size: u32,
+        n_heads: u32,
+        head_dim: u32,
+        num_residuals: u32,
+        gdp_heads: u32,
+        gdp_num_householder: u32,
+        dsa_topk: u32,
+        dsa_idx_heads: u32,
+        dsa_idx_dim: u32,
+        moe_num_experts: u32,
+        moe_top_k: u32,
+        moe_latent_dim: u32,
+        moe_inter_dim: u32,
+        kv_mode: u32,
+        has_gdp_lower_bound: bool,
+        gdp_lower_bound: f32,
+        moe_bias_on_score: bool,
+        quantize_trunk_fp8: bool,
+        norm_eps: f32,
+        dsa_ln_eps: f32,
+        relu2_clamp: f32,
+        wide_max_forget: f32,
+        moe_routed_scale: f32,
+        tok_embeddings: M5TensorRef,
+        wide_readout_logit: M5TensorRef,
+        final_norm: M5TensorRef,
+        lm_head: M5LinearDesc,
+        blocks: Vec<M5BlockDesc>,
+        mtp: M5MtpDesc,
+    }
+
+    struct M5StepOut {
+        argmax_tokens: Vec<u32>,
+        kv_pos: u32,
+        gpu_ms: f64,
+    }
+
+    struct M5DraftOut {
+        draft_tokens: Vec<u32>,
+        gpu_ms: f64,
+    }
+
+    struct M5MemStats {
+        mapped_shard_bytes: u64,
+        owned_weight_bytes: u64,
+        kv_cache_bytes: u64,
+        gdp_state_bytes: u64,
+        kv_pos: u32,
+        mtp_kv_pos: u32,
+        used_metal4: bool,
+    }
+
     unsafe extern "C++" {
         include!("oxil_qgemm.hpp");
         include!("oxil_dflash.hpp");
         include!("oxil_qwen4.hpp");
+        include!("oxil_mistral5.hpp");
 
         fn oxil_metal_probe_caps() -> MetalCapsRaw;
         fn oxil_metal_selftest() -> bool;
@@ -454,5 +635,25 @@ pub(crate) mod raw {
 
         fn oxil_metal_verify_v018_kernels() -> Result<()>;
         fn oxil_metal_verify_v019_kernels() -> Result<()>;
+
+        fn oxil_metal_m5_selftest() -> bool;
+        fn oxil_metal_m5_create(init: &M5EngineInitDesc) -> Result<u64>;
+        fn oxil_metal_m5_destroy(handle: u64);
+        fn oxil_metal_m5_reset_cache(handle: u64) -> Result<()>;
+        #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+        fn oxil_metal_m5_forward(
+            handle: u64,
+            tokens: &[u32],
+            copy_last_logits: bool,
+            copy_all_logits: bool,
+            save_spec_snapshots: bool,
+            sync_mtp_prefill: bool,
+            out_logits: &mut [f32],
+        ) -> Result<M5StepOut>;
+        fn oxil_metal_m5_mtp_draft(handle: u64, first_token: u32, depth: u32)
+        -> Result<M5DraftOut>;
+        fn oxil_metal_m5_commit_spec(handle: u64, accepted_tokens: &[u32]) -> Result<()>;
+        fn oxil_metal_m5_mem_stats(handle: u64) -> Result<M5MemStats>;
+        fn oxil_metal_m5_copy_last_hidden(handle: u64, out_hidden: &mut [f32]) -> Result<()>;
     }
 }

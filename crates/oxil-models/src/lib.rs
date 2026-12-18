@@ -5,6 +5,7 @@ mod config;
 pub mod fitq;
 mod media;
 mod media_video;
+pub mod mistral5;
 mod mmap_file;
 mod mmap_weights;
 mod pretokenize;
@@ -41,6 +42,11 @@ pub use media::{
     preprocess_media, smart_resize,
 };
 pub use media_video::MediaExpansion;
+pub use mistral5::{
+    Mistral5Config, Mistral5DecodeStats, Mistral5ExpertFormat, Mistral5KvMode, Mistral5LoadOptions,
+    Mistral5Model, Mistral5SampleParams, TekkenTokenizer, encode_mistral5_chat,
+    parse_mistral5_completion,
+};
 pub use mmap_file::{MmapFile, MmapTensor2D, PreadFile, SafetensorsMmap, TensorMeta};
 pub use mmap_weights::{MmapQuantizedTable, gather_sharded_rows};
 pub use pretokenize::Utf8StreamDecoder;

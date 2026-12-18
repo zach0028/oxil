@@ -13,10 +13,10 @@ use oxil_engine::{
     default_hot_pool_bytes, default_hot_pool_slots, default_memory_ceiling, physical_memory_bytes,
 };
 use oxil_models::{
-    KvQuantMode, ModelArchitecture, ModelConfig, PleOffloadMode, ReasoningEffort,
-    ResolvedPleBacking, ResolvedVisionMode, VisionMode, discover_model_dirs,
+    KvQuantMode, Mistral5Config, Mistral5KvMode, ModelArchitecture, ModelConfig, PleOffloadMode,
+    ReasoningEffort, ResolvedPleBacking, ResolvedVisionMode, VisionMode, discover_model_dirs,
 };
-use oxil_server::{AppState, ServerDefaults, build_router};
+use oxil_server::{AppState, ServerDefaults, build_router, serve_mistral5};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -551,6 +551,22 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         KvQuantArg::Tq4 => KvQuantMode::TurboQuant4,
         KvQuantArg::Bf16 => KvQuantMode::Bf16,
     };
+
+    if !cli.no_load && Mistral5Config::is_mistral5_dir(&model_root) {
+        let m5_kv = match cli.kv_quant {
+            KvQuantArg::Tq4 => Mistral5KvMode::Tq4,
+            KvQuantArg::Bf16 => Mistral5KvMode::Fp8,
+        };
+        return serve_mistral5(
+            &model_root,
+            &cli.host,
+            cli.port,
+            m5_kv,
+            !cli.no_mtp,
+            build_server_defaults(&cli),
+        )
+        .await;
+    }
 
     let (engine, mlx_version) = if cli.no_load {
         let backend = MlxBackend::new()?;

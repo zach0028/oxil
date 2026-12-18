@@ -767,6 +767,7 @@ dependencies = [
  "libc",
  "oxil-backend",
  "oxil-kv",
+ "oxil-metal",
  "regex-syntax",
  "serde",
  "serde_json",

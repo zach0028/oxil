@@ -62,7 +62,7 @@ void OxilCommandStream::ensure_m4_resources() {
     }
     cb_m4_ = [dev newCommandBuffer];
     MTL4ArgumentTableDescriptor* atd = [[MTL4ArgumentTableDescriptor alloc] init];
-    atd.maxBufferBindCount = 16;
+    atd.maxBufferBindCount = 24;
     NSError* err = nil;
     arg_table_ = [dev newArgumentTableWithDescriptor:atd error:&err];
     event_m4_ = [dev newSharedEvent];

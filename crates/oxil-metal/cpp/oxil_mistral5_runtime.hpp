@@ -1,0 +1,451 @@
+#pragma once
+
+#include "oxil_arena.hpp"
+#include "oxil_context.hpp"
+#include "oxil_encoder.hpp"
+#include "oxil_mistral5.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#endif
+
+namespace oxil::metal {
+
+#ifdef __OBJC__
+
+struct M5MappedWindow {
+  std::size_t file_start = 0;
+  std::size_t file_end = 0;
+  id<MTLBuffer> buf = nil;
+  std::uint64_t gpu_addr = 0;
+};
+
+struct M5MappedShard {
+  void* mmap_ptr = nullptr;
+  std::size_t mmap_len = 0;
+  std::vector<M5MappedWindow> windows;       // 2 GiB zero-copy NoCopy windows
+  std::vector<id<MTLBuffer>> straddle_bufs;  // rare zero-copy NoCopy views for boundary tensors
+};
+
+struct M5ExecStage {
+  std::uint32_t block_begin = 0;
+  std::uint32_t block_end = 0;
+  bool includes_embed = false;
+  bool includes_head = false;
+  std::vector<id<MTLBuffer>> weight_bufs;
+#if OXIL_HAS_METAL32_SDK
+  id<MTLResidencySet> res_set API_AVAILABLE(macos(15.0)) = nil;
+#endif
+};
+
+struct M5GpuLinear {
+  id<MTLBuffer> w_buf = nil;
+  std::size_t w_off = 0;
+  id<MTLBuffer> s_buf = nil;
+  std::size_t s_off = 0;
+  std::uint32_t out_dim = 0;
+  std::uint32_t in_dim = 0;
+  std::uint8_t is_fp8 = 0;  // 0 = BF16, 1 = FP8 E4M3 + UE8M0 uint8 block-32
+};
+
+struct M5BufRef {
+  id<MTLBuffer> buf = nil;
+  std::size_t off = 0;
+};
+
+struct M5HostExpertLoc {
+  const std::uint8_t* w1 = nullptr;
+  const std::uint8_t* s1 = nullptr;
+  const std::uint8_t* w2 = nullptr;
+  const std::uint8_t* s2 = nullptr;
+};
+
+struct M5GpuBlock {
+  std::uint32_t block_idx = 0;
+  bool is_dsa = false;       // false = GDP, true = DSA
+  std::uint8_t ffn_kind = 0; // 0 = None, 1 = Dense, 2 = ShortcutMoE
+  bool use_sparse = false;
+  bool has_indexer = false;
+  std::uint32_t gdp_idx = 0; // index into gdp_states if !is_dsa
+  std::uint32_t dsa_idx = 0; // index into dsa_caches if is_dsa
+
+  // Wide residual + norms
+  M5BufRef attn_read_logit;
+  M5BufRef attn_write_logit;
+  M5BufRef attn_ret_logit;
+  M5BufRef attn_norm;
+
+  // GDP projections & params
+  M5GpuLinear gdp_wq, gdp_wk, gdp_wv, gdp_wo_gate, gdp_w_decay, gdp_w_beta, gdp_wo;
+  M5BufRef gdp_q_conv, gdp_k_conv, gdp_v_conv, gdp_a_log, gdp_dt_bias, gdp_o_norm;
+
+  // DSA projections & indexer
+  M5GpuLinear dsa_wq, dsa_wk, dsa_wv, dsa_wo;
+  M5BufRef idx_q_ln_w, idx_q_ln_b, idx_k_ln_w, idx_k_ln_b;
+  M5GpuLinear idx_wq_b, idx_wk, idx_w_proj;
+
+  // Optional FFN / Shortcut MoE
+  M5BufRef ffn_read_logit;
+  M5BufRef ffn_write_logit;
+  M5BufRef ffn_ret_logit;
+  M5BufRef ffn_norm;
+  M5GpuLinear dense_w1, dense_w2;
+
+  M5BufRef shortcut_read_logit;
+  M5BufRef shortcut_norm;
+  M5GpuLinear moe_gate;
+  M5BufRef moe_router_bias_f32;  // [512] FP32
+  M5GpuLinear moe_down, moe_up;
+  M5BufRef moe_latent_norm;
+  M5GpuLinear shared_w1, shared_w2;
+  id<MTLBuffer> expert_ptrs_buf = nil;  // [512] M5Mxfp4ExpertPtrs OR M5Q3ExpertPtrs
+  bool experts_is_q3 = false;
+  bool stream_experts_ondemand = false;
+  std::vector<M5HostExpertLoc> host_mxfp4_experts;
+};
+
+struct M5GpuMtp {
+  bool enabled = false;
+  std::uint32_t depth = 0;
+  bool is_moe = false;
+  bool shortcut_moe = false;
+  M5BufRef norm_e, norm_h, final_norm;
+  M5GpuLinear input_proj;
+  M5BufRef attn_norm, ffn_norm;
+  M5GpuLinear dsa_wq, dsa_wk, dsa_wv, dsa_wo;
+  M5BufRef idx_q_ln_w, idx_q_ln_b, idx_k_ln_w, idx_k_ln_b;
+  M5GpuLinear idx_wq_b, idx_wk, idx_w_proj;
+  M5BufRef shortcut_norm;
+  M5GpuLinear moe_gate;
+  M5BufRef moe_router_bias_f32;
+  M5GpuLinear moe_down, moe_up;
+  M5BufRef moe_latent_norm;
+  M5GpuLinear shared_w1, shared_w2;
+  id<MTLBuffer> expert_ptrs_buf = nil;
+  bool experts_is_q3 = false;
+};
+
+struct M5GdpLayerState {
+  id<MTLBuffer> conv_state = nil;      // [3, 16896] BF16
+  id<MTLBuffer> ssm_state = nil;       // [24, 64, 128] FP32
+  id<MTLBuffer> step_conv_snap = nil;  // [4, 3, 16896] BF16 (speculative verify)
+  id<MTLBuffer> step_ssm_snap = nil;   // [4, 24, 64, 128] FP32 (speculative verify)
+};
+
+struct M5DsaLayerCache {
+  id<MTLBuffer> kv_buf = nil;    // [cap, 528 or 288] uint8
+  id<MTLBuffer> idx_k_buf = nil; // [cap, 132] uint8
+  std::uint32_t cap = 0;
+};
+
+struct Mistral5PsoTable {
+  bool initialized = false;
+  id<MTLComputePipelineState> embed_init = nil;
+  id<MTLComputePipelineState> wide_read_norm = nil;
+  id<MTLComputePipelineState> wide_write = nil;
+  id<MTLComputePipelineState> rmsnorm = nil;
+  id<MTLComputePipelineState> mtp_concat_norm = nil;
+  id<MTLComputePipelineState> add_bf16 = nil;
+  id<MTLComputePipelineState> bf16_gemv = nil;
+  id<MTLComputePipelineState> bf16_gemv_t4 = nil;
+  id<MTLComputePipelineState> fp8_gemv = nil;
+  id<MTLComputePipelineState> fp8_gemv_t4 = nil;
+  id<MTLComputePipelineState> bf16_gemm_mma = nil;
+  id<MTLComputePipelineState> fp8_gemm_mma = nil;
+  id<MTLComputePipelineState> argmax_s1 = nil;
+  id<MTLComputePipelineState> argmax_s2 = nil;
+  id<MTLComputePipelineState> gdp_prep = nil;
+  id<MTLComputePipelineState> gdp_recur_h3 = nil;
+  id<MTLComputePipelineState> gdp_gated_rmsnorm = nil;
+  id<MTLComputePipelineState> layernorm = nil;
+  id<MTLComputePipelineState> dsa_idx_k_write = nil;
+  id<MTLComputePipelineState> dsa_kv_write = nil;
+  id<MTLComputePipelineState> dsa_idx_scores = nil;
+  id<MTLComputePipelineState> dsa_topk_select = nil;
+  id<MTLComputePipelineState> dsa_attn_splitk = nil;
+  id<MTLComputePipelineState> dsa_attn_reduce = nil;
+  id<MTLComputePipelineState> moe_router = nil;
+  id<MTLComputePipelineState> moe_w1_mxfp4 = nil;
+  id<MTLComputePipelineState> moe_w2_mxfp4 = nil;
+  id<MTLComputePipelineState> moe_w1_q3 = nil;
+  id<MTLComputePipelineState> moe_w2_q3 = nil;
+  id<MTLComputePipelineState> moe_bucket_slots = nil;
+  id<MTLComputePipelineState> moe_w1_mxfp4_grp = nil;
+  id<MTLComputePipelineState> moe_w2_mxfp4_grp = nil;
+  id<MTLComputePipelineState> moe_w1_q3_grp = nil;
+  id<MTLComputePipelineState> moe_w2_q3_grp = nil;
+  id<MTLComputePipelineState> moe_w2_reduce = nil;
+};
+
+Mistral5PsoTable& mistral5_psos();
+
+struct Mistral5EngineImpl {
+  std::mutex mu;
+  // Config
+  std::uint32_t dim = 3072;
+  std::uint32_t hidden_dim = 12288;
+  std::uint32_t vocab_size = 262144;
+  std::uint32_t n_heads = 16;
+  std::uint32_t head_dim = 256;
+  std::uint32_t num_residuals = 3;
+  std::uint32_t gdp_heads = 24;
+  std::uint32_t gdp_hh = 3;
+  std::uint32_t dsa_topk = 2048;
+  std::uint32_t dsa_idx_heads = 4;
+  std::uint32_t dsa_idx_dim = 128;
+  std::uint32_t moe_num_experts = 512;
+  std::uint32_t moe_top_k = 10;
+  std::uint32_t moe_latent_dim = 768;
+  std::uint32_t moe_inter_dim = 4096;
+  std::uint32_t kv_mode = 0;  // 0 = FP8 (528 B/row), 1 = TQ4 (288 B/row)
+  bool has_gdp_lower_bound = false;
+  float gdp_lower_bound = -20.0f;
+  bool moe_bias_on_score = true;
+  float norm_eps = 1e-5f;
+  float dsa_ln_eps = 1e-6f;
+  float relu2_clamp = 16.0f;
+  float wide_max_forget = 0.1f;
+  float moe_routed_scale = 3.16f;
+
+  // Mapped shard buffers (zero-copy mmap NoCopy MTLBuffers)
+  std::vector<M5MappedShard> shards;
+  // Owned converted buffers (FP8 packed trunk weights + small-tensor slabs + expert ptr tables)
+  std::vector<id<MTLBuffer>> owned_weight_bufs;
+  std::size_t small_slab_cursor = 0;
+  id<MTLBuffer> active_small_slab = nil;
+  std::uint64_t owned_weight_bytes = 0;
+  std::uint64_t mapped_shard_bytes = 0;
+
+  // Model weights
+  std::uint32_t tok_emb_shard = 0;
+  std::size_t tok_emb_file_off = 0;
+  M5BufRef tok_embeddings;
+  M5BufRef wide_readout_logit;
+  M5BufRef final_norm;
+  M5GpuLinear lm_head;
+  std::vector<M5GpuBlock> blocks;
+  M5GpuMtp mtp;
+
+  // Live KV / recurrent caches
+  std::vector<M5GdpLayerState> gdp_states;
+  std::vector<M5DsaLayerCache> dsa_caches;
+  M5DsaLayerCache mtp_dsa_cache;
+  std::uint32_t kv_pos = 0;
+  std::uint32_t mtp_kv_pos = 0;
+  std::uint32_t last_spec_len = 0;
+  bool mtp_step0_synced = false;
+
+  // On-demand expert staging for overflow MXFP4 layers on 64 GB Macs (zero SSD thrashing!)
+  id<MTLBuffer> staged_experts_buf = nil;
+  std::size_t staged_experts_cap = 0;   // capacity in number of experts
+  id<MTLBuffer> staged_eptrs_buf = nil; // [512] M5Mxfp4ExpertPtrs
+
+  // Saved hidden states for MTP drafting & speculative commit
+  id<MTLBuffer> last_hidden_buf = nil;   // [4, dim] BF16 (last step's post-norm hidden states)
+  id<MTLBuffer> saved_hidden_buf = nil;  // [1, dim] BF16 (committed target hidden state at kv_pos - 1)
+  id<MTLBuffer> mtp_work_hidden = nil;   // [1, dim] BF16 (MTP sequential hidden state)
+  id<MTLBuffer> tok_id_buf = nil;        // [256] uint32
+  id<MTLBuffer> logits_buf = nil;        // [4, vocab_size] FP32
+  id<MTLBuffer> argmax_v_buf = nil;      // [4, 256] FP32
+  id<MTLBuffer> argmax_i_buf = nil;      // [4, 256] uint32
+  id<MTLBuffer> argmax_out_buf = nil;    // [4] uint32
+
+  // Activation scratch arena (reused across all layers & steps, resized on T change)
+  id<MTLBuffer> scratch_buf = nil;
+  std::size_t scratch_cap = 0;
+  // Dynamic DSA score scratch [T, total_kv] FP32 for long context (> 2048)
+  id<MTLBuffer> dsa_scores_buf = nil;
+  std::size_t dsa_scores_cap = 0;
+
+  // Dedicated Metal 4 / Metal 3 command stream + stage-partitioned residency sets
+  std::unique_ptr<OxilCommandStream> stream;
+  bool use_metal4 = false;
+  std::vector<M5ExecStage> stages;
+  std::vector<id<MTLBuffer>> mtp_weight_bufs;
+#if OXIL_HAS_METAL32_SDK
+  id<MTLResidencySet> mtp_res_set API_AVAILABLE(macos(15.0)) = nil;
+  bool engine_res_dirty = true;
+#endif
+
+  ~Mistral5EngineImpl();
+  void ensure_kv_capacity(std::uint32_t needed_pos, bool include_mtp);
+  void ensure_scratch(std::uint32_t T, std::uint32_t total_kv);
+  void sync_residency_and_attach_stage(OxilCommandStream& s, std::size_t stage_idx);
+  void sync_residency_and_attach_mtp(OxilCommandStream& s);
+};
+
+// Scratch memory layout inside `eng.scratch_buf` for one forward pass of `T` tokens.
+struct M5ScratchLayout {
+  std::size_t streams;
+  std::size_t norm1;
+  std::size_t norm2;
+  std::size_t upd1;
+  std::size_t upd2;
+  std::size_t final_h_prev;
+  std::size_t final_h;
+  std::size_t ws0, ws1, ws2, ws3, ws4, ws5, ws6, ws7, ws8, ws9, ws10, ws11, ws12;
+  std::size_t total_bytes;
+};
+
+Mistral5EngineImpl* lookup_m5_engine(std::uint64_t handle);
+
+// Zero-copy window + small-tensor slab resolvers & stage partitioner (`oxil_mistral5_residency.mm`)
+M5BufRef m5_resolve_buf_ref(
+    Mistral5EngineImpl& eng,
+    id<MTLDevice> dev,
+    const M5TensorRef& r,
+    std::size_t byte_len,
+    std::vector<id<MTLBuffer>>& used_bufs);
+
+M5GpuLinear m5_resolve_linear(
+    Mistral5EngineImpl& eng,
+    id<MTLDevice> dev,
+    const M5LinearDesc& d,
+    bool quantize_bf16_to_fp8,
+    std::vector<id<MTLBuffer>>& used_bufs);
+
+id<MTLBuffer> m5_build_expert_ptrs_buf(
+    Mistral5EngineImpl& eng,
+    id<MTLDevice> dev,
+    const rust::Vec<M5ExpertDesc>& experts,
+    bool is_q3,
+    std::vector<id<MTLBuffer>>& used_bufs);
+
+M5BufRef m5_build_router_bias_f32(
+    Mistral5EngineImpl& eng,
+    id<MTLDevice> dev,
+    const M5TensorRef& r,
+    std::uint32_t num_experts,
+    std::vector<id<MTLBuffer>>& used_bufs);
+
+void m5_dedup_bufs(std::vector<id<MTLBuffer>>& v);
+
+void m5_build_stages(
+    Mistral5EngineImpl& eng,
+    const std::vector<std::vector<id<MTLBuffer>>>& dense_block_bufs,
+    const std::vector<std::vector<id<MTLBuffer>>>& expert_block_bufs,
+    const std::vector<id<MTLBuffer>>& head_bufs);
+
+void m5_ensure_staged_experts(Mistral5EngineImpl& eng, std::size_t n_experts);
+
+void m5_ensure_exact_scratch(
+    Mistral5EngineImpl& e, std::uint32_t T, std::uint32_t total_kv, M5ScratchLayout& L);
+
+// Helper dispatchers shared between ops/exec/selftest
+void m5_encode_linear(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    id<MTLBuffer> x_buf, std::size_t x_off,
+    const M5GpuLinear& lin,
+    id<MTLBuffer> y_buf, std::size_t y_off,
+    std::uint32_t T,
+    bool apply_relu2,
+    bool out_f32,
+    float clamp_scale);
+
+void m5_encode_rmsnorm(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    id<MTLBuffer> x_buf, std::size_t x_off,
+    id<MTLBuffer> res_buf, std::size_t res_off,
+    const M5BufRef& w,
+    id<MTLBuffer> out_buf, std::size_t out_off,
+    std::uint32_t T, std::uint32_t D, bool add_res, float eps);
+
+void m5_encode_argmax(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    id<MTLBuffer> logits,
+    id<MTLBuffer> blk_v,
+    id<MTLBuffer> blk_i,
+    id<MTLBuffer> out_ids,
+    std::size_t out_ids_off,
+    std::uint32_t T,
+    std::uint32_t V);
+
+void m5_encode_gdp_core(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const Mistral5EngineImpl& e,
+    const M5GpuBlock& b,
+    const M5GdpLayerState& st,
+    id<MTLBuffer> x_buf, std::size_t x_off,
+    id<MTLBuffer> out_buf, std::size_t out_off,
+    const M5ScratchLayout& L,
+    std::uint32_t T,
+    bool save_snaps);
+
+void m5_encode_dsa_core(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const Mistral5EngineImpl& e,
+    const M5GpuLinear& wq, const M5GpuLinear& wk, const M5GpuLinear& wv, const M5GpuLinear& wo,
+    bool has_indexer, bool use_sparse,
+    const M5BufRef& iq_ln_w, const M5BufRef& iq_ln_b,
+    const M5BufRef& ik_ln_w, const M5BufRef& ik_ln_b,
+    const M5GpuLinear& i_wqb, const M5GpuLinear& i_wk, const M5GpuLinear& i_wproj,
+    const M5DsaLayerCache& cache,
+    id<MTLBuffer> x_buf, std::size_t x_off,
+    id<MTLBuffer> out_buf, std::size_t out_off,
+    const M5ScratchLayout& L,
+    std::uint32_t T,
+    std::uint32_t pos_start);
+
+void m5_encode_moe_router_and_shared(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const Mistral5EngineImpl& e,
+    const M5GpuLinear& gate, const M5BufRef& router_bias_f32,
+    const M5GpuLinear& down,
+    const M5GpuLinear& shared_w1, const M5GpuLinear& shared_w2,
+    id<MTLBuffer> ffn_in_buf, std::size_t ffn_in_off,
+    id<MTLBuffer> shortcut_in_buf, std::size_t shortcut_in_off,
+    id<MTLBuffer> shared_out_buf, std::size_t shared_out_off,
+    const M5ScratchLayout& L,
+    std::uint32_t T);
+
+void m5_encode_moe_routed_tail(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const Mistral5EngineImpl& e,
+    const M5GpuLinear& up, const M5BufRef& latent_norm,
+    id<MTLBuffer> expert_ptrs_buf, bool experts_is_q3,
+    id<MTLBuffer> routed_out_buf, std::size_t routed_out_off,
+    const M5ScratchLayout& L,
+    std::uint32_t T);
+
+void m5_encode_moe_core(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const Mistral5EngineImpl& e,
+    const M5GpuLinear& gate, const M5BufRef& router_bias_f32,
+    const M5GpuLinear& down, const M5GpuLinear& up, const M5BufRef& latent_norm,
+    const M5GpuLinear& shared_w1, const M5GpuLinear& shared_w2,
+    id<MTLBuffer> expert_ptrs_buf, bool experts_is_q3,
+    id<MTLBuffer> ffn_in_buf, std::size_t ffn_in_off,
+    id<MTLBuffer> shortcut_in_buf, std::size_t shortcut_in_off,
+    id<MTLBuffer> routed_out_buf, std::size_t routed_out_off,
+    id<MTLBuffer> shared_out_buf, std::size_t shared_out_off,
+    const M5ScratchLayout& L,
+    std::uint32_t T);
+
+void m5_encode_mtp_layer(
+    OxilCommandStream& s,
+    const Mistral5PsoTable& psos,
+    const Mistral5EngineImpl& e,
+    id<MTLBuffer> embed_buf, std::size_t embed_off,
+    id<MTLBuffer> h_buf, std::size_t h_off,
+    id<MTLBuffer> out_h_buf, std::size_t out_h_off,
+    const M5ScratchLayout& L,
+    std::uint32_t T,
+    std::uint32_t mtp_pos_start);
+
+#endif
+
+}  // namespace oxil::metal

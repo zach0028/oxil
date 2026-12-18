@@ -4,12 +4,14 @@ mod anthropic;
 mod anthropic_sse;
 mod compat;
 mod constraints;
+mod mistral5_routes;
 mod openai;
 mod routes;
 mod schema;
 mod schema_anthropic;
 mod sse;
 
+pub use mistral5_routes::{Mistral5AppState, build_mistral5_router, serve_mistral5};
 pub use routes::{
     ApiError, AppState, HealthResponse, ModelSummary, ModelsListResponse, ServerDefaults,
     build_router,

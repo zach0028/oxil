@@ -1,6 +1,8 @@
 //! Clean-room direct Apple Metal 3.1/3.2/4.0 execution engine for OXIL hot decode (`zero libmlx`).
 
 mod ffi;
+/// Pure Direct Metal 4 execution engine for Mistral 5 (`NemoChonk`).
+pub mod mistral5;
 
 pub use ffi::raw::{
     DFlashConvDesc, DFlashLayerDesc, DFlashLinearDesc, DFlashPlanDesc, DFlashStepOut,
