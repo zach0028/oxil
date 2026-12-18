@@ -25,6 +25,7 @@ use crate::anthropic::{
 use crate::anthropic_sse::build_anthropic_sse;
 use crate::compat::CompatJson;
 use crate::constraints::resolve_anthropic_constraint;
+use crate::mistral5_batch::M5StreamEvent;
 use crate::mistral5_routes::{Mistral5AppState, prepare_m5_prompt};
 use crate::mistral5_sse::{Mistral5SseParser, safe_prefix_before_tag};
 use crate::routes::ApiError;
@@ -344,41 +345,55 @@ pub(crate) async fn m5_anthropic_messages_handler(
 
     let (tx, rx) = mpsc::unbounded_channel::<GenerationEvent>();
     let cancel = CancellationToken::new();
+    let mut ev_rx = state
+        .batch
+        .submit(prepared, max_tokens, sample, cancel.clone());
     let cancel_bg = cancel.clone();
     let st = Arc::clone(&state);
     let stop_sequences = req.stop_sequences;
 
-    tokio::task::spawn_blocking(move || {
+    tokio::spawn(async move {
         let tx_err = tx.clone();
         let mut driver = Mistral5EventDriver::new(tools, stop_sequences, req_id.0, tx);
         let mut utf8_dec = Utf8StreamDecoder::new();
         let eos = st.model.tokenizer.eos_id().0;
         let mut non_eos_tokens = 0usize;
         let mut hit_eos = false;
-        let cancel_prefill = cancel_bg.clone();
+        let mut done_res: Option<
+            Result<(Mistral5DecodeStats, M5PrefillReport), oxil_models::ModelError>,
+        > = None;
 
-        let res = st.sessions.generate_session_multimodal(
-            &prepared.prompt_ids,
-            prepared.as_multimodal(),
-            max_tokens,
-            sample,
-            |tok| {
-                if cancel_bg.is_cancelled() {
-                    return false;
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                M5StreamEvent::Token(tok) => {
+                    if cancel_bg.is_cancelled() {
+                        continue;
+                    }
+                    if tok == eos {
+                        hit_eos = true;
+                        continue;
+                    }
+                    non_eos_tokens += 1;
+                    let piece = utf8_dec.push_bytes(st.model.tokenizer.token_bytes(TokenId(tok)));
+                    if !driver.push_text(&piece) {
+                        cancel_bg.cancel();
+                    }
                 }
-                if tok == eos {
-                    hit_eos = true;
-                    return false;
+                M5StreamEvent::Done { stats, prefill } => {
+                    done_res = Some(Ok((stats, prefill)));
+                    break;
                 }
-                non_eos_tokens += 1;
-                let piece = utf8_dec.push_bytes(st.model.tokenizer.token_bytes(TokenId(tok)));
-                driver.push_text(&piece)
-            },
-            || cancel_prefill.is_cancelled(),
-        );
+                M5StreamEvent::Error(err) => {
+                    done_res = Some(Err(err));
+                    break;
+                }
+            }
+        }
 
-        match res {
-            Ok((_, dec_metrics, prefill_rep)) => {
+        match done_res
+            .unwrap_or_else(|| Ok((Mistral5DecodeStats::default(), M5PrefillReport::default())))
+        {
+            Ok((dec_metrics, prefill_rep)) => {
                 let tail_utf8 = utf8_dec.finish();
                 if !tail_utf8.is_empty() {
                     let _ = driver.push_text(&tail_utf8);

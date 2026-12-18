@@ -21,6 +21,12 @@ pub fn verify_hypic_gdp() -> f32 {
     raw_m5::oxil_metal_m5_verify_hypic_gdp()
 }
 
+/// Runs the standalone GPU Metal 4 continuous-batching (`BM=8` MMA + batched GDP) parity self-test.
+#[must_use]
+pub fn verify_batch_kernels() -> f32 {
+    raw_m5::oxil_metal_m5_verify_batch_kernels()
+}
+
 /// Runs the real Mistral 5 FITQ MoE Metal 4 pipeline on synthetic packed expert weights for
 /// exact 0-ULP GPU-vs-CPU parity verification across all 7 trellis codes (`t2..t6`) and `T=1,4,16`.
 #[allow(clippy::too_many_arguments, clippy::similar_names)]
@@ -136,6 +142,24 @@ impl Mistral5MetalEngine {
             mm_embeds_bf16,
             copy_last_logits,
             sync_mtp_prefill,
+            out_logits,
+        )?)
+    }
+
+    /// Executes one lockstep continuous-batching decode step across `B` (`1..=32`) isolated slots,
+    /// returning `[B]` argmax token IDs and optionally copying `[B * vocab_size]` FP32 logits.
+    pub fn forward_batch(
+        &self,
+        slot_ids: &[u32],
+        tokens: &[u32],
+        copy_logits: bool,
+        out_logits: &mut [f32],
+    ) -> Result<Vec<u32>, MetalError> {
+        Ok(raw_m5::oxil_metal_m5_forward_batch(
+            self.handle,
+            slot_ids,
+            tokens,
+            copy_logits,
             out_logits,
         )?)
     }
@@ -371,6 +395,15 @@ mod tests {
         assert!(
             rel_l2.is_finite() && rel_l2 < 1e-3,
             "HYPIC-M5 GDP H=3 GPU affine composition rel L2 error too high: {rel_l2}"
+        );
+    }
+
+    #[test]
+    fn m5_metal4_batch_kernels_exact_parity() {
+        let rel_l2 = verify_batch_kernels();
+        assert!(
+            rel_l2.is_finite() && rel_l2 < 1e-5,
+            "Mistral 5 batched BM=8 MMA parity error too high: {rel_l2}"
         );
     }
 }

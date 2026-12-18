@@ -201,6 +201,11 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> moe_w1_q3_grp = nil;
   id<MTLComputePipelineState> moe_w2_q3_grp = nil;
   id<MTLComputePipelineState> moe_w2_reduce = nil;
+  // Continuous batching (`B = 1..32`) pointer-table GDP & skinny `BM=8` MMA pipelines
+  id<MTLComputePipelineState> gdp_prep_batch = nil;
+  id<MTLComputePipelineState> gdp_recur_h3_batch = nil;
+  id<MTLComputePipelineState> bf16_gemm_m8 = nil;
+  id<MTLComputePipelineState> fp8_gemm_m8 = nil;
 };
 
 Mistral5PsoTable& mistral5_psos();
@@ -294,6 +299,10 @@ struct Mistral5EngineImpl {
   bool hypic_recording = false;
   std::uint32_t hypic_seam_skip = 0;
   std::uint32_t hypic_skip_remaining = 0;
+
+  // Lazy continuous-batching (`B = 1..32`) per-layer GDP state pointer tables (`[32, 32]` u64)
+  id<MTLBuffer> batch_gdp_conv_ptrs_buf = nil;
+  id<MTLBuffer> batch_gdp_ssm_ptrs_buf = nil;
 
   // Dedicated Metal 4 / Metal 3 command stream + 3-tier split residency sets:
   //   Tier 1: `stages[si].res_set` & `mtp_res_set` (immutable weights, committed ONCE!)
@@ -434,7 +443,11 @@ void m5_build_stages(
 void m5_ensure_staged_experts(Mistral5EngineImpl& eng, std::size_t n_experts);
 
 void m5_ensure_exact_scratch(
-    Mistral5EngineImpl& e, std::uint32_t T, std::uint32_t total_kv, M5ScratchLayout& L);
+    Mistral5EngineImpl& e,
+    std::uint32_t T,
+    std::uint32_t total_kv,
+    M5ScratchLayout& L,
+    bool is_batch_decode = false);
 
 // Helper dispatchers shared between ops/exec/selftest
 void m5_encode_linear(

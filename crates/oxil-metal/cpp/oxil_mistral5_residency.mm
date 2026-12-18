@@ -1,6 +1,7 @@
 #include "oxil_mistral5_runtime.hpp"
 
 #include "oxil-metal/src/ffi.rs.h"
+#include "shaders/mistral5_batch.hpp"
 #include "shaders/mistral5_common.hpp"
 #include "shaders/mistral5_dsa.hpp"
 #include "shaders/mistral5_gdp.hpp"
@@ -184,6 +185,7 @@ void populate_scratch_residency(
   add(eng.hypic_a_buf); add(eng.hypic_b_buf);
   add(eng.hypic_a_f16_buf); add(eng.hypic_b_f16_buf);
   add(eng.hypic_a_scales_buf); add(eng.hypic_b_scales_buf);
+  add(eng.batch_gdp_conv_ptrs_buf); add(eng.batch_gdp_ssm_ptrs_buf);
   s.add_internal_residency(set);
   [set commit];
 #else
@@ -552,6 +554,7 @@ Mistral5PsoTable& mistral5_psos() {
   const std::string m_src = build_mistral5_moe_source();
   const std::string md_src = build_mistral5_moe_dedup_source();
   const std::string mg_src = build_mistral5_moe_grouped_source();
+  const std::string bt_src = build_mistral5_batch_source();
 
   auto get = [&](const char* key, const std::string& src, const char* fn) {
     return ctx.get_pipeline(key, src.c_str(), fn, 31u);
@@ -603,6 +606,10 @@ Mistral5PsoTable& mistral5_psos() {
   tbl.moe_w1_q3_grp = get("m5_moe_w1_q3_grp_v2", mg_src, "oxil_m5_moe_w1_q3_grp");
   tbl.moe_w2_q3_grp = get("m5_moe_w2_q3_grp_v2", mg_src, "oxil_m5_moe_w2_q3_grp");
   tbl.moe_w2_reduce = get("m5_moe_w2_reduce", mg_src, "oxil_m5_moe_w2_reduce");
+  tbl.gdp_prep_batch = get("m5_gdp_prep_batch", bt_src, "oxil_m5_gdp_prep_batch");
+  tbl.gdp_recur_h3_batch = get("m5_gdp_recur_h3_batch", bt_src, "oxil_m5_gdp_recur_h3_batch");
+  tbl.bf16_gemm_m8 = get("m5_bf16_gemm_m8", bt_src, "oxil_m5_bf16_gemm_m8");
+  tbl.fp8_gemm_m8 = get("m5_fp8_gemm_m8", bt_src, "oxil_m5_fp8_gemm_m8");
   ctx.flush_binary_archive();
   tbl.initialized = true;
   return tbl;

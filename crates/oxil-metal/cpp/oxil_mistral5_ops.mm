@@ -65,7 +65,8 @@ struct M5MoeParamsHost {
   std::uint32_t pad0, pad1;
 };
 
-M5ScratchLayout compute_scratch_layout(const Mistral5EngineImpl& e, std::uint32_t T) {
+M5ScratchLayout compute_scratch_layout(
+    const Mistral5EngineImpl& e, std::uint32_t T, bool is_batch_decode) {
   M5ScratchLayout L{};
   const std::size_t D = e.dim;
   const std::size_t H = e.gdp_heads;
@@ -85,7 +86,7 @@ M5ScratchLayout compute_scratch_layout(const Mistral5EngineImpl& e, std::uint32_
   L.final_h = cur + D * 2u;
   cur = align256(L.final_h + std::size_t(T) * D * 2u);
 
-  const std::size_t sk = (T >= 16u) ? 1u : 16u;
+  const std::size_t sk = (is_batch_decode || T < 16u) ? 16u : 1u;
   const std::size_t dsa_q_dim = std::size_t(e.n_heads) * e.head_dim;
   const std::size_t moe_lat_all = std::size_t(e.moe_top_k) * e.moe_latent_dim;
   L.ws0 = alloc(std::max<std::size_t>(std::size_t(T) * H * 128u * 2u, std::size_t(T) * dsa_q_dim * 2u));
@@ -131,8 +132,9 @@ M5ScratchLayout compute_scratch_layout(const Mistral5EngineImpl& e, std::uint32_
 }  // namespace
 
 void m5_ensure_exact_scratch(
-    Mistral5EngineImpl& e, std::uint32_t T, std::uint32_t total_kv, M5ScratchLayout& L) {
-  L = compute_scratch_layout(e, T);
+    Mistral5EngineImpl& e, std::uint32_t T, std::uint32_t total_kv, M5ScratchLayout& L,
+    bool is_batch_decode) {
+  L = compute_scratch_layout(e, T, is_batch_decode);
   id<MTLDevice> dev = OxilContext::instance().device();
   const std::size_t need = (L.total_bytes + 16383u) & ~std::size_t(16383u);
   if (e.scratch_cap < need) {
@@ -197,22 +199,24 @@ void m5_encode_linear(
         MTLSizeMake((lin.out_dim + rows_per_tg - 1u) / rows_per_tg, 1u, 1u),
         MTLSizeMake(tg_threads, 1u, 1u));
   } else {
+    const bool skinny = (T <= 15u);
     if (lin.is_fp8 == 0u) {
-      s.set_pipeline(psos.bf16_gemm_mma);
+      s.set_pipeline(skinny ? psos.bf16_gemm_m8 : psos.bf16_gemm_mma);
       s.set_buffer(mk_buf(x_buf, x_off), 0u);
       s.set_buffer(mk_buf(lin.w_buf, lin.w_off), 1u);
       s.set_buffer(mk_buf(y_buf, y_off), 2u);
       s.set_bytes(&lp, sizeof(lp), 3u);
     } else {
-      s.set_pipeline(psos.fp8_gemm_mma);
+      s.set_pipeline(skinny ? psos.fp8_gemm_m8 : psos.fp8_gemm_mma);
       s.set_buffer(mk_buf(x_buf, x_off), 0u);
       s.set_buffer(mk_buf(lin.w_buf, lin.w_off), 1u);
       s.set_buffer(mk_buf(lin.s_buf, lin.s_off), 2u);
       s.set_buffer(mk_buf(y_buf, y_off), 3u);
       s.set_bytes(&lp, sizeof(lp), 4u);
     }
+    const std::uint32_t bm = skinny ? 8u : 32u;
     s.dispatch(
-        MTLSizeMake((lin.out_dim + 63u) / 64u, (T + 31u) / 32u, 1u),
+        MTLSizeMake((lin.out_dim + 63u) / 64u, (T + bm - 1u) / bm, 1u),
         MTLSizeMake(128u, 1u, 1u));
   }
 }

@@ -135,6 +135,14 @@ pub(crate) mod raw_m5 {
             sync_mtp_prefill: bool,
             out_logits: &mut [f32],
         ) -> Result<u32>;
+        fn oxil_metal_m5_forward_batch(
+            handle: u64,
+            slot_ids: &[u32],
+            tokens: &[u32],
+            copy_logits: bool,
+            out_logits: &mut [f32],
+        ) -> Result<Vec<u32>>;
+        fn oxil_metal_m5_verify_batch_kernels() -> f32;
 
         fn oxil_metal_m5_vision_create(desc: &M5VisionInitDesc) -> Result<u64>;
         fn oxil_metal_m5_vision_destroy(handle: u64);

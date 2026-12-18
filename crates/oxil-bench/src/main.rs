@@ -6,6 +6,7 @@ mod fitq_bench;
 mod fitq_quant;
 mod hypic_bench;
 mod metrics;
+mod mistral5_batch_bench;
 mod mistral5_bench;
 mod mistral5_oracle;
 mod mistral5_oracle_math;

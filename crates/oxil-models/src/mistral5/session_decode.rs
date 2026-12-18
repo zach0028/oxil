@@ -8,9 +8,22 @@ use crate::mistral5::{
     Mistral5DecodeStats, Mistral5SampleParams, SplitMix64, sample_from_logits, verify_sampled_draft,
 };
 
+pub(crate) enum DecodeSlotResult {
+    Finished {
+        tokens: Vec<u32>,
+        stats: Mistral5DecodeStats,
+    },
+    Yielded {
+        next_input_token: u32,
+        rng: SplitMix64,
+        generated_count: usize,
+        stats: Mistral5DecodeStats,
+    },
+}
+
 impl Mistral5SessionManager {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn decode_slot_locked<F>(
+    pub(crate) fn decode_slot_locked<F, Y>(
         &self,
         slot: &mut M5HotSlot,
         prompt_len: usize,
@@ -20,9 +33,11 @@ impl Mistral5SessionManager {
         first_logits: &[f32],
         total_prefill_ms: f64,
         on_token: &mut F,
-    ) -> Result<(Vec<u32>, Mistral5DecodeStats), ModelError>
+        should_yield: &Y,
+    ) -> Result<DecodeSlotResult, ModelError>
     where
         F: FnMut(u32) -> bool,
+        Y: Fn() -> bool,
     {
         let mtp = self.model.mtp_enabled();
         let need_logits = sample.temperature > 0.0;
@@ -35,7 +50,10 @@ impl Mistral5SessionManager {
             ..Mistral5DecodeStats::default()
         };
         if max_tokens == 0 {
-            return Ok((generated, stats));
+            return Ok(DecodeSlotResult::Finished {
+                tokens: generated,
+                stats,
+            });
         }
 
         let eos = self.model.tokenizer.eos_id().0;
@@ -50,7 +68,19 @@ impl Mistral5SessionManager {
         stats.completion_tokens = 1;
         if cur_tok == eos || !on_token(cur_tok) || generated.len() >= max_tokens {
             stats.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-            return Ok((generated, stats));
+            return Ok(DecodeSlotResult::Finished {
+                tokens: generated,
+                stats,
+            });
+        }
+        if should_yield() {
+            stats.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+            return Ok(DecodeSlotResult::Yielded {
+                next_input_token: cur_tok,
+                rng,
+                generated_count: generated.len(),
+                stats,
+            });
         }
 
         let eng = self.model.engine();
@@ -93,9 +123,21 @@ impl Mistral5SessionManager {
                     break;
                 }
                 cur_tok = next_tok;
+                if generated.len() < max_tokens && should_yield() {
+                    stats.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                    return Ok(DecodeSlotResult::Yielded {
+                        next_input_token: cur_tok,
+                        rng,
+                        generated_count: generated.len(),
+                        stats,
+                    });
+                }
             }
             stats.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-            return Ok((generated, stats));
+            return Ok(DecodeSlotResult::Finished {
+                tokens: generated,
+                stats,
+            });
         }
 
         let depth = u32::try_from(self.model.config.mtp_depth.min(3)).unwrap_or(3);
@@ -213,9 +255,21 @@ impl Mistral5SessionManager {
                 break;
             }
             cur_tok = next_tok;
+            if should_yield() {
+                stats.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                return Ok(DecodeSlotResult::Yielded {
+                    next_input_token: cur_tok,
+                    rng,
+                    generated_count: generated.len(),
+                    stats,
+                });
+            }
         }
 
         stats.decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-        Ok((generated, stats))
+        Ok(DecodeSlotResult::Finished {
+            tokens: generated,
+            stats,
+        })
     }
 }

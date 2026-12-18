@@ -142,7 +142,7 @@ fn read_macos_swap_used_mb() -> f64 {
     0.0
 }
 
-fn compute_kl_f32(p_ref: &[f32], q_cand: &[f32]) -> (f64, bool) {
+pub(crate) fn compute_kl_f32(p_ref: &[f32], q_cand: &[f32]) -> (f64, bool) {
     let n = p_ref.len().min(q_cand.len());
     if n == 0 {
         return (f64::NAN, false);
@@ -253,8 +253,12 @@ pub fn run_mistral5_bench(opts: &Mistral5BenchOpts) -> Result<(), Box<dyn Error>
             &std::sync::Arc::new(model),
             opts,
         ),
+        "batch" => crate::mistral5_batch_bench::run_batch_verify(
+            &std::sync::Arc::new(model),
+            opts,
+        ),
         other => Err(format!(
-            "unsupported mistral5 --mode '{other}' (expected parity|speed|niah|soak|session|hypic|vision|oracle-cpu)"
+            "unsupported mistral5 --mode '{other}' (expected parity|speed|niah|soak|session|hypic|vision|batch|oracle-cpu)"
         )
         .into()),
     }

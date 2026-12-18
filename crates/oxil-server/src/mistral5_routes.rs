@@ -34,6 +34,7 @@ use crate::anthropic::count_tokens_handler;
 use crate::compat::{CompatJson, cors_middleware};
 use crate::constraints::resolve_openai_constraint;
 use crate::mistral5_anthropic::{StopSequenceFilter, m5_anthropic_messages_handler};
+use crate::mistral5_batch::{M5StreamEvent, Mistral5BatchWorker};
 use crate::mistral5_sse::Mistral5SseParser;
 use crate::openai::convert_messages;
 use crate::routes::{ApiError, ModelSummary, ModelsListResponse, ServerDefaults};
@@ -52,6 +53,8 @@ pub struct Mistral5AppState {
     pub model: Arc<Mistral5Model>,
     /// Multi-slot `HotSessionPool` (`4` slots + `Esc` rewind + `parked_side` + `M5S1` NVMe store).
     pub sessions: Arc<Mistral5SessionManager>,
+    /// Dedicated continuous-batching worker (`B = 1` MTP fast path + `B = 2..32` lockstep decode).
+    pub batch: Mistral5BatchWorker,
     /// Server-level sampling and reasoning defaults.
     pub defaults: ServerDefaults,
     /// Whether local filesystem / `file://` media paths are permitted for image inputs.
@@ -59,20 +62,24 @@ pub struct Mistral5AppState {
 }
 
 impl Mistral5AppState {
-    /// Creates a new shared Mistral 5 server state with `HotSessionPool` and optional NVMe store.
+    /// Creates a new shared Mistral 5 server state with `HotSessionPool`, continuous batching,
+    /// and optional persistent `M5S1` NVMe store.
     pub fn new(
         model_id: String,
         model: Mistral5Model,
         pool_cfg: M5HotPoolConfig,
         defaults: ServerDefaults,
         allow_local_media: bool,
+        max_batch_size: usize,
     ) -> Result<Self, oxil_models::ModelError> {
         let model = Arc::new(model);
         let sessions = Arc::new(Mistral5SessionManager::new(Arc::clone(&model), pool_cfg)?);
+        let batch = Mistral5BatchWorker::spawn(Arc::clone(&sessions), max_batch_size);
         Ok(Self {
             model_id,
             model,
             sessions,
+            batch,
             defaults,
             allow_local_media,
         })
@@ -175,6 +182,7 @@ pub async fn serve_mistral5(
     enable_mtp: bool,
     vision_mode: VisionMode,
     allow_local_media: bool,
+    max_batch_size: usize,
     pool_cfg: M5HotPoolConfig,
     defaults: ServerDefaults,
 ) -> Result<(), Box<dyn Error>> {
@@ -188,6 +196,7 @@ pub async fn serve_mistral5(
         ?kv_mode,
         mtp = enable_mtp,
         ?vision_mode,
+        max_batch_size,
         hot_slots = pool_cfg.max_slots,
         hot_checkpoints = pool_cfg.max_checkpoints,
         ssd_cache_dir = ?pool_cfg.ssd_cache_dir,
@@ -208,6 +217,7 @@ pub async fn serve_mistral5(
         pool_cfg,
         defaults,
         allow_local_media,
+        max_batch_size,
     )?);
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = TcpListener::bind(addr).await?;
@@ -247,6 +257,7 @@ pub fn build_mistral5_router(state: Arc<Mistral5AppState>) -> Router {
 async fn m5_health_handler(State(state): State<Arc<Mistral5AppState>>) -> Json<serde_json::Value> {
     let mem = state.model.mem_stats().ok();
     let pool = state.sessions.pool_stats();
+    let batch = state.batch.stats();
     let backend = if mem.as_ref().is_some_and(|m| m.used_metal4) {
         "direct-metal4"
     } else {
@@ -280,6 +291,9 @@ async fn m5_health_handler(State(state): State<Arc<Mistral5AppState>>) -> Json<s
         "ssd_cache_enabled": pool.ssd_enabled,
         "ssd_cached_chunks": pool.ssd_chunk_count,
         "ssd_total_bytes": pool.ssd_total_bytes,
+        "max_batch_size": batch.max_batch_size,
+        "active_requests": batch.active_requests,
+        "queued_requests": batch.queued_requests,
         "memory_pressure": "ok",
     }))
 }
@@ -381,12 +395,15 @@ async fn m5_chat_handler(
     if req.stream {
         let (tx, rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         let cancel = CancellationToken::new();
+        let mut ev_rx = state
+            .batch
+            .submit(prepared, max_tokens, sample, cancel.clone());
         let cancel_bg = cancel.clone();
         let st = Arc::clone(&state);
         let cid = completion_id.clone();
         let mname = model_name.clone();
         let tools_bg = tools.clone();
-        tokio::task::spawn_blocking(move || {
+        tokio::spawn(async move {
             let mut stream_state = Mistral5SseParser::new(!tools_bg.is_empty());
             let mut stop_filter = StopSequenceFilter::new(stop_sequences);
             let mut utf8_dec = Utf8StreamDecoder::new();
@@ -419,43 +436,59 @@ async fn m5_chat_handler(
             };
             let eos = st.model.tokenizer.eos_id().0;
             let mut non_eos_tokens = 0usize;
-            let cancel_prefill = cancel_bg.clone();
-            let res = st.sessions.generate_session_multimodal(
-                &prepared.prompt_ids,
-                prepared.as_multimodal(),
-                max_tokens,
-                sample,
-                |tok| {
-                    if cancel_bg.is_cancelled() || tok == eos {
-                        return false;
-                    }
-                    non_eos_tokens += 1;
-                    let piece = utf8_dec.push_bytes(st.model.tokenizer.token_bytes(TokenId(tok)));
-                    if piece.is_empty() {
-                        return true;
-                    }
-                    for (c, r) in stream_state.push_text(&piece) {
-                        if let Some(rs) = r
-                            && !send_delta(None, Some(rs), None)
-                        {
-                            return false;
+            let mut done_res: Option<
+                Result<
+                    (
+                        oxil_models::Mistral5DecodeStats,
+                        oxil_models::M5PrefillReport,
+                    ),
+                    oxil_models::ModelError,
+                >,
+            > = None;
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    M5StreamEvent::Token(tok) => {
+                        if cancel_bg.is_cancelled() || tok == eos {
+                            continue;
                         }
-                        if let Some(cs) = c {
-                            let (safe, hit) = stop_filter.push(&cs);
-                            if let Some(prefix) = safe
-                                && !send_delta(Some(prefix), None, None)
+                        non_eos_tokens += 1;
+                        let piece =
+                            utf8_dec.push_bytes(st.model.tokenizer.token_bytes(TokenId(tok)));
+                        if piece.is_empty() {
+                            continue;
+                        }
+                        for (c, r) in stream_state.push_text(&piece) {
+                            if let Some(rs) = r
+                                && !send_delta(None, Some(rs), None)
                             {
-                                return false;
+                                cancel_bg.cancel();
+                                break;
                             }
-                            if hit.is_some() {
-                                return false;
+                            if let Some(cs) = c {
+                                let (safe, hit) = stop_filter.push(&cs);
+                                if let Some(prefix) = safe
+                                    && !send_delta(Some(prefix), None, None)
+                                {
+                                    cancel_bg.cancel();
+                                    break;
+                                }
+                                if hit.is_some() {
+                                    cancel_bg.cancel();
+                                    break;
+                                }
                             }
                         }
                     }
-                    true
-                },
-                || cancel_prefill.is_cancelled(),
-            );
+                    M5StreamEvent::Done { stats, prefill } => {
+                        done_res = Some(Ok((stats, prefill)));
+                        break;
+                    }
+                    M5StreamEvent::Error(err) => {
+                        done_res = Some(Err(err));
+                        break;
+                    }
+                }
+            }
             let tail_utf8 = utf8_dec.finish();
             if !tail_utf8.is_empty() {
                 for (c, r) in stream_state.push_text(&tail_utf8) {
@@ -515,8 +548,13 @@ async fn m5_chat_handler(
                     let _ = send_delta(None, None, Some(deltas));
                 }
             }
-            let fin = match res {
-                Ok((_, dec_metrics, prefill_rep)) => {
+            let fin = match done_res.unwrap_or_else(|| {
+                Ok((
+                    oxil_models::Mistral5DecodeStats::default(),
+                    oxil_models::M5PrefillReport::default(),
+                ))
+            }) {
+                Ok((dec_metrics, prefill_rep)) => {
                     let finish = if hit_stop_seq {
                         "stop"
                     } else if emitted_tool_calls {
@@ -593,50 +631,53 @@ async fn m5_chat_handler(
             .into_response());
     }
 
-    let st = Arc::clone(&state);
     let t0 = Instant::now();
-    let stops_bg = stop_sequences.clone();
-    let has_tools_bg = !tools.is_empty();
-    let (toks, dec_metrics, prefill_rep) = tokio::task::spawn_blocking(move || {
-        if stops_bg.is_empty() {
-            return st.sessions.generate_session_multimodal(
-                &prepared.prompt_ids,
-                prepared.as_multimodal(),
-                max_tokens,
-                sample,
-                |_| true,
-                || false,
-            );
-        }
-        let mut parser = Mistral5SseParser::new(has_tools_bg);
-        let mut stop_f = StopSequenceFilter::new(stops_bg);
-        let mut utf8_dec = Utf8StreamDecoder::new();
-        let eos_id = st.model.tokenizer.eos_id().0;
-        st.sessions.generate_session_multimodal(
-            &prepared.prompt_ids,
-            prepared.as_multimodal(),
-            max_tokens,
-            sample,
-            |tok| {
-                if tok == eos_id {
-                    return false;
-                }
-                let piece = utf8_dec.push_bytes(st.model.tokenizer.token_bytes(TokenId(tok)));
-                for (c, _) in parser.push_text(&piece) {
-                    if let Some(cs) = c
-                        && stop_f.push(&cs).1.is_some()
-                    {
-                        return false;
+    let cancel = CancellationToken::new();
+    let mut ev_rx = state
+        .batch
+        .submit(prepared, max_tokens, sample, cancel.clone());
+    let eos_id = state.model.tokenizer.eos_id().0;
+    let mut toks = Vec::with_capacity(max_tokens.min(1024));
+    let mut stop_checker = (!stop_sequences.is_empty()).then(|| {
+        (
+            Mistral5SseParser::new(!tools.is_empty()),
+            StopSequenceFilter::new(stop_sequences.clone()),
+            Utf8StreamDecoder::new(),
+        )
+    });
+    let mut dec_metrics = oxil_models::Mistral5DecodeStats::default();
+    let mut prefill_rep = oxil_models::M5PrefillReport::default();
+    while let Some(ev) = ev_rx.recv().await {
+        match ev {
+            M5StreamEvent::Token(tok) => {
+                toks.push(tok);
+                if tok != eos_id
+                    && let Some((parser, stop_f, utf8_dec)) = stop_checker.as_mut()
+                {
+                    let piece =
+                        utf8_dec.push_bytes(state.model.tokenizer.token_bytes(TokenId(tok)));
+                    for (c, _) in parser.push_text(&piece) {
+                        if let Some(cs) = c
+                            && stop_f.push(&cs).1.is_some()
+                        {
+                            cancel.cancel();
+                            break;
+                        }
                     }
                 }
-                true
-            },
-            || false,
-        )
-    })
-    .await
-    .map_err(|e| ApiError(oxil_engine::EngineError::InvalidRequest(e.to_string())))?
-    .map_err(|e| ApiError(oxil_engine::EngineError::InvalidRequest(e.to_string())))?;
+            }
+            M5StreamEvent::Done { stats, prefill } => {
+                dec_metrics = stats;
+                prefill_rep = prefill;
+                break;
+            }
+            M5StreamEvent::Error(err) => {
+                return Err(ApiError(oxil_engine::EngineError::InvalidRequest(
+                    err.to_string(),
+                )));
+            }
+        }
+    }
 
     let eos = state.model.tokenizer.eos_id().0;
     let tids: Vec<TokenId> = toks

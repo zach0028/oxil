@@ -4,6 +4,7 @@
 //! Megatron safetensors loading, native MXFP4/FP8/Q3-Mixed execution, chunked MMA prefill,
 //! FP8 & TQ4 DSA KV caches (up to 1M tokens), and lossless `MTP depth=3` (`L=4`) decode.
 
+pub mod batch;
 mod builder;
 mod chat_template;
 pub mod chunking;
@@ -29,6 +30,9 @@ use crate::ModelError;
 use crate::media::MediaInput;
 use crate::qwen4::{ResolvedVisionMode, VisionMode};
 
+pub use batch::{
+    M5_MAX_BATCH_STREAMS, M5YieldableOutcome, Mistral5BatchSlotGuard, default_m5_max_batch_size,
+};
 pub use chat_template::{
     M5ImageGrid, encode_mistral5_chat, encode_mistral5_chat_multimodal, parse_mistral5_completion,
 };
@@ -631,10 +635,13 @@ impl Mistral5Model {
     }
 }
 
-pub(crate) struct SplitMix64(u64);
+/// Deterministic `SplitMix64` PRNG preserved across single-stream and continuous-batching transitions.
+pub struct SplitMix64(u64);
 
 impl SplitMix64 {
-    pub(crate) const fn new(seed: u64) -> Self {
+    /// Creates a new `SplitMix64` generator seeded with `seed`.
+    #[must_use]
+    pub const fn new(seed: u64) -> Self {
         Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
     }
 

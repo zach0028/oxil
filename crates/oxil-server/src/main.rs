@@ -574,6 +574,8 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             !cli.no_mtp,
             vision_mode,
             allow_local_media,
+            cli.max_batch_size
+                .unwrap_or_else(|| oxil_models::default_m5_max_batch_size(phys_ram)),
             pool_cfg,
             build_server_defaults(&cli),
         )

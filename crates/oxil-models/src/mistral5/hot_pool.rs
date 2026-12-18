@@ -222,7 +222,7 @@ pub(crate) struct SlotRouteView<'a> {
     pub cp_lens: &'a [usize],
 }
 
-fn media_spans_match(
+pub(crate) fn media_spans_match(
     prompt_spans: &[(usize, [u8; 32])],
     slot_spans: &[(usize, [u8; 32])],
     prefix_len: usize,

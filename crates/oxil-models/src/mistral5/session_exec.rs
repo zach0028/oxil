@@ -8,6 +8,7 @@ use oxil_kv::{
 };
 
 use crate::ModelError;
+use crate::mistral5::batch::M5YieldableOutcome;
 use crate::mistral5::chunking::{M5PromptChunk, split_m5_prompt_chunks};
 use crate::mistral5::hot_pool::{
     M5CacheMode, M5GdpCheckpoint, M5HotSlot, M5PrefillReport, Mistral5SessionManager, get_slot_mut,
@@ -17,6 +18,7 @@ use crate::mistral5::hypic::{
     HYPIC_M5_SEAM_TOKENS, HypicSpanOutcome, capture_gdp_probe_bytes, compute_anchor32_hash,
     execute_hypic_m5_span, plan_hypic_m5_stitches,
 };
+use crate::mistral5::session_decode::DecodeSlotResult;
 use crate::mistral5::vision::M5MultimodalPrompt;
 use crate::mistral5::{Mistral5DecodeStats, Mistral5SampleParams};
 
@@ -66,12 +68,49 @@ impl Mistral5SessionManager {
         mm: Option<M5MultimodalPrompt<'_>>,
         max_tokens: usize,
         sample: Mistral5SampleParams,
-        mut on_token: F,
+        on_token: F,
         is_cancelled: C,
     ) -> Result<(Vec<u32>, Mistral5DecodeStats, M5PrefillReport), ModelError>
     where
         F: FnMut(u32) -> bool,
         C: Fn() -> bool,
+    {
+        match self.generate_session_yieldable(
+            prompt_tokens,
+            mm,
+            max_tokens,
+            sample,
+            on_token,
+            is_cancelled,
+            || false,
+        )? {
+            M5YieldableOutcome::Completed {
+                tokens,
+                stats,
+                prefill,
+            } => Ok((tokens, stats, prefill)),
+            M5YieldableOutcome::Yielded { stats, prefill, .. } => Ok((Vec::new(), stats, prefill)),
+        }
+    }
+
+    /// Executes a session turn in the `B = 1` `HotSessionPool` + `MTP depth=3` fast path, yielding
+    /// cleanly at the next committed MTP boundary if `should_yield()` becomes `true` (cloning exact
+    /// KV + GDP state into an isolated [`Mistral5BatchSlotGuard`] for lockstep `B >= 2` decode).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_session_yieldable<F, C, Y>(
+        &self,
+        prompt_tokens: &[u32],
+        mm: Option<M5MultimodalPrompt<'_>>,
+        max_tokens: usize,
+        sample: Mistral5SampleParams,
+        mut on_token: F,
+        is_cancelled: C,
+        should_yield: Y,
+    ) -> Result<M5YieldableOutcome, ModelError>
+    where
+        F: FnMut(u32) -> bool,
+        C: Fn() -> bool,
+        Y: Fn() -> bool,
     {
         if prompt_tokens.is_empty() {
             return Err(ModelError::InvalidShape("empty prompt".to_owned()));
@@ -124,7 +163,11 @@ impl Mistral5SessionManager {
                 mtp_used: sync_mtp,
                 ..Mistral5DecodeStats::default()
             };
-            return Ok((Vec::new(), stats, report));
+            return Ok(M5YieldableOutcome::Completed {
+                tokens: Vec::new(),
+                stats,
+                prefill: report,
+            });
         }
 
         // Capture pre-decode Esc checkpoint at `kv_pos == prompt_tokens.len()` (< 0.4 ms).
@@ -143,7 +186,7 @@ impl Mistral5SessionManager {
             );
         }
 
-        let (generated, stats) = self.decode_slot_locked(
+        let dec_res = self.decode_slot_locked(
             slot,
             prompt_tokens.len(),
             max_tokens,
@@ -152,6 +195,7 @@ impl Mistral5SessionManager {
             &pf.logits,
             pf.prefill_ms + report.ssd_hydrate_ms,
             &mut on_token,
+            &should_yield,
         )?;
 
         slot.gpu_mem_bytes = self.model.engine().slot_mem_bytes(slot_id).unwrap_or(0);
@@ -161,7 +205,38 @@ impl Mistral5SessionManager {
         }
         self.evict_over_ram_budget_locked(&mut guard, slot_id);
 
-        Ok((generated, stats, report))
+        match dec_res {
+            DecodeSlotResult::Finished { tokens, stats } => Ok(M5YieldableOutcome::Completed {
+                tokens,
+                stats,
+                prefill: report,
+            }),
+            DecodeSlotResult::Yielded {
+                next_input_token,
+                rng,
+                generated_count,
+                stats,
+            } => {
+                let eng = self.model.engine();
+                let kv_pos = eng.slot_kv_pos(slot_id).map_err(metal_err)?;
+                let mtp_pos = eng.slot_mtp_kv_pos(slot_id).unwrap_or(0);
+                let gdp_snap = self.capture_gdp_snapshot(slot_id)?;
+                let cap = kv_pos.saturating_add(u32::try_from(max_tokens).unwrap_or(512));
+                let batch_slot = self.model.create_batch_slot(cap)?;
+                eng.slot_clone_prefix(slot_id, batch_slot.slot_id(), kv_pos)
+                    .map_err(metal_err)?;
+                eng.restore_gdp(batch_slot.slot_id(), &gdp_snap, kv_pos, mtp_pos)
+                    .map_err(metal_err)?;
+                Ok(M5YieldableOutcome::Yielded {
+                    batch_slot,
+                    next_input_token,
+                    rng,
+                    generated_count,
+                    stats,
+                    prefill: report,
+                })
+            }
+        }
     }
 
     pub(crate) fn try_hydrate_from_ssd(

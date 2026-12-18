@@ -120,4 +120,15 @@ std::uint32_t oxil_metal_m5_forward_mm(
     bool sync_mtp_prefill,
     rust::Slice<float> out_logits);
 
+/// Executes one lockstep continuous-batching decode step across `B` (`1..=32`) isolated slots.
+rust::Vec<std::uint32_t> oxil_metal_m5_forward_batch(
+    std::uint64_t handle,
+    rust::Slice<const std::uint32_t> slot_ids,
+    rust::Slice<const std::uint32_t> tokens,
+    bool copy_logits,
+    rust::Slice<float> out_logits);
+
+/// Standalone GPU parity self-test verifying skinny `BM=8` MMA and batched GDP pipelines.
+float oxil_metal_m5_verify_batch_kernels();
+
 }  // namespace oxil::metal
