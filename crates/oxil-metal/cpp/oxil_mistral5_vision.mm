@@ -100,7 +100,6 @@ struct VitLayerOffsets {
 };
 
 struct MappedSpan {
-  int fd = -1;
   void* ptr = nullptr;
   std::size_t file_start = 0u;
   std::size_t map_len = 0u;
@@ -114,8 +113,6 @@ struct MappedSpan {
     }
     ptr = nullptr;
     map_len = 0u;
-    if (fd >= 0) close(fd);
-    fd = -1;
   }
 };
 
@@ -145,7 +142,10 @@ struct Mistral5VisionImpl {
   id<MTLResidencySet> res_set API_AVAILABLE(macos(15.0)) = nil;
 #endif
 
-  ~Mistral5VisionImpl() { evict_locked(); }
+  ~Mistral5VisionImpl() {
+    stream.reset();
+    evict_locked();
+  }
 
   BufRef resolve_loc(const VitTensorLoc& loc) const {
     for (const auto& sp : spans) {
@@ -160,9 +160,19 @@ struct Mistral5VisionImpl {
     id<MTLDevice> dev = OxilContext::instance().device();
     bool res_dirty = false;
     if (!resident) {
+      struct stat st{};
+      if (stat(shard_path.c_str(), &st) != 0) {
+        throw std::runtime_error("oxil-metal m5 vision: failed to stat shard " + shard_path);
+      }
+      const std::size_t file_sz = static_cast<std::size_t>(st.st_size);
+
       std::vector<std::pair<std::size_t, std::size_t>> intervals;
       auto push_loc = [&](const VitTensorLoc& l) {
-        if (l.len > 0u) intervals.emplace_back(static_cast<std::size_t>(l.off), static_cast<std::size_t>(l.off + l.len));
+        if (l.len == 0u) return;
+        if (l.off > file_sz || l.len > file_sz - l.off) {
+          throw std::runtime_error("oxil-metal m5 vision: tensor offset exceeds shard bounds");
+        }
+        intervals.emplace_back(static_cast<std::size_t>(l.off), static_cast<std::size_t>(l.off + l.len));
       };
       push_loc(patch_conv); push_loc(ln_pre); push_loc(pre_mm_norm);
       push_loc(patch_merger_w); push_loc(adapter_w_in); push_loc(adapter_w_out);
@@ -185,27 +195,20 @@ struct Mistral5VisionImpl {
         }
       }
 
-      struct stat st{};
-      if (stat(shard_path.c_str(), &st) != 0) {
-        throw std::runtime_error("oxil-metal m5 vision: failed to stat shard " + shard_path);
-      }
-      const std::size_t file_sz = static_cast<std::size_t>(st.st_size);
-
       for (const auto& m : merged) {
-        MappedSpan sp;
-        sp.fd = open(shard_path.c_str(), O_RDONLY);
-        if (sp.fd < 0) {
+        const int fd = open(shard_path.c_str(), O_RDONLY);
+        if (fd < 0) {
           evict_locked();
           throw std::runtime_error("oxil-metal m5 vision: open failed");
         }
+        MappedSpan sp;
         sp.file_start = m.first;
         const std::size_t clamped_end = std::min(m.second, file_sz);
         sp.map_len = (clamped_end - sp.file_start + page - 1u) & ~(page - 1u);
-        sp.ptr = mmap(nullptr, sp.map_len, PROT_READ, MAP_PRIVATE, sp.fd, static_cast<off_t>(sp.file_start));
+        sp.ptr = mmap(nullptr, sp.map_len, PROT_READ, MAP_PRIVATE, fd, static_cast<off_t>(sp.file_start));
+        close(fd);
         if (sp.ptr == MAP_FAILED) {
           sp.ptr = nullptr;
-          close(sp.fd);
-          sp.fd = -1;
           evict_locked();
           throw std::runtime_error("oxil-metal m5 vision: mmap failed");
         }
@@ -229,10 +232,11 @@ struct Mistral5VisionImpl {
     }
 
     if (needed_scratch > scratch_cap) {
-      scratch_buf = [dev newBufferWithLength:needed_scratch options:MTLResourceStorageModeShared];
-      if (!scratch_buf) {
+      id<MTLBuffer> nb = [dev newBufferWithLength:needed_scratch options:MTLResourceStorageModeShared];
+      if (!nb) {
         throw std::runtime_error("oxil-metal m5 vision: scratch buffer allocation failed");
       }
+      scratch_buf = nb;
       scratch_cap = needed_scratch;
       res_dirty = true;
     }
@@ -246,22 +250,24 @@ struct Mistral5VisionImpl {
           desc.initialCapacity = 16;
           NSError* err = nil;
           res_set = [dev newResidencySetWithDescriptor:desc error:&err];
-        }
-        if (res_set) {
-          [res_set removeAllAllocations];
-          for (const auto& sp : spans) {
-            if (sp.buf) [res_set addAllocation:sp.buf];
+          if (!res_set) {
+            throw std::runtime_error("oxil-metal m5 vision: MTLResidencySet creation failed");
           }
-          if (scratch_buf) [res_set addAllocation:scratch_buf];
-          if (stream) stream->add_internal_residency(res_set);
-          [res_set commit];
         }
+        [res_set removeAllAllocations];
+        for (const auto& sp : spans) {
+          if (sp.buf) [res_set addAllocation:sp.buf];
+        }
+        if (scratch_buf) [res_set addAllocation:scratch_buf];
+        if (stream) stream->add_internal_residency(res_set);
+        [res_set commit];
       }
     }
 #endif
   }
 
   void evict_locked() {
+    if (stream) stream->abort();
 #if OXIL_HAS_METAL32_SDK
     if (@available(macOS 15.0, *)) {
       if (res_set) {
@@ -346,6 +352,11 @@ void encode_add_inplace(
 }  // namespace
 
 std::uint64_t oxil_metal_m5_vision_create(const M5VisionInitDesc& desc) {
+  if (desc.num_heads == 0u || desc.hidden_dim != desc.num_heads * 128u ||
+      desc.intermediate_dim == 0u || (desc.intermediate_dim % 4u) != 0u ||
+      desc.out_dim == 0u || (desc.out_dim % 4u) != 0u || desc.patch_size == 0u) {
+    throw std::runtime_error("oxil-metal m5 vision: unsupported ViT geometry");
+  }
   auto impl = std::make_unique<Mistral5VisionImpl>();
   impl->shard_path = std::string(desc.shard_path.data(), desc.shard_path.size());
   impl->hidden_dim = desc.hidden_dim;
@@ -391,8 +402,16 @@ std::uint64_t oxil_metal_m5_vision_create(const M5VisionInitDesc& desc) {
 }
 
 void oxil_metal_m5_vision_destroy(std::uint64_t handle) {
-  std::lock_guard<std::mutex> lk(g_vit_mu);
-  g_vit_engines.erase(handle);
+  std::unique_ptr<Mistral5VisionImpl> victim;
+  {
+    std::lock_guard<std::mutex> lk(g_vit_mu);
+    auto it = g_vit_engines.find(handle);
+    if (it != g_vit_engines.end()) {
+      victim = std::move(it->second);
+      g_vit_engines.erase(it);
+    }
+  }
+  @autoreleasepool { victim.reset(); }
 }
 
 void oxil_metal_m5_vision_warmup(std::uint64_t handle) {

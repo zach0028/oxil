@@ -115,9 +115,39 @@ pub fn preprocess_mistral5_image_bytes(
     })
 }
 
+const MAX_DECODE_PIXELS: u64 = 64_000_000;
+
+fn check_dimensions(w: u32, h: u32) -> Result<(), ModelError> {
+    let pixels = u64::from(w).saturating_mul(u64::from(h));
+    if w == 0 || h == 0 || pixels > MAX_DECODE_PIXELS {
+        return Err(ModelError::InvalidShape(format!(
+            "image dimensions {w}x{h} exceed 64 MP safety limit"
+        )));
+    }
+    Ok(())
+}
+
 fn decode_dynamic_image(bytes: &[u8]) -> Result<DynamicImage, ModelError> {
-    if let Ok(img) = image::load_from_memory(bytes) {
-        return Ok(img);
+    if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
+        && reader.format().is_some()
+    {
+        let (w, h) = reader.into_dimensions().map_err(|e| {
+            ModelError::InvalidShape(format!("failed to inspect image header: {e}"))
+        })?;
+        check_dimensions(w, h)?;
+        match image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| ModelError::InvalidShape(format!("image header error: {e}")))?
+            .decode()
+        {
+            Ok(img) => return Ok(img),
+            Err(image::ImageError::Unsupported(_)) => {}
+            Err(e) => {
+                return Err(ModelError::InvalidShape(format!(
+                    "corrupted image payload: {e}"
+                )));
+            }
+        }
     }
     let tmp = TempDirGuard::new("oxil-m5-img")?;
     let src = tmp.path.join("in.bin");
@@ -140,6 +170,14 @@ fn decode_dynamic_image(bytes: &[u8]) -> Result<DynamicImage, ModelError> {
                 .is_ok_and(|s| s.success() && dst.is_file())
         });
     if converted {
+        let reader = image::ImageReader::open(&dst)
+            .map_err(|e| ModelError::InvalidShape(format!("converted PNG open: {e}")))?
+            .with_guessed_format()
+            .map_err(|e| ModelError::InvalidShape(format!("converted PNG header: {e}")))?;
+        let (w, h) = reader
+            .into_dimensions()
+            .map_err(|e| ModelError::InvalidShape(format!("converted PNG dims: {e}")))?;
+        check_dimensions(w, h)?;
         return image::open(&dst)
             .map_err(|e| ModelError::InvalidShape(format!("failed to decode converted PNG: {e}")));
     }

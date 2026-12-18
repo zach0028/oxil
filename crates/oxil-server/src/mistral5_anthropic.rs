@@ -234,6 +234,26 @@ impl Mistral5EventDriver {
                 }
             }
         }
+        let mut pending_calls = Vec::new();
+        if stops.matched().is_none()
+            && let Some(raw_tc) = raw_tools
+        {
+            let (_r, extra_text, parsed_calls) = parse_mistral5_completion(&raw_tc, &tools);
+            if !extra_text.is_empty() {
+                let (safe, _) = stops.push(&extra_text);
+                if let Some(prefix) = safe
+                    && !prefix.is_empty()
+                {
+                    let _ = tx.send(GenerationEvent::Delta {
+                        content: prefix,
+                        reasoning: String::new(),
+                    });
+                }
+            }
+            if stops.matched().is_none() {
+                pending_calls = parsed_calls;
+            }
+        }
         let (tail_opt, matched_stop) = stops.finish();
         if let Some(tail) = tail_opt
             && !tail.is_empty()
@@ -243,17 +263,8 @@ impl Mistral5EventDriver {
                 reasoning: String::new(),
             });
         }
-        if matched_stop.is_none()
-            && let Some(raw_tc) = raw_tools
-        {
-            let (_r, extra_text, parsed_calls) = parse_mistral5_completion(&raw_tc, &tools);
-            if !extra_text.is_empty() {
-                let _ = tx.send(GenerationEvent::Delta {
-                    content: extra_text,
-                    reasoning: String::new(),
-                });
-            }
-            for (idx, mut tc) in parsed_calls.into_iter().enumerate() {
+        if matched_stop.is_none() {
+            for (idx, mut tc) in pending_calls.into_iter().enumerate() {
                 emitted_tools = true;
                 tc.id = format!("toolu_oxil_m5_{req_id}_{idx}");
                 let _ = tx.send(GenerationEvent::ToolCall(tc));
@@ -311,12 +322,18 @@ pub(crate) async fn m5_anthropic_messages_handler(
         )));
     }
     let messages = convert_anthropic_messages(req.system.as_ref(), &req.messages)?;
-    let (tools, _constraint) = resolve_anthropic_constraint(
+    let (tools, constraint) = resolve_anthropic_constraint(
         req.tools,
         req.tool_choice.as_ref(),
         req.output_config.as_ref().and_then(|c| c.format.as_ref()),
     )
     .map_err(ApiError)?;
+    if constraint.is_some() {
+        return Err(ApiError(EngineError::InvalidRequest(
+            "structured JSON schema and forced tool_choice constraints are not yet supported on Mistral 5 checkpoints"
+                .into(),
+        )));
+    }
     let effort = resolve_anthropic_effort(
         req.thinking.as_ref(),
         req.output_config.as_ref(),
@@ -390,9 +407,16 @@ pub(crate) async fn m5_anthropic_messages_handler(
             }
         }
 
-        match done_res
-            .unwrap_or_else(|| Ok((Mistral5DecodeStats::default(), M5PrefillReport::default())))
-        {
+        let resolved = match done_res {
+            Some(r) => r,
+            None if cancel_bg.is_cancelled() => {
+                Ok((Mistral5DecodeStats::default(), M5PrefillReport::default()))
+            }
+            None => Err(oxil_models::ModelError::UnsupportedFormat(
+                "Mistral 5 worker closed unexpectedly".into(),
+            )),
+        };
+        match resolved {
             Ok((dec_metrics, prefill_rep)) => {
                 let tail_utf8 = utf8_dec.finish();
                 if !tail_utf8.is_empty() {
@@ -417,6 +441,7 @@ pub(crate) async fn m5_anthropic_messages_handler(
     if req.stream {
         Ok(build_anthropic_sse(rx, cancel, msg_id, model_name))
     } else {
+        let _cancel_guard = cancel.drop_guard();
         collect_anthropic_json(rx, msg_id, model_name).await
     }
 }

@@ -7,7 +7,7 @@ use crate::chat_template::{ChatMessage, ChatRole, ReasoningEffort};
 use crate::media::ContentPart;
 use crate::mistral5::config::Mistral5VisionConfig;
 use crate::mistral5::tekken::TekkenTokenizer;
-use crate::tool_call::{ParsedToolCall, has_declared_tool};
+use crate::tool_call::{ParsedToolCall, has_declared_tool, reorder_tool_results};
 
 /// Post-merge visual grid recipe for one image in [`encode_mistral5_chat_multimodal`].
 #[derive(Debug, Clone, Copy)]
@@ -148,31 +148,38 @@ pub fn encode_mistral5_chat_multimodal(
         }
     };
 
+    let emit_preamble = |ids: &mut Vec<TokenId>, emitted: &mut bool| {
+        if *emitted {
+            return;
+        }
+        *emitted = true;
+        if let Some(tools) = tools_json
+            && !tools.is_empty()
+            && let Ok(s) = serde_json::to_string(&normalize_mistral5_tools(tools))
+        {
+            ids.push(tools_open);
+            ids.extend(tok.encode_ordinary(&s));
+            ids.push(tools_close);
+        }
+        // Exact `InstructTokenizerV15._encode_settings` format (Python json.dumps spacing).
+        let settings = format!(r#"{{"reasoning_effort": "{effort_str}"}}"#);
+        ids.push(settings_open);
+        ids.extend(tok.encode_ordinary(&settings));
+        ids.push(settings_close);
+    };
+
+    let ordered = reorder_tool_results(messages);
+    let last_idx = ordered.len().saturating_sub(1);
     let mut emitted_first_user_preamble = false;
-    for msg in messages {
+    for (idx, msg) in ordered.iter().enumerate() {
         match msg.role {
             ChatRole::System | ChatRole::Developer => {
                 ids.push(sys_open);
-                ids.extend(tok.encode_ordinary(&msg.content));
+                push_msg_parts(&mut ids, &mut media_spans, &mut grid_cursor, msg);
                 ids.push(sys_close);
             }
             ChatRole::User => {
-                if !emitted_first_user_preamble {
-                    emitted_first_user_preamble = true;
-                    if let Some(tools) = tools_json
-                        && !tools.is_empty()
-                        && let Ok(s) = serde_json::to_string(&normalize_mistral5_tools(tools))
-                    {
-                        ids.push(tools_open);
-                        ids.extend(tok.encode_ordinary(&s));
-                        ids.push(tools_close);
-                    }
-                    // Exact `InstructTokenizerV15._encode_settings` format (Python json.dumps spacing).
-                    let settings = format!(r#"{{"reasoning_effort": "{effort_str}"}}"#);
-                    ids.push(settings_open);
-                    ids.extend(tok.encode_ordinary(&settings));
-                    ids.push(settings_close);
-                }
+                emit_preamble(&mut ids, &mut emitted_first_user_preamble);
                 ids.push(inst_open);
                 push_msg_parts(&mut ids, &mut media_spans, &mut grid_cursor, msg);
                 ids.push(inst_close);
@@ -185,8 +192,8 @@ pub fn encode_mistral5_chat_multimodal(
                     ids.extend(tok.encode_ordinary(think));
                     ids.push(think_close);
                 }
-                if !msg.content.is_empty() {
-                    ids.extend(tok.encode_ordinary(&msg.content));
+                if !msg.parts.is_empty() || !msg.content.is_empty() {
+                    push_msg_parts(&mut ids, &mut media_spans, &mut grid_cursor, msg);
                 }
                 for tc in &msg.tool_calls {
                     ids.push(tool_calls_tok);
@@ -194,7 +201,10 @@ pub fn encode_mistral5_chat_multimodal(
                     ids.push(args_tok);
                     ids.extend(tok.encode_ordinary(&tc.arguments));
                 }
-                ids.push(eos);
+                let is_trailing_prefill = idx == last_idx && msg.tool_calls.is_empty();
+                if !is_trailing_prefill {
+                    ids.push(eos);
+                }
             }
             ChatRole::Tool => {
                 ids.push(tool_res_open);
@@ -202,6 +212,9 @@ pub fn encode_mistral5_chat_multimodal(
                 ids.push(tool_res_close);
             }
         }
+    }
+    if !emitted_first_user_preamble {
+        emit_preamble(&mut ids, &mut emitted_first_user_preamble);
     }
     (ids, media_spans)
 }
@@ -214,14 +227,12 @@ pub fn parse_mistral5_completion(
     declared_tools: &[serde_json::Value],
 ) -> (Option<String>, String, Vec<ParsedToolCall>) {
     let mut reasoning_parts: Vec<String> = Vec::new();
-    let cleaned = raw.replace("</s>", "");
-    let mut rest = cleaned.as_str();
+    let trimmed_eos = raw.trim_end_matches("</s>");
+    let mut rest = trimmed_eos;
 
-    // Extract leading/inline `[THINK]...[/THINK]` blocks.
-    let mut visible = String::new();
-    while let Some(start) = rest.find("[THINK]") {
-        visible.push_str(&rest[..start]);
-        let after = &rest[start + "[THINK]".len()..];
+    // Extract ONLY leading `[THINK]...[/THINK]` blocks so literal `[THINK]` inside prose or tool
+    // JSON payloads is never stripped or corrupted.
+    while let Some(after) = rest.trim_start().strip_prefix("[THINK]") {
         if let Some(end) = after.find("[/THINK]") {
             reasoning_parts.push(after[..end].to_owned());
             rest = &after[end + "[/THINK]".len()..];
@@ -231,12 +242,16 @@ pub fn parse_mistral5_completion(
             break;
         }
     }
-    visible.push_str(rest);
+    let visible = rest;
 
-    // Parse `[TOOL_CALLS]name[ARGS]{json}` segments from the visible tail.
+    // Parse `[TOOL_CALLS]name[ARGS]{json}` segments ONLY when tools were declared.
+    if declared_tools.is_empty() {
+        let reasoning = (!reasoning_parts.is_empty()).then(|| reasoning_parts.join("\n"));
+        return (reasoning, visible.to_owned(), Vec::new());
+    }
     let mut text_out = String::new();
     let mut calls = Vec::new();
-    let mut cursor = visible.as_str();
+    let mut cursor = visible;
     while let Some(tc_pos) = cursor.find("[TOOL_CALLS]") {
         text_out.push_str(&cursor[..tc_pos]);
         let after_tc = &cursor[tc_pos + "[TOOL_CALLS]".len()..];
@@ -260,11 +275,13 @@ pub fn parse_mistral5_completion(
         let after_args = &after_tc[args_pos + "[ARGS]".len()..];
         let trimmed_lead = after_args.len() - after_args.trim_start().len();
         let json_slice = &after_args[trimmed_lead..];
-        let valid_name = !name.is_empty()
-            && (declared_tools.is_empty() || has_declared_tool(declared_tools, name));
+        let valid_name = !name.is_empty() && has_declared_tool(declared_tools, name);
         let mut stream =
             serde_json::Deserializer::from_str(json_slice).into_iter::<serde_json::Value>();
-        if valid_name && let Some(Ok(val)) = stream.next() {
+        if valid_name
+            && let Some(Ok(val)) = stream.next()
+            && val.is_object()
+        {
             let consumed = trimmed_lead + stream.byte_offset();
             let arguments_json = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
             let call_idx = calls.len();
@@ -312,7 +329,7 @@ mod tests {
 
     #[test]
     fn parses_tool_calls_with_literal_tag_in_args_prose_and_trailing_text() {
-        let raw = r#"Mentioning [TOOL_CALLS] in prose before [TOOL_CALLS]write_file[ARGS]{"body":"contains [TOOL_CALLS] literal"} trailing note."#;
+        let raw = r#"Mentioning [TOOL_CALLS] in prose before [TOOL_CALLS]write_file[ARGS]{"body":"contains [TOOL_CALLS] and [THINK]</s> literal"} trailing note.</s>"#;
         let tools = vec![serde_json::json!({"type":"function","function":{"name":"write_file"}})];
         let (think, text, calls) = parse_mistral5_completion(raw, &tools);
         assert_eq!(think, None);
@@ -320,12 +337,19 @@ mod tests {
         assert_eq!(calls[0].name, "write_file");
         assert_eq!(
             calls[0].arguments_json,
-            r#"{"body":"contains [TOOL_CALLS] literal"}"#
+            r#"{"body":"contains [TOOL_CALLS] and [THINK]</s> literal"}"#
         );
         assert_eq!(
             text,
             "Mentioning [TOOL_CALLS] in prose before  trailing note."
         );
+        // Empty declared_tools must never fabricate tool_calls; non-object JSON args must be rejected.
+        let (_, plain, no_calls) = parse_mistral5_completion(raw, &[]);
+        assert_eq!(no_calls.len(), 0);
+        assert!(plain.contains("[TOOL_CALLS]write_file"));
+        let (_, _, bad_args) =
+            parse_mistral5_completion("[TOOL_CALLS]write_file[ARGS][1,2,3]", &tools);
+        assert_eq!(bad_args.len(), 0);
     }
 
     #[test]

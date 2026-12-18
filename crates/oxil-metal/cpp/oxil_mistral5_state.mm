@@ -155,18 +155,46 @@ std::uint64_t oxil_metal_m5_slot_mem_bytes(std::uint64_t handle, std::uint32_t s
 }
 
 void oxil_metal_m5_slot_reset(std::uint64_t handle, std::uint32_t slot_id) {
-  auto* eng = lookup_m5_engine(handle);
-  std::lock_guard<std::mutex> lk(eng->mu);
-  auto& sl = eng->require_slot(slot_id);
-  sl.kv_pos = 0u;
-  sl.mtp_kv_pos = 0u;
-  sl.last_spec_len = 0u;
-  sl.mtp_step0_synced = false;
-  for (auto& gs : sl.gdp_states) {
-    std::memset(gs.conv_state.contents, 0, gs.conv_state.length);
-    std::memset(gs.ssm_state.contents, 0, gs.ssm_state.length);
+  @autoreleasepool {
+    auto* eng = lookup_m5_engine(handle);
+    std::lock_guard<std::mutex> lk(eng->mu);
+    auto& sl = eng->require_slot(slot_id);
+    sl.kv_pos = 0u;
+    sl.mtp_kv_pos = 0u;
+    sl.last_spec_len = 0u;
+    sl.mtp_step0_synced = false;
+    for (auto& gs : sl.gdp_states) {
+      std::memset(gs.conv_state.contents, 0, gs.conv_state.length);
+      std::memset(gs.ssm_state.contents, 0, gs.ssm_state.length);
+    }
+    std::memset(sl.saved_hidden_buf.contents, 0, sl.saved_hidden_buf.length);
+    constexpr std::uint32_t kBaseKvCap = 4096u;
+    bool need_shrink = false;
+    for (const auto& c : sl.dsa_caches) {
+      if (c.cap > kBaseKvCap) { need_shrink = true; break; }
+    }
+    if (!need_shrink && eng->mtp.enabled && sl.mtp_dsa_cache.cap > kBaseKvCap) {
+      need_shrink = true;
+    }
+    if (need_shrink) {
+      id<MTLDevice> dev = OxilContext::instance().device();
+      const std::size_t row_bytes = (eng->kv_mode == 0u) ? 528u : 288u;
+      eng->clear_slot_bucket(slot_id);
+      auto shrink_one = [&](M5DsaLayerCache& c) {
+        if (c.cap <= kBaseKvCap) return;
+        id<MTLBuffer> n_kv = [dev newBufferWithLength:std::size_t(kBaseKvCap) * row_bytes
+                                              options:MTLResourceStorageModeShared];
+        id<MTLBuffer> n_ik = [dev newBufferWithLength:std::size_t(kBaseKvCap) * 132u
+                                              options:MTLResourceStorageModeShared];
+        if (!n_kv || !n_ik) return;
+        c.kv_buf = n_kv;
+        c.idx_k_buf = n_ik;
+        c.cap = kBaseKvCap;
+      };
+      for (auto& c : sl.dsa_caches) shrink_one(c);
+      if (eng->mtp.enabled) shrink_one(sl.mtp_dsa_cache);
+    }
   }
-  std::memset(sl.saved_hidden_buf.contents, 0, sl.saved_hidden_buf.length);
 }
 
 void oxil_metal_m5_slot_clone_prefix(
@@ -296,6 +324,11 @@ void oxil_metal_m5_restore_gdp(
   if (in_gdp.size() != need) {
     throw std::runtime_error("oxil-metal m5: restore_gdp buffer size mismatch");
   }
+  if ((!sl.dsa_caches.empty() && kv_pos > sl.dsa_caches[0].cap) ||
+      mtp_kv_pos > kv_pos ||
+      (eng->mtp.enabled && mtp_kv_pos > sl.mtp_dsa_cache.cap)) {
+    throw std::runtime_error("oxil-metal m5: restore_gdp kv_pos/mtp_kv_pos exceeds slot capacity");
+  }
   const std::uint8_t* src = in_gdp.data();
   for (auto& gs : sl.gdp_states) {
     const std::size_t cl = gs.conv_state.length;
@@ -334,9 +367,9 @@ void oxil_metal_m5_slice_kv_copy(
   if (out_kv.size() != n_layers * kv_per_layer || out_idx.size() != n_layers * idx_per_layer) {
     throw std::runtime_error("oxil-metal m5: slice_kv_copy buffer size mismatch");
   }
-  const std::uint32_t end_tok = tok_start + tok_len;
+  const std::uint64_t end_tok = std::uint64_t(tok_start) + std::uint64_t(tok_len);
   for (std::size_t l = 0u; l < sl.dsa_caches.size(); ++l) {
-    if (end_tok > sl.dsa_caches[l].cap) {
+    if (end_tok > std::uint64_t(sl.dsa_caches[l].cap)) {
       throw std::runtime_error("oxil-metal m5: slice_kv_copy out of bounds");
     }
     std::memcpy(
@@ -352,7 +385,7 @@ void oxil_metal_m5_slice_kv_copy(
     const std::size_t l = sl.dsa_caches.size();
     const std::uint32_t mtp_start = (tok_start > 0u) ? (tok_start - 1u) : 0u;
     const std::uint32_t mtp_len = (tok_start > 0u) ? tok_len : (tok_len - 1u);
-    if (mtp_start + mtp_len > sl.mtp_dsa_cache.cap) {
+    if (std::uint64_t(mtp_start) + std::uint64_t(mtp_len) > std::uint64_t(sl.mtp_dsa_cache.cap)) {
       throw std::runtime_error("oxil-metal m5: slice_kv_copy MTP out of bounds");
     }
     if (mtp_len > 0u) {
@@ -386,7 +419,11 @@ void oxil_metal_m5_slice_kv_load(
     auto& sl = eng->require_slot(slot_id);
     if (tok_len == 0u) return;
     const bool do_mtp = include_mtp && eng->mtp.enabled;
-    const std::uint32_t end_tok = tok_dst + tok_len;
+    const std::uint64_t end_tok64 = std::uint64_t(tok_dst) + std::uint64_t(tok_len);
+    if (end_tok64 > static_cast<std::uint64_t>(UINT32_MAX - 64u)) {
+      throw std::runtime_error("oxil-metal m5: slice_kv_load tok_dst + tok_len overflow");
+    }
+    const std::uint32_t end_tok = static_cast<std::uint32_t>(end_tok64);
     eng->ensure_slot_kv_capacity(sl, end_tok + 64u, do_mtp);
     const std::size_t n_layers = sl.dsa_caches.size() + (do_mtp ? 1u : 0u);
     const std::size_t kv_row = (eng->kv_mode == 0u) ? 528u : 288u;

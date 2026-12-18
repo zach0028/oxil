@@ -18,10 +18,12 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
+use std::time::{Duration, SystemTime};
+
 use crate::KvError;
 use crate::m5_format::{
-    M5ChunkMeta, M5ChunkRecord, M5SectionMask, encode_m5s1_to_writer, hash32_to_hex,
-    read_m5s1_file, read_m5s1_header,
+    M5ChunkMeta, M5ChunkRecord, M5S1_FLAG_HAS_GDP, M5S1_FLAG_HAS_HYPIC, M5S1_FLAG_HAS_MTP,
+    M5SectionMask, encode_m5s1_to_writer, hash32_to_hex, read_m5s1_file, read_m5s1_header,
 };
 
 const M5_WRITER_QUEUE_CAP: usize = 4;
@@ -66,11 +68,12 @@ impl IndexState {
     }
 
     fn insert_disk(&mut self, meta: M5ChunkMeta, path: PathBuf, disk_bytes: u64) {
-        let tick = self.next_tick();
         let prefix = meta.prefix_hash;
+        let _ = self.remove_prefix(&prefix);
+        let tick = self.next_tick();
         let content = meta.content_hash;
         let anchor = meta.anchor32_hash;
-        if let Some(old) = self.by_prefix.insert(
+        self.by_prefix.insert(
             prefix,
             DiskEntry {
                 meta,
@@ -78,9 +81,7 @@ impl IndexState {
                 disk_bytes,
                 last_touch: tick,
             },
-        ) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.disk_bytes);
-        }
+        );
         self.total_bytes = self.total_bytes.saturating_add(disk_bytes);
         let list = self.by_content.entry(content).or_default();
         if !list.contains(&prefix) {
@@ -160,9 +161,10 @@ pub struct M5NvmeStore {
 }
 
 impl M5NvmeStore {
-    /// Opens or initializes an `M5S1` store under `<root>/m5s1` for `model_fingerprint`.
+    /// Opens or initializes an `M5S1` store under `<root>/m5s1/<fp16>` for `model_fingerprint`.
     pub fn open(root: &Path, max_bytes: u64, model_fingerprint: [u8; 32]) -> Result<Self, KvError> {
-        let m5_dir = root.join("m5s1");
+        let fp_hex = hash32_to_hex(&model_fingerprint);
+        let m5_dir = root.join("m5s1").join(&fp_hex[..16]);
         fs::create_dir_all(&m5_dir).map_err(|e| KvError::Io(e.to_string()))?;
 
         let mut initial = IndexState::default();
@@ -290,22 +292,30 @@ impl M5NvmeStore {
     /// sections (for example, already containing GDP/HYPIC sections).
     pub fn put_async(&self, mut record: M5ChunkRecord) -> Result<bool, KvError> {
         record.meta.model_fingerprint = self.model_fingerprint;
-        let prefix = record.meta.prefix_hash;
         let wants_gdp = !record.gdp_bytes.is_empty();
         let wants_hypic = !record.hypic_bytes.is_empty();
+        record.meta.flags = (record.meta.flags & M5S1_FLAG_HAS_MTP)
+            | if wants_gdp { M5S1_FLAG_HAS_GDP } else { 0 }
+            | if wants_hypic { M5S1_FLAG_HAS_HYPIC } else { 0 };
+        record.meta.kv_len = u64::try_from(record.kv_bytes.len()).unwrap_or(0);
+        record.meta.idx_len = u64::try_from(record.idx_bytes.len()).unwrap_or(0);
+        record.meta.gdp_len = u64::try_from(record.gdp_bytes.len()).unwrap_or(0);
+        record.meta.hypic_len = u64::try_from(record.hypic_bytes.len()).unwrap_or(0);
+        if !wants_hypic {
+            record.meta.anchor32_hash = 0;
+        }
+        let prefix = record.meta.prefix_hash;
 
         {
-            let mut guard = self
-                .shared
-                .index
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let already_covered = guard.by_prefix.get(&prefix).is_some_and(|existing| {
+            let mut guard = self.lock_index();
+            let skip = guard.by_prefix.get(&prefix).is_some_and(|existing| {
                 let covers_gdp = !wants_gdp || existing.meta.has_gdp();
                 let covers_hypic = !wants_hypic || existing.meta.has_hypic();
-                covers_gdp && covers_hypic
+                let would_downgrade = (existing.meta.has_gdp() && !wants_gdp)
+                    || (existing.meta.has_hypic() && !wants_hypic);
+                (covers_gdp && covers_hypic) || would_downgrade
             });
-            if already_covered {
+            if skip {
                 let tick = guard.next_tick();
                 if let Some(existing) = guard.by_prefix.get_mut(&prefix) {
                     existing.last_touch = tick;
@@ -341,11 +351,7 @@ impl M5NvmeStore {
             .clone();
         if let Some(tx) = tx_clone {
             if tx.send(job).is_err() {
-                let mut guard = self
-                    .shared
-                    .index
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut guard = self.lock_index();
                 guard.pending_meta.remove(&prefix);
                 guard.in_flight = guard.in_flight.saturating_sub(1);
                 self.shared.flushed_cv.notify_all();
@@ -360,11 +366,7 @@ impl M5NvmeStore {
 
     /// Blocks until all queued asynchronous writes have been atomically committed to disk.
     pub fn flush(&self) {
-        let mut guard = self
-            .shared
-            .index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.lock_index();
         while guard.in_flight > 0 {
             guard = self
                 .shared
@@ -382,11 +384,7 @@ impl M5NvmeStore {
     ) -> Result<Option<M5ChunkRecord>, KvError> {
         self.flush_if_pending(&[*prefix_hash]);
         let path = {
-            let mut guard = self
-                .shared
-                .index
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = self.lock_index();
             let tick = guard.next_tick();
             match guard.by_prefix.get_mut(prefix_hash) {
                 Some(entry) => {
@@ -399,7 +397,9 @@ impl M5NvmeStore {
         match read_m5s1_file(&path, &self.model_fingerprint, mask) {
             Ok(rec) => Ok(Some(rec)),
             Err(err) => {
-                self.invalidate_corrupt(prefix_hash, &path);
+                if matches!(err, KvError::CorruptedPage { .. }) {
+                    self.invalidate_corrupt(prefix_hash, &path);
+                }
                 Err(err)
             }
         }
@@ -433,11 +433,7 @@ impl M5NvmeStore {
 
         let mut paths = Vec::with_capacity(prefix_hashes.len());
         {
-            let mut guard = self
-                .shared
-                .index
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = self.lock_index();
             for h in prefix_hashes {
                 let tick = guard.next_tick();
                 let Some(entry) = guard.by_prefix.get_mut(h) else {
@@ -506,7 +502,9 @@ impl M5NvmeStore {
             match slot {
                 Some(Ok(rec)) => out.push(rec),
                 Some(Err(err)) => {
-                    self.invalidate_corrupt(&prefix_hashes[i], &paths[i]);
+                    if matches!(err, KvError::CorruptedPage { .. }) {
+                        self.invalidate_corrupt(&prefix_hashes[i], &paths[i]);
+                    }
                     return Err(err);
                 }
                 None => {
@@ -519,11 +517,7 @@ impl M5NvmeStore {
 
     fn flush_if_pending(&self, hashes: &[[u8; 32]]) {
         let needs_flush = {
-            let guard = self
-                .shared
-                .index
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = self.lock_index();
             hashes.iter().any(|h| guard.pending_meta.contains_key(h))
         };
         if needs_flush {
@@ -532,11 +526,7 @@ impl M5NvmeStore {
     }
 
     fn invalidate_corrupt(&self, prefix_hash: &[u8; 32], path: &Path) {
-        let mut guard = self
-            .shared
-            .index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.lock_index();
         let _ = guard.remove_prefix(prefix_hash);
         drop(guard);
         let _ = fs::remove_file(path);
@@ -608,12 +598,19 @@ fn write_chunk_atomic(
             return Err(e);
         }
     };
-    if let Err(e) = std::io::Write::flush(&mut writer) {
-        drop(writer);
+    let file = match writer.into_inner() {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_file(tmp_path);
+            return Err(KvError::Io(e.to_string()));
+        }
+    };
+    if let Err(e) = file.sync_data() {
+        drop(file);
         let _ = fs::remove_file(tmp_path);
         return Err(KvError::Io(e.to_string()));
     }
-    drop(writer);
+    drop(file);
     if let Err(e) = fs::rename(tmp_path, final_path) {
         let _ = fs::remove_file(tmp_path);
         return Err(KvError::Io(e.to_string()));
@@ -625,6 +622,7 @@ fn scan_existing_chunks(dir: &Path, expected_fp: &[u8; 32], state: &mut IndexSta
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let own_pid_tag = format!(".tmp.{}.", std::process::id());
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
@@ -633,7 +631,15 @@ fn scan_existing_chunks(dir: &Path, expected_fp: &[u8; 32], state: &mut IndexSta
         }
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if name.contains(".tmp.") {
-            let _ = fs::remove_file(&path);
+            let is_stale = name.contains(&own_pid_tag)
+                || fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| SystemTime::now().duration_since(t).ok())
+                    .is_some_and(|age| age > Duration::from_secs(300));
+            if is_stale {
+                let _ = fs::remove_file(&path);
+            }
             continue;
         }
         if !path
@@ -667,8 +673,6 @@ mod tests {
         fp: [u8; 32],
         with_gdp: bool,
     ) -> M5ChunkRecord {
-        let prefix_hash = *blake3::hash(&[b'p', id]).as_bytes();
-        let content_hash = *blake3::hash(&[b'c', id]).as_bytes();
         let kv_bytes = vec![id.wrapping_add(1); 6000];
         let idx_bytes = vec![id.wrapping_add(2); 2048];
         let gdp_bytes = if with_gdp {
@@ -687,8 +691,8 @@ mod tests {
                 dsa_kv_row_bytes: 288,
                 dsa_idx_row_bytes: 132,
                 model_fingerprint: fp,
-                prefix_hash,
-                content_hash,
+                prefix_hash: *blake3::hash(&[b'p', id]).as_bytes(),
+                content_hash: *blake3::hash(&[b'c', id]).as_bytes(),
                 kv_len: u64::try_from(kv_bytes.len()).unwrap_or(0),
                 idx_len: u64::try_from(idx_bytes.len()).unwrap_or(0),
                 gdp_len: u64::try_from(gdp_bytes.len()).unwrap_or(0),

@@ -18,6 +18,26 @@ use crate::mistral5::hypic::{
     HYPIC_M5_SEAM_TOKENS, HypicSpanOutcome, capture_gdp_probe_bytes, compute_anchor32_hash,
     execute_hypic_m5_span, plan_hypic_m5_stitches,
 };
+
+struct HypicRecordGuard<'a> {
+    eng: &'a oxil_metal::mistral5::Mistral5MetalEngine,
+    active: bool,
+}
+
+impl HypicRecordGuard<'_> {
+    fn abort(&mut self) {
+        if self.active {
+            let _ = self.eng.hypic_abort_chunk();
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for HypicRecordGuard<'_> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
 use crate::mistral5::session_decode::DecodeSlotResult;
 use crate::mistral5::vision::M5MultimodalPrompt;
 use crate::mistral5::{Mistral5DecodeStats, Mistral5SampleParams};
@@ -131,7 +151,7 @@ impl Mistral5SessionManager {
 
         let need_logits = sample.temperature > 0.0;
         let sync_mtp = self.model.mtp_enabled();
-        let pf = self.prefill_slot_locked(
+        let pf = match self.prefill_slot_locked(
             slot,
             prompt_tokens,
             mm,
@@ -139,7 +159,18 @@ impl Mistral5SessionManager {
             need_logits,
             sync_mtp,
             &is_cancelled,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = self.model.engine().slot_reset(slot_id);
+                slot.tokens.clear();
+                slot.media_spans.clear();
+                slot.checkpoints.clear();
+                slot.gpu_mem_bytes = self.model.engine().slot_mem_bytes(slot_id).unwrap_or(0);
+                self.publish_stats_locked(&guard);
+                return Err(err);
+            }
+        };
 
         report.slot_id = slot_id;
         report.prefill_ms = pf.prefill_ms;
@@ -157,6 +188,7 @@ impl Mistral5SessionManager {
 
         if pf.cancelled {
             slot.gpu_mem_bytes = self.model.engine().slot_mem_bytes(slot_id).unwrap_or(0);
+            self.publish_stats_locked(&guard);
             let stats = Mistral5DecodeStats {
                 prompt_tokens: prompt_tokens.len(),
                 prefill_ms: pf.prefill_ms + report.ssd_hydrate_ms,
@@ -186,7 +218,7 @@ impl Mistral5SessionManager {
             );
         }
 
-        let dec_res = self.decode_slot_locked(
+        let dec_res = match self.decode_slot_locked(
             slot,
             prompt_tokens.len(),
             max_tokens,
@@ -196,7 +228,18 @@ impl Mistral5SessionManager {
             pf.prefill_ms + report.ssd_hydrate_ms,
             &mut on_token,
             &should_yield,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = self.model.engine().slot_reset(slot_id);
+                slot.tokens.clear();
+                slot.media_spans.clear();
+                slot.checkpoints.clear();
+                slot.gpu_mem_bytes = self.model.engine().slot_mem_bytes(slot_id).unwrap_or(0);
+                self.publish_stats_locked(&guard);
+                return Err(err);
+            }
+        };
 
         slot.gpu_mem_bytes = self.model.engine().slot_mem_bytes(slot_id).unwrap_or(0);
         let tick = guard.next_tick();
@@ -204,6 +247,7 @@ impl Mistral5SessionManager {
             s.last_used = tick;
         }
         self.evict_over_ram_budget_locked(&mut guard, slot_id);
+        self.publish_stats_locked(&guard);
 
         match dec_res {
             DecodeSlotResult::Finished { tokens, stats } => Ok(M5YieldableOutcome::Completed {
@@ -244,6 +288,7 @@ impl Mistral5SessionManager {
         slot: &mut M5HotSlot,
         prompt: &[u32],
         chunks: &[M5PromptChunk],
+        record_checkpoint: bool,
     ) -> (usize, usize, f64) {
         let Some(ssd) = &self.ssd else {
             return (0, 0, 0.0);
@@ -251,6 +296,7 @@ impl Mistral5SessionManager {
         if chunks.is_empty() {
             return (0, 0, 0.0);
         }
+        let mtp_active = self.model.mtp_enabled();
         let mut usable_k = 0usize;
         for (i, ch) in chunks.iter().enumerate() {
             if ch.end() >= prompt.len() {
@@ -260,6 +306,9 @@ impl Mistral5SessionManager {
                 break;
             };
             if meta.tok_start as usize != ch.start || meta.tok_len as usize != ch.len {
+                break;
+            }
+            if mtp_active && !meta.has_mtp() {
                 break;
             }
             if meta.has_gdp() {
@@ -275,6 +324,9 @@ impl Mistral5SessionManager {
         let Ok(records) = ssd.hydrate_prefix_chain(&hashes, true) else {
             return (0, 0, 0.0);
         };
+        if mtp_active && !records.iter().all(|r| r.meta.has_mtp()) {
+            return (0, 0, 0.0);
+        }
         let Some(last_rec) = records.last() else {
             return (0, 0, 0.0);
         };
@@ -283,7 +335,6 @@ impl Mistral5SessionManager {
         }
 
         let eng = self.model.engine();
-        let mtp_active = self.model.mtp_enabled();
         for rec in &records {
             let load_mtp = mtp_active && rec.meta.has_mtp();
             if eng
@@ -322,14 +373,16 @@ impl Mistral5SessionManager {
 
         slot.tokens.clear();
         slot.tokens.extend_from_slice(&prompt[..restored_tokens]);
-        slot.push_checkpoint(
-            M5GdpCheckpoint {
-                len: restored_tokens,
-                mtp_kv_pos: mtp_u32,
-                gdp_bytes: last_rec.gdp_bytes.clone(),
-            },
-            self.cfg.max_checkpoints,
-        );
+        if record_checkpoint {
+            slot.push_checkpoint(
+                M5GdpCheckpoint {
+                    len: restored_tokens,
+                    mtp_kv_pos: mtp_u32,
+                    gdp_bytes: last_rec.gdp_bytes.clone(),
+                },
+                self.cfg.max_checkpoints,
+            );
+        }
         let hyd_ms = t0.elapsed().as_secs_f64() * 1000.0;
         (usable_k, restored_tokens, hyd_ms)
     }
@@ -364,7 +417,7 @@ impl Mistral5SessionManager {
             Vec::new()
         };
 
-        let is_multimodal = mm.is_some_and(|m| !m.media_spans.is_empty());
+        let is_multimodal = mm.is_some();
         let mut mm_row_cursor = mm.map_or(0usize, |m| {
             prompt_tokens[..start_pos]
                 .iter()
@@ -394,13 +447,12 @@ impl Mistral5SessionManager {
         let mut recording_chunk: Option<usize> = None;
         let mut seam_probe_bytes: Vec<u8> = Vec::new();
         let eng = self.model.engine();
+        let mut hypic_guard = HypicRecordGuard { eng, active: false };
         let gdp_heads = self.model.config.gdp_n_qk_heads;
 
         while pos < total {
             if is_cancelled() {
-                if recording_chunk.is_some() {
-                    let _ = eng.hypic_abort_chunk();
-                }
+                hypic_guard.abort();
                 return Ok(PrefillOutcome {
                     last_tok,
                     logits,
@@ -484,6 +536,7 @@ impl Mistral5SessionManager {
                     && eng.hypic_begin_chunk(skip_u32).is_ok()
                 {
                     recording_chunk = Some(next_chunk_idx);
+                    hypic_guard.active = true;
                     seam_probe_bytes.clear();
                 }
             }
@@ -565,15 +618,7 @@ impl Mistral5SessionManager {
                 .map(|o| o.argmax_tokens.last().copied().unwrap_or(last_tok))
                 .map_err(metal_err)
             };
-            let step_last = match out_tok_res {
-                Ok(tok) => tok,
-                Err(e) => {
-                    if recording_chunk.is_some() {
-                        let _ = eng.hypic_abort_chunk();
-                    }
-                    return Err(e);
-                }
-            };
+            let step_last = out_tok_res?;
             slot.tokens.extend_from_slice(slice);
             if let Some(m) = mm {
                 for &(span_pos, hash) in m.media_spans {
@@ -588,7 +633,12 @@ impl Mistral5SessionManager {
             if let Some(ci) = recording_chunk
                 && let Some(ch) = chunks.get(ci)
                 && pos == ch.start + HYPIC_M5_SEAM_TOKENS
-                && let Ok(pb) = capture_gdp_probe_bytes(eng, slot.slot_id, gdp_heads)
+                && let Ok(pb) = capture_gdp_probe_bytes(
+                    eng,
+                    slot.slot_id,
+                    self.layout.num_gdp_layers,
+                    gdp_heads,
+                )
             {
                 seam_probe_bytes = pb;
             }
@@ -600,11 +650,17 @@ impl Mistral5SessionManager {
                 if ch.end() == pos && !is_multimodal {
                     let hypic_blob = if recording_chunk == Some(next_chunk_idx) {
                         recording_chunk = None;
-                        let blob = eng
-                            .hypic_finish_chunk(slot.slot_id, &seam_probe_bytes)
-                            .unwrap_or_default();
-                        seam_probe_bytes.clear();
-                        blob
+                        if seam_probe_bytes.is_empty() {
+                            hypic_guard.abort();
+                            Vec::new()
+                        } else {
+                            hypic_guard.active = false;
+                            let blob = eng
+                                .hypic_finish_chunk(slot.slot_id, &seam_probe_bytes)
+                                .unwrap_or_default();
+                            seam_probe_bytes.clear();
+                            blob
+                        }
                     } else {
                         Vec::new()
                     };
@@ -632,9 +688,7 @@ impl Mistral5SessionManager {
             }
         }
 
-        if recording_chunk.is_some() {
-            let _ = eng.hypic_abort_chunk();
-        }
+        hypic_guard.abort();
 
         Ok(PrefillOutcome {
             last_tok,

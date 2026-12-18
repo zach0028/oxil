@@ -274,9 +274,9 @@ kernel void oxil_m5_dsa_idx_scores(
   const float k_sc = reinterpret_cast<const device float*>(krow + 128u)[0];
   float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
   for (uint c = 0u; c < 128u; c += 8u) {
-    const uint2 kb = *reinterpret_cast<const device uint2*>(krow + c);
-    const float4 kf0 = float4(m5_fp8_e4m3_h4(as_type<uchar4>(kb.x))) * k_sc;
-    const float4 kf1 = float4(m5_fp8_e4m3_h4(as_type<uchar4>(kb.y))) * k_sc;
+    const device uint* kp = reinterpret_cast<const device uint*>(krow + c);
+    const float4 kf0 = float4(m5_fp8_e4m3_h4(as_type<uchar4>(kp[0]))) * k_sc;
+    const float4 kf1 = float4(m5_fp8_e4m3_h4(as_type<uchar4>(kp[1]))) * k_sc;
     d0 += kf0.x * qs[0][c] + kf0.y * qs[0][c+1] + kf0.z * qs[0][c+2] + kf0.w * qs[0][c+3]
         + kf1.x * qs[0][c+4] + kf1.y * qs[0][c+5] + kf1.z * qs[0][c+6] + kf1.w * qs[0][c+7];
     d1 += kf0.x * qs[1][c] + kf0.y * qs[1][c+1] + kf0.z * qs[1][c+2] + kf0.w * qs[1][c+3]

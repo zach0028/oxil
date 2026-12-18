@@ -57,6 +57,14 @@ inline std::size_t fitq_tile_words_host(std::uint32_t code) {
   return kWords[code];
 }
 
+inline void validate_fitq_rot_in(std::uint32_t rot_in, std::size_t dim) {
+  if (rot_in == 1u) return;
+  const bool pow2 = (rot_in >= 16u && rot_in <= 4096u && (rot_in & (rot_in - 1u)) == 0u);
+  if (!pow2 || (dim % rot_in) != 0u) {
+    throw std::runtime_error("oxil-metal m5 fitq: invalid rot_in (must be 1 or power-of-2 in 16..=4096 dividing K)");
+  }
+}
+
 struct M5FitqBasePsos {
   id<MTLComputePipelineState> rot_pairs = nil;
   id<MTLComputePipelineState> w2_splitk_epilogue = nil;
@@ -80,7 +88,7 @@ const M5FitqBasePsos& get_fitq_base_psos() {
     g_m5_fitq_base.rot_pairs =
         ctx.get_pipeline("m5_fitq_rot_pairs_v1", src.c_str(), "oxil_m5_fitq_rot_pairs", 31u);
     g_m5_fitq_base.w2_splitk_epilogue = ctx.get_pipeline(
-        "m5_fitq_w2_splitk_epilogue_v1", src.c_str(), "oxil_m5_fitq_w2_splitk_epilogue", 31u);
+        "m5_fitq_w2_splitk_epilogue_v2", src.c_str(), "oxil_m5_fitq_w2_splitk_epilogue", 31u);
     ctx.flush_binary_archive();
   }
   return g_m5_fitq_base;
@@ -118,6 +126,10 @@ id<MTLBuffer> m5_build_fitq_expert_ptrs_buf(
   const std::size_t n = experts.size();
   const std::size_t lat = eng.moe_latent_dim;
   const std::size_t inter = eng.moe_inter_dim;
+  if (n == 0u || eng.moe_top_k == 0u || eng.moe_top_k > 16u ||
+      (lat % 128u) != 0u || (inter % 128u) != 0u) {
+    throw std::runtime_error("oxil-metal m5 fitq: invalid MoE dimensions or empty expert list");
+  }
   const std::size_t w1_tiles = (inter / 16u) * (lat / 16u);
   const std::size_t w2_tiles = (lat / 16u) * (inter / 16u);
   const std::size_t bytes = n * sizeof(M5FitqExpertPtrsHost);
@@ -132,6 +144,8 @@ id<MTLBuffer> m5_build_fitq_expert_ptrs_buf(
 
   for (std::size_t i = 0u; i < n; ++i) {
     const auto& ex = experts[i];
+    validate_fitq_rot_in(ex.w1_rot_in, lat);
+    validate_fitq_rot_in(ex.w2_rot_in, inter);
     const std::size_t w1_wb = w1_tiles * fitq_tile_words_host(ex.w1_code) * sizeof(std::uint32_t);
     const std::size_t w2_wb = w2_tiles * fitq_tile_words_host(ex.w2_code) * sizeof(std::uint32_t);
     if (static_cast<int>(ex.w1_code) != c1_homog) c1_homog = -1;
@@ -254,7 +268,7 @@ void m5_encode_fitq_moe_routed_tail(
     s.set_buffer(mk_buf(expert_ptrs_buf), 3u);
     s.set_buffer(mk_buf(sc, L.ws6), 4u);
     s.set_bytes(&epp, sizeof(epp), 5u);
-    s.dispatch(MTLSizeMake(e.moe_latent_dim / 128u, 1u, 1u), MTLSizeMake(320u, 1u, 1u));
+    s.dispatch(MTLSizeMake(e.moe_latent_dim / 128u, 1u, 1u), MTLSizeMake(e.moe_top_k * 32u, 1u, 1u));
   } else {
     s.set_pipeline(psos.moe_w2_reduce);
     s.set_buffer(mk_buf(sc, L.ws1), 0u);
@@ -295,6 +309,13 @@ void oxil_metal_m5_verify_fitq_moe(
     rust::Slice<const std::uint32_t> w2_osign,
     rust::Slice<std::uint16_t> out_bf16) {
   @autoreleasepool {
+    if (t == 0u || num_experts == 0u || top_k == 0u || top_k > 16u ||
+        (latent_dim % 128u) != 0u || (inter_dim % 128u) != 0u ||
+        out_bf16.size() < std::size_t(t) * latent_dim) {
+      throw std::runtime_error("oxil-metal m5 fitq verify: invalid dimensions or output slice");
+    }
+    validate_fitq_rot_in(w1_rot_in, latent_dim);
+    validate_fitq_rot_in(w2_rot_in, inter_dim);
     auto& ctx = OxilContext::instance();
     id<MTLDevice> dev = ctx.device();
     auto mk_shared = [&](const void* src, std::size_t bytes) -> id<MTLBuffer> {
@@ -449,7 +470,7 @@ void oxil_metal_m5_verify_fitq_moe(
       s.set_buffer(mk_buf(eptrs_buf), 3u);
       s.set_buffer(mk_buf(out_buf), 4u);
       s.set_bytes(&epp, sizeof(epp), 5u);
-      s.dispatch(MTLSizeMake(latent_dim / 128u, 1u, 1u), MTLSizeMake(320u, 1u, 1u));
+      s.dispatch(MTLSizeMake(latent_dim / 128u, 1u, 1u), MTLSizeMake(top_k * 32u, 1u, 1u));
     } else {
       s.set_pipeline(psos.moe_w2_reduce);
       s.set_buffer(mk_buf(w2out_buf), 0u);

@@ -297,6 +297,7 @@ struct Mistral5EngineImpl {
   id<MTLBuffer> hypic_a_scales_buf = nil;
   id<MTLBuffer> hypic_b_scales_buf = nil;
   bool hypic_recording = false;
+  std::uint32_t hypic_slot_id = 0;
   std::uint32_t hypic_seam_skip = 0;
   std::uint32_t hypic_skip_remaining = 0;
 

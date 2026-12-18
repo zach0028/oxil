@@ -7,13 +7,14 @@
 //! mode so peak RAM never overlaps with the 95B text trunk prefill.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use oxil_metal::mistral5_vision::{M5VisionInitDesc, M5VisionLayerDesc, Mistral5VisionMetalEngine};
 
 use crate::ModelError;
-use crate::media::{MediaInput, MediaKind, media_input_key};
+use crate::media::{MediaInput, MediaKind, media_input_key_checked};
 use crate::mistral5::config::{Mistral5Config, Mistral5VisionConfig};
 use crate::mistral5::loader::{M5DType, Mistral5ShardSet};
 use crate::mistral5::vision_preprocess::preprocess_mistral5_image;
@@ -86,11 +87,28 @@ impl M5MediaCache {
     }
 }
 
+struct LazyEvictGuard<'a> {
+    engine: &'a Mistral5VisionMetalEngine,
+    resident: &'a AtomicBool,
+    should_evict: bool,
+}
+
+impl Drop for LazyEvictGuard<'_> {
+    fn drop(&mut self) {
+        if self.should_evict {
+            let _ = self.engine.evict();
+            self.resident.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// Standalone lazy Direct Metal 4 Vision ViT tower for Mistral 5 (`NemoChonk`).
 pub struct Mistral5VisionTower {
     cfg: Mistral5VisionConfig,
     resolved_mode: ResolvedVisionMode,
     engine: Mistral5VisionMetalEngine,
+    encode_mu: Mutex<()>,
+    resident_flag: AtomicBool,
     cache: Mutex<M5MediaCache>,
 }
 
@@ -131,6 +149,8 @@ impl Mistral5VisionTower {
             cfg: vcfg.clone(),
             resolved_mode,
             engine,
+            encode_mu: Mutex::new(()),
+            resident_flag: AtomicBool::new(resolved_mode == ResolvedVisionMode::Eager),
             cache: Mutex::new(M5MediaCache::new()),
         }))
     }
@@ -147,17 +167,27 @@ impl Mistral5VisionTower {
         self.resolved_mode
     }
 
-    /// Returns `true` when the `3.11 GiB` BF16 Vision weights are currently mapped in GPU memory.
+    /// Returns `true` when the `3.11 GiB` BF16 Vision weights are currently mapped in GPU memory
+    /// (lock-free atomic snapshot safe to poll from `/health`).
     #[must_use]
     pub fn is_resident(&self) -> bool {
-        self.engine.is_resident().unwrap_or(false)
+        self.resident_flag.load(Ordering::Acquire)
     }
 
     /// Explicitly evicts the `3.11 GiB` ViT weights from unified RAM (`madvise(MADV_DONTNEED)` + `munmap`).
     pub fn evict(&self) -> Result<(), ModelError> {
-        self.engine
+        let _enc_lk = self
+            .encode_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let res = self
+            .engine
             .evict()
-            .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))
+            .map_err(|e| ModelError::UnsupportedFormat(e.to_string()));
+        if res.is_ok() {
+            self.resident_flag.store(false, Ordering::Release);
+        }
+        res
     }
 
     /// Encodes all `inputs` into BF16 visual embeddings (serving hits from `M5MediaCache` in `0 ms`),
@@ -172,19 +202,24 @@ impl Mistral5VisionTower {
         let mut misses: Vec<(usize, [u8; 32])> = Vec::new();
         let mut stats = M5VisionEncodeStats::default();
 
+        // Validate every input policy BEFORE touching the cache (prevents allow_local_paths bypass).
+        let mut keys = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            if input.kind != MediaKind::Image {
+                return Err(ModelError::InvalidShape(
+                    "Mistral 5 Vision currently supports still images only (`image_url` / `image`)"
+                        .into(),
+                ));
+            }
+            keys.push(media_input_key_checked(input, allow_local_paths)?);
+        }
+
         {
             let mut cache = self
                 .cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (idx, input) in inputs.iter().enumerate() {
-                if input.kind != MediaKind::Image {
-                    return Err(ModelError::InvalidShape(
-                        "Mistral 5 Vision currently supports still images only (`image_url` / `image`)"
-                            .into(),
-                    ));
-                }
-                let key = media_input_key(input);
+            for (idx, key) in keys.into_iter().enumerate() {
                 if let Some(hit) = cache.get(&key) {
                     results[idx] = Some(hit);
                     stats.cache_hits += 1;
@@ -195,49 +230,47 @@ impl Mistral5VisionTower {
         }
 
         if !misses.is_empty() {
-            let mut encode_err: Option<ModelError> = None;
+            let _enc_lk = self
+                .encode_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _evict_guard = LazyEvictGuard {
+                engine: &self.engine,
+                resident: &self.resident_flag,
+                should_evict: self.resolved_mode == ResolvedVisionMode::Lazy,
+            };
             for (idx, key) in misses {
-                let proc_img = match preprocess_mistral5_image(
-                    &inputs[idx].source,
-                    &self.cfg,
-                    allow_local_paths,
-                ) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        encode_err = Some(e);
-                        break;
-                    }
-                };
-                match self
-                    .engine
-                    .encode(&proc_img.img_chw_f32, proc_img.gh, proc_img.gw)
                 {
-                    Ok(embeds_bf16) => {
-                        let enc = Arc::new(M5EncodedImage {
-                            mh: proc_img.mh,
-                            mw: proc_img.mw,
-                            embeds_bf16,
-                            media_hash: key,
-                        });
-                        let mut cache = self
-                            .cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        cache.insert(key, Arc::clone(&enc));
-                        results[idx] = Some(enc);
-                        stats.cache_misses += 1;
-                    }
-                    Err(e) => {
-                        encode_err = Some(ModelError::UnsupportedFormat(e.to_string()));
-                        break;
+                    let mut cache = self
+                        .cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(hit) = cache.get(&key) {
+                        results[idx] = Some(hit);
+                        stats.cache_hits += 1;
+                        continue;
                     }
                 }
-            }
-            if self.resolved_mode == ResolvedVisionMode::Lazy {
-                let _ = self.engine.evict();
-            }
-            if let Some(err) = encode_err {
-                return Err(err);
+                let proc_img =
+                    preprocess_mistral5_image(&inputs[idx].source, &self.cfg, allow_local_paths)?;
+                self.resident_flag.store(true, Ordering::Release);
+                let embeds_bf16 = self
+                    .engine
+                    .encode(&proc_img.img_chw_f32, proc_img.gh, proc_img.gw)
+                    .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
+                let enc = Arc::new(M5EncodedImage {
+                    mh: proc_img.mh,
+                    mw: proc_img.mw,
+                    embeds_bf16,
+                    media_hash: key,
+                });
+                let mut cache = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.insert(key, Arc::clone(&enc));
+                results[idx] = Some(enc);
+                stats.cache_misses += 1;
             }
         }
 

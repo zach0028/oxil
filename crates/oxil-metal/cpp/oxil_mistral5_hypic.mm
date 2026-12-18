@@ -159,6 +159,7 @@ void oxil_metal_m5_hypic_begin_chunk(std::uint64_t handle, std::uint32_t seam_sk
     s.dispatch(MTLSizeMake(12u, eng->gdp_heads, eng->num_gdp_layers), MTLSizeMake(128u, 1u, 1u));
     s.commit_and_wait();
     eng->hypic_recording = true;
+    eng->hypic_slot_id = eng->active_slot_id;
     eng->hypic_seam_skip = seam_skip_tokens;
     eng->hypic_skip_remaining = seam_skip_tokens;
   }
@@ -320,10 +321,20 @@ void oxil_metal_m5_hypic_compose_chunk(
 
     ensure_hypic_buffers_locked(*eng);
     auto& sl = eng->require_slot(slot_id);
+    if ((!sl.dsa_caches.empty() && new_kv_pos > sl.dsa_caches[0].cap) ||
+        new_mtp_kv_pos > new_kv_pos ||
+        (eng->mtp.enabled && new_mtp_kv_pos > sl.mtp_dsa_cache.cap)) {
+      throw std::runtime_error("oxil-metal m5: M5H1 new_kv_pos / new_mtp_kv_pos out of slot capacity");
+    }
+    std::size_t conv_check = 0u;
+    for (const auto& g : sl.gdp_states) conv_check += g.conv_state.length;
+    if (conv_check != conv_total) {
+      throw std::runtime_error("oxil-metal m5: M5H1 conv_total mismatch");
+    }
     const std::uint8_t* p = blob.data() + 32u;
 
     std::memcpy(eng->hypic_a_scales_buf.contents, p, lh_cnt * sizeof(float));
-    const auto* a_sc = reinterpret_cast<const float*>(p);
+    const auto* a_sc = static_cast<const float*>(eng->hypic_a_scales_buf.contents);
     p += lh_cnt * sizeof(float);
     std::memcpy(eng->hypic_b_scales_buf.contents, p, lh_cnt * sizeof(float));
     p += lh_cnt * sizeof(float);
@@ -340,20 +351,12 @@ void oxil_metal_m5_hypic_compose_chunk(
         ++unpacked;
       }
     }
+    if (unpacked != nonzero_a) {
+      throw std::runtime_error("oxil-metal m5: M5H1 nonzero_a underflow mismatch");
+    }
     std::memcpy(eng->hypic_b_f16_buf.contents, p, b_total_bytes);
     p += b_total_bytes;
-
-    // Restore exact end-of-chunk conv states + saved hidden state.
-    std::size_t conv_check = 0u;
-    for (const auto& g : sl.gdp_states) conv_check += g.conv_state.length;
-    if (conv_check != conv_total) {
-      throw std::runtime_error("oxil-metal m5: M5H1 conv_total mismatch");
-    }
-    for (auto& g : sl.gdp_states) {
-      std::memcpy(g.conv_state.contents, p, g.conv_state.length);
-      p += g.conv_state.length;
-    }
-    std::memcpy(sl.saved_hidden_buf.contents, p, hidden_bytes);
+    const std::uint8_t* conv_src = p;
 
     // Single Metal 4 CB: compose all 32 GDP layers in-place (`S_out = S_in @ A + B`, ~0.2 ms!).
     const auto& hpsos = mistral5_hypic_psos();
@@ -377,6 +380,12 @@ void oxil_metal_m5_hypic_compose_chunk(
     }
     s.commit_and_wait();
 
+    // Commit host-side conv states, saved hidden, and cursor ONLY after GPU composition succeeds.
+    for (auto& g : sl.gdp_states) {
+      std::memcpy(g.conv_state.contents, conv_src, g.conv_state.length);
+      conv_src += g.conv_state.length;
+    }
+    std::memcpy(sl.saved_hidden_buf.contents, conv_src, hidden_bytes);
     sl.kv_pos = new_kv_pos;
     sl.mtp_kv_pos = new_mtp_kv_pos;
     sl.last_spec_len = 0u;

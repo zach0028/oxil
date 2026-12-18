@@ -415,6 +415,10 @@ std::uint64_t oxil_metal_m5_create(const M5EngineInitDesc& init) {
     eng->argmax_v_buf = [dev newBufferWithLength:4u * argmax_blocks * sizeof(float) options:MTLResourceStorageModeShared];
     eng->argmax_i_buf = [dev newBufferWithLength:4u * argmax_blocks * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
     eng->argmax_out_buf = [dev newBufferWithLength:4u * sizeof(std::uint32_t) options:MTLResourceStorageModeShared];
+    if (!eng->tok_id_buf || !eng->logits_buf || !eng->argmax_v_buf ||
+        !eng->argmax_i_buf || !eng->argmax_out_buf) {
+      throw std::runtime_error("oxil-metal m5: step-transient buffer allocation failed");
+    }
     eng->ensure_scratch(4u, 4096u);
 
     const char* force_m3 = std::getenv("OXIL_M5_FORCE_METAL3");

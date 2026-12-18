@@ -92,7 +92,7 @@ M5ScratchLayout compute_scratch_layout(
   L.ws0 = alloc(std::max<std::size_t>(std::size_t(T) * H * 128u * 2u, std::size_t(T) * dsa_q_dim * 2u));
   L.ws1 = alloc(std::max<std::size_t>(
       std::max<std::size_t>(std::size_t(T) * H * HH * 128u * 2u, std::size_t(T) * e.hidden_dim * 2u),
-      std::size_t(T) * moe_lat_all * 2u));
+      std::max<std::size_t>(std::size_t(T) * moe_lat_all * 2u, std::size_t(T) * dsa_q_dim * 2u)));
   L.ws2 = alloc(std::max<std::size_t>(std::size_t(T) * H * HH * 64u * 2u, std::size_t(T) * e.moe_top_k * e.moe_inter_dim * 2u));
   L.ws3 = alloc(std::max<std::size_t>(std::size_t(T) * H * 64u * 2u, std::size_t(T) * D * 2u));
   L.ws4 = alloc(std::max<std::size_t>(std::size_t(T) * H * 2u, std::size_t(T) * 2u * D * 2u));
@@ -109,10 +109,13 @@ M5ScratchLayout compute_scratch_layout(
   L.dedup_offs = alloc((std::size_t(e.moe_num_experts) + 1u) * sizeof(std::uint32_t));
   L.dedup_slots = alloc(std::size_t(T) * e.moe_top_k * sizeof(std::uint32_t));
   L.dedup_ind = alloc(64u);  // 4 x 16-byte aligned indirect dispatch args
-  // FITQ decode FP32 x_rot scratch (T <= 15) + T=1 split-K=4 accumulation buffer (120 KiB).
+  // FITQ decode FP32 x_rot scratch (T <= 15, plus T == 16 when sync_mtp_prefill runs T-1=15).
+  const std::size_t t_fitq_rot =
+      (T <= 15u) ? std::size_t(T) : ((T == 16u && e.mtp.enabled) ? 15u : 0u);
   const std::size_t fitq_rot_bytes =
-      (T <= 15u) ? (std::size_t(T) * e.moe_top_k * std::max<std::size_t>(e.moe_inter_dim, e.moe_latent_dim) * 4u)
-                 : 256u;
+      (t_fitq_rot > 0u)
+          ? (t_fitq_rot * e.moe_top_k * std::max<std::size_t>(e.moe_inter_dim, e.moe_latent_dim) * 4u)
+          : 256u;
   L.fitq_rot = alloc(fitq_rot_bytes);
   L.fitq_splitk = alloc(std::size_t(e.moe_top_k) * 4u * e.moe_latent_dim * 4u);
   // Dedicated non-aliasing Shortcut MoE scratch for concurrent MoE || Mixer execution (`T <= 4`).
@@ -138,8 +141,9 @@ void m5_ensure_exact_scratch(
   id<MTLDevice> dev = OxilContext::instance().device();
   const std::size_t need = (L.total_bytes + 16383u) & ~std::size_t(16383u);
   if (e.scratch_cap < need) {
-    e.scratch_buf = [dev newBufferWithLength:need options:MTLResourceStorageModeShared];
-    if (!e.scratch_buf) throw std::runtime_error("oxil-metal m5: scratch alloc failed");
+    id<MTLBuffer> nb = [dev newBufferWithLength:need options:MTLResourceStorageModeShared];
+    if (!nb) throw std::runtime_error("oxil-metal m5: scratch alloc failed");
+    e.scratch_buf = nb;
     e.scratch_cap = need;
 #if OXIL_HAS_METAL32_SDK
     e.engine_res_dirty = true;
@@ -149,8 +153,9 @@ void m5_ensure_exact_scratch(
     const std::size_t sc_need =
         ((std::size_t(T) * std::size_t(total_kv) * sizeof(float)) + 16383u) & ~std::size_t(16383u);
     if (e.dsa_scores_cap < sc_need) {
-      e.dsa_scores_buf = [dev newBufferWithLength:sc_need options:MTLResourceStorageModeShared];
-      if (!e.dsa_scores_buf) throw std::runtime_error("oxil-metal m5: dsa_scores alloc failed");
+      id<MTLBuffer> nb = [dev newBufferWithLength:sc_need options:MTLResourceStorageModeShared];
+      if (!nb) throw std::runtime_error("oxil-metal m5: dsa_scores alloc failed");
+      e.dsa_scores_buf = nb;
       e.dsa_scores_cap = sc_need;
 #if OXIL_HAS_METAL32_SDK
       e.engine_res_dirty = true;
@@ -382,7 +387,8 @@ void m5_encode_gdp_core(
   s.set_buffer(mk_buf(st.ssm_state), 7u);
   s.set_bytes(&gp_rec, sizeof(gp_rec), 8u);
   s.dispatch(MTLSizeMake(4u, e.gdp_heads, 1u), MTLSizeMake(128u, 1u, 1u));
-  if (e.hypic_recording && !save_snaps && T > e.hypic_skip_remaining) {
+  if (e.hypic_recording && e.active_slot_id == e.hypic_slot_id && !save_snaps &&
+      T > e.hypic_skip_remaining) {
     m5_encode_hypic_affine_step(
         s, e, b.gdp_idx, k_ref, v_ref, g_ref, b_ref, T, e.hypic_skip_remaining);
   }

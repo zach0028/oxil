@@ -120,6 +120,9 @@ ResolvedSlice resolve_slice(
   }
   auto& sh = eng.shards[shard_idx];
   const std::size_t off = static_cast<std::size_t>(byte_offset);
+  if (off > sh.mmap_len || byte_len > sh.mmap_len - off) {
+    throw std::runtime_error("oxil-metal m5: tensor slice out of shard bounds");
+  }
   // Consolidate tiny non-expert tensors (<= 1 MiB) into a compact slab so reading a 6 KB norm
   // never drags a 128 MiB expert window from another layer into this stage's residency set!
   if (allow_small_pack && byte_len <= kSmallCopyLimit) {
@@ -281,10 +284,16 @@ M5GpuLinear m5_resolve_linear(
       throw std::runtime_error("oxil-metal m5: linear scale shard out of range");
     }
     const std::size_t n_blk = K / 32u;
+    const auto& w_sh = eng.shards[d.w_shard];
+    const auto& s_sh = eng.shards[d.s_shard];
+    if (d.w_offset > w_sh.mmap_len || N * K * 2u > w_sh.mmap_len - d.w_offset ||
+        d.s_offset > s_sh.mmap_len || N * n_blk * sizeof(float) > s_sh.mmap_len - d.s_offset) {
+      throw std::runtime_error("oxil-metal m5: FP8 quantization source out of shard bounds");
+    }
     const auto* w_bf16 = reinterpret_cast<const std::uint16_t*>(
-        static_cast<const std::uint8_t*>(eng.shards[d.w_shard].mmap_ptr) + d.w_offset);
+        static_cast<const std::uint8_t*>(w_sh.mmap_ptr) + d.w_offset);
     const auto* sc_f32 = reinterpret_cast<const float*>(
-        static_cast<const std::uint8_t*>(eng.shards[d.s_shard].mmap_ptr) + d.s_offset);
+        static_cast<const std::uint8_t*>(s_sh.mmap_ptr) + d.s_offset);
     const std::size_t w_bytes = N * K;
     const std::size_t s_bytes = N * n_blk;
     const std::size_t s_off = (w_bytes + 15u) & ~std::size_t(15u);
@@ -334,12 +343,16 @@ id<MTLBuffer> m5_build_expert_ptrs_buf(
     const rust::Vec<M5ExpertDesc>& experts,
     bool is_q3,
     std::vector<id<MTLBuffer>>& used_bufs) {
+  if (experts.empty()) {
+    throw std::runtime_error("oxil-metal m5: expert descriptor list must not be empty");
+  }
   const std::size_t inter = eng.moe_inter_dim;
   const std::size_t lat = eng.moe_latent_dim;
   if (!is_q3) {
     struct GpuMxfp4 { std::uint64_t w1, s1, w2, s2; };
     const std::size_t bytes = experts.size() * sizeof(GpuMxfp4);
     id<MTLBuffer> buf = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!buf) throw std::runtime_error("oxil-metal m5: MXFP4 expert ptrs alloc failed");
     auto* dst = static_cast<GpuMxfp4*>(buf.contents);
     for (std::size_t i = 0; i < experts.size(); ++i) {
       const auto& e = experts[i];
@@ -357,6 +370,7 @@ id<MTLBuffer> m5_build_expert_ptrs_buf(
     struct GpuQ3 { std::uint64_t w1_q, w1_s, w1_b, w2_q, w2_s, w2_b; };
     const std::size_t bytes = experts.size() * sizeof(GpuQ3);
     id<MTLBuffer> buf = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!buf) throw std::runtime_error("oxil-metal m5: Q3 expert ptrs alloc failed");
     auto* dst = static_cast<GpuQ3*>(buf.contents);
     for (std::size_t i = 0; i < experts.size(); ++i) {
       const auto& e = experts[i];
@@ -415,11 +429,12 @@ void m5_ensure_staged_experts(Mistral5EngineImpl& eng, std::size_t n_experts) {
   const std::size_t w2_b = std::size_t(eng.moe_latent_dim) * (eng.moe_inter_dim / 2u);
   const std::size_t s2_b = std::size_t(eng.moe_latent_dim) * (eng.moe_inter_dim / 32u);
   const std::size_t stride = align64(w1_b) + align64(s1_b) + align64(w2_b) + align64(s2_b);
-  eng.staged_experts_buf = [dev newBufferWithLength:new_cap * stride
-                                            options:MTLResourceStorageModeShared];
-  if (!eng.staged_experts_buf) {
+  id<MTLBuffer> nb = [dev newBufferWithLength:new_cap * stride
+                                      options:MTLResourceStorageModeShared];
+  if (!nb) {
     throw std::runtime_error("oxil-metal m5: staged_experts_buf alloc failed");
   }
+  eng.staged_experts_buf = nb;
   eng.staged_experts_cap = new_cap;
 #if OXIL_HAS_METAL32_SDK
   eng.engine_res_dirty = true;
@@ -585,7 +600,7 @@ Mistral5PsoTable& mistral5_psos() {
   tbl.layernorm = get("m5_layernorm", d_src, "oxil_m5_layernorm");
   tbl.dsa_idx_k_write = get("m5_dsa_idx_k_write", d_src, "oxil_m5_dsa_idx_k_write");
   tbl.dsa_kv_write = get("m5_dsa_kv_write", d_src, "oxil_m5_dsa_kv_write");
-  tbl.dsa_idx_scores = get("m5_dsa_idx_scores_v2", d_src, "oxil_m5_dsa_idx_scores");
+  tbl.dsa_idx_scores = get("m5_dsa_idx_scores_v3", d_src, "oxil_m5_dsa_idx_scores");
   tbl.dsa_topk_select = get("m5_dsa_topk_select", d_src, "oxil_m5_dsa_topk_select");
   tbl.dsa_attn_splitk = get("m5_dsa_attn_splitk_v2", d_src, "oxil_m5_dsa_attn_splitk");
   tbl.dsa_attn_reduce = get("m5_dsa_attn_reduce", d_src, "oxil_m5_dsa_attn_reduce");
@@ -656,10 +671,11 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
           desc.initialCapacity = 512;
           NSError* err = nil;
           stages[i].res_set = [dev newResidencySetWithDescriptor:desc error:&err];
+          if (!stages[i].res_set) {
+            throw std::runtime_error("oxil-metal m5: stage MTLResidencySet creation failed");
+          }
         }
-        if (stages[i].res_set) {
-          populate_weights_residency(stages[i].weight_bufs, stages[i].res_set);
-        }
+        populate_weights_residency(stages[i].weight_bufs, stages[i].res_set);
       }
       if (mtp.enabled) {
         if (!mtp_res_set) {
@@ -668,10 +684,11 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
           desc.initialCapacity = 256;
           NSError* err = nil;
           mtp_res_set = [dev newResidencySetWithDescriptor:desc error:&err];
+          if (!mtp_res_set) {
+            throw std::runtime_error("oxil-metal m5: MTP MTLResidencySet creation failed");
+          }
         }
-        if (mtp_res_set) {
-          populate_weights_residency(mtp_weight_bufs, mtp_res_set);
-        }
+        populate_weights_residency(mtp_weight_bufs, mtp_res_set);
       }
       weights_res_dirty = false;
     }
@@ -683,8 +700,11 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
         desc.initialCapacity = 32;
         NSError* err = nil;
         scratch_res_set = [dev newResidencySetWithDescriptor:desc error:&err];
+        if (!scratch_res_set) {
+          throw std::runtime_error("oxil-metal m5: scratch MTLResidencySet creation failed");
+        }
       }
-      if (scratch_res_set) populate_scratch_residency(*this, s, scratch_res_set);
+      populate_scratch_residency(*this, s, scratch_res_set);
       engine_res_dirty = false;
     }
     // Tier 3: <= 8 slot residency buckets (max 10 sets total per CB even at B=32!)
@@ -709,13 +729,14 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
           desc.initialCapacity = 256;
           NSError* err = nil;
           slot_bucket_res_set[b] = [dev newResidencySetWithDescriptor:desc error:&err];
+          if (!slot_bucket_res_set[b]) {
+            throw std::runtime_error("oxil-metal m5: slot bucket MTLResidencySet creation failed");
+          }
         }
-        if (slot_bucket_res_set[b]) {
-          populate_slot_bucket_residency(*this, b, slot_bucket_res_set[b]);
-        }
+        populate_slot_bucket_residency(*this, b, slot_bucket_res_set[b]);
         slot_bucket_dirty[b] = false;
       }
-      if (slot_bucket_res_set[b]) sets[n_sets++] = slot_bucket_res_set[b];
+      sets[n_sets++] = slot_bucket_res_set[b];
     }
     if (n_sets > 0u) s.use_residency_sets(sets, n_sets);
   }

@@ -13,10 +13,10 @@ use oxil_metal::mistral5::M5StateLayout;
 use crate::ModelError;
 use crate::mistral5::Mistral5Model;
 use crate::mistral5::chunking::{M5PromptChunk, MIN_M5_CHUNK_TOKENS};
+pub(crate) use crate::mistral5::hot_pool_route::{
+    M5RoutePlan, SlotRouteView, decide_m5_route, media_spans_match,
+};
 
-const EPHEMERAL_SIDE_MAX_TOKENS: usize = 2_048;
-const PROTECTED_HOT_MIN_TOKENS: usize = 2_048;
-const FORK_MIN_DISCARDED_TOKENS: usize = 4_096;
 const DEFAULT_MAX_SLOTS: usize = 4;
 const DEFAULT_MAX_CHECKPOINTS: usize = 3;
 const DEFAULT_MAX_POOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -195,126 +195,6 @@ impl M5HotSlot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum M5RoutePlan {
-    HotLive {
-        slot_idx: usize,
-        matched_len: usize,
-    },
-    HotEscRewind {
-        slot_idx: usize,
-        cp_idx: usize,
-        matched_len: usize,
-        discarded: usize,
-    },
-    HotFork {
-        src_slot_idx: usize,
-        cp_idx: usize,
-        matched_len: usize,
-    },
-    ParkedSide,
-    ColdOrSsd,
-}
-
-pub(crate) struct SlotRouteView<'a> {
-    pub tokens: &'a [u32],
-    pub media_spans: &'a [(usize, [u8; 32])],
-    pub cp_lens: &'a [usize],
-}
-
-pub(crate) fn media_spans_match(
-    prompt_spans: &[(usize, [u8; 32])],
-    slot_spans: &[(usize, [u8; 32])],
-    prefix_len: usize,
-) -> bool {
-    let mut a = prompt_spans.iter().filter(|&&(p, _)| p < prefix_len);
-    let mut b = slot_spans.iter().filter(|&&(p, _)| p < prefix_len);
-    loop {
-        match (a.next(), b.next()) {
-            (None, None) => return true,
-            (Some(x), Some(y)) if x == y => {}
-            _ => return false,
-        }
-    }
-}
-
-pub(crate) fn decide_m5_route(
-    prompt: &[u32],
-    prompt_media_spans: &[(usize, [u8; 32])],
-    slots: &[SlotRouteView<'_>],
-    max_slots: usize,
-) -> M5RoutePlan {
-    let plen = prompt.len();
-    if plen == 0 {
-        return M5RoutePlan::ColdOrSsd;
-    }
-
-    let mut best_live: Option<(usize, usize)> = None;
-    for (idx, s) in slots.iter().enumerate() {
-        let slen = s.tokens.len();
-        if slen > 0
-            && slen < plen
-            && prompt[..slen] == *s.tokens
-            && media_spans_match(prompt_media_spans, s.media_spans, slen)
-            && best_live.is_none_or(|(_, best)| slen > best)
-        {
-            best_live = Some((idx, slen));
-        }
-    }
-    if let Some((slot_idx, matched_len)) = best_live {
-        return M5RoutePlan::HotLive {
-            slot_idx,
-            matched_len,
-        };
-    }
-
-    let mut best_cp: Option<(usize, usize, usize, usize)> = None;
-    for (idx, s) in slots.iter().enumerate() {
-        let slen = s.tokens.len();
-        for (ci, &clen) in s.cp_lens.iter().enumerate() {
-            if clen == 0 || clen >= plen || clen > slen {
-                continue;
-            }
-            if prompt[..clen] == s.tokens[..clen]
-                && media_spans_match(prompt_media_spans, s.media_spans, clen)
-            {
-                let discarded = slen - clen;
-                let better = match best_cp {
-                    None => true,
-                    Some((_, _, blen, bdisc)) => clen > blen || (clen == blen && discarded < bdisc),
-                };
-                if better {
-                    best_cp = Some((idx, ci, clen, discarded));
-                }
-            }
-        }
-    }
-    if let Some((slot_idx, cp_idx, matched_len, discarded)) = best_cp {
-        if discarded > FORK_MIN_DISCARDED_TOKENS && slots.len() < max_slots {
-            return M5RoutePlan::HotFork {
-                src_slot_idx: slot_idx,
-                cp_idx,
-                matched_len,
-            };
-        }
-        return M5RoutePlan::HotEscRewind {
-            slot_idx,
-            cp_idx,
-            matched_len,
-            discarded,
-        };
-    }
-
-    let has_protected = slots
-        .iter()
-        .any(|s| s.tokens.len() >= PROTECTED_HOT_MIN_TOKENS);
-    if has_protected && plen <= EPHEMERAL_SIDE_MAX_TOKENS {
-        return M5RoutePlan::ParkedSide;
-    }
-
-    M5RoutePlan::ColdOrSsd
-}
-
 pub(crate) struct PoolInner {
     pub(crate) hot_slots: Vec<M5HotSlot>,
     pub(crate) parked_slot: Option<M5HotSlot>,
@@ -342,6 +222,29 @@ pub struct Mistral5SessionManager {
     pub(crate) layout: M5StateLayout,
     pub(crate) ssd: Option<Arc<M5NvmeStore>>,
     pub(crate) inner: Mutex<PoolInner>,
+    stats_cache: Mutex<M5PoolStats>,
+}
+
+impl Drop for Mistral5SessionManager {
+    fn drop(&mut self) {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in &guard.hot_slots {
+            if slot.slot_id != 0 {
+                let _ = self.model.engine().slot_destroy(slot.slot_id);
+            }
+        }
+        if let Some(ref p) = guard.parked_slot
+            && p.slot_id != 0
+        {
+            let _ = self.model.engine().slot_destroy(p.slot_id);
+        }
+        if guard.slot0_claimed {
+            let _ = self.model.engine().slot_reset(0);
+        }
+    }
 }
 
 impl Mistral5SessionManager {
@@ -357,6 +260,11 @@ impl Mistral5SessionManager {
             }
             None => None,
         };
+        let init_stats = M5PoolStats {
+            hot_slots_max: cfg.max_slots,
+            ssd_enabled: ssd.is_some(),
+            ..M5PoolStats::default()
+        };
         Ok(Self {
             model,
             cfg,
@@ -368,7 +276,20 @@ impl Mistral5SessionManager {
                 clock: 0,
                 slot0_claimed: false,
             }),
+            stats_cache: Mutex::new(init_stats),
         })
+    }
+
+    pub(crate) fn publish_stats_locked(&self, guard: &PoolInner) {
+        let mut snap = self
+            .stats_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snap.hot_slots_active = guard.hot_slots.len();
+        snap.hot_slots_max = self.cfg.max_slots;
+        snap.hot_pool_bytes = guard.total_pool_bytes();
+        snap.parked_side_active = guard.parked_slot.is_some();
+        snap.ssd_enabled = self.ssd.is_some();
     }
 
     /// Underlying [`Mistral5Model`] handle.
@@ -390,23 +311,17 @@ impl Mistral5SessionManager {
         }
     }
 
-    /// Returns live pool and NVMe SSD statistics for `/health`.
+    /// Returns live pool and NVMe SSD statistics for `/health` without blocking on GPU locks.
     #[must_use]
     pub fn pool_stats(&self) -> M5PoolStats {
-        let guard = self
-            .inner
+        let mut st = *self
+            .stats_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ssd_st = self.ssd.as_ref().map(|s| s.stats());
-        M5PoolStats {
-            hot_slots_active: guard.hot_slots.len(),
-            hot_slots_max: self.cfg.max_slots,
-            hot_pool_bytes: guard.total_pool_bytes(),
-            parked_side_active: guard.parked_slot.is_some(),
-            ssd_enabled: self.ssd.is_some(),
-            ssd_chunk_count: ssd_st.map_or(0, |s| s.chunk_count),
-            ssd_total_bytes: ssd_st.map_or(0, |s| s.total_bytes),
-        }
+        st.ssd_chunk_count = ssd_st.map_or(0, |s| s.chunk_count);
+        st.ssd_total_bytes = ssd_st.map_or(0, |s| s.total_bytes);
+        st
     }
 
     pub(crate) fn resolve_slot_locked(
@@ -487,9 +402,9 @@ impl Mistral5SessionManager {
                     .copied()
                     .filter(|&(pos, _)| pos < cp.len)
                     .collect();
-                let dst_slot_id = self.alloc_new_slot_id(guard, prompt.len())?;
                 let kv_u32 = u32::try_from(cp.len)
                     .map_err(|_| ModelError::InvalidShape("fork len overflow".into()))?;
+                let dst_slot_id = self.alloc_new_slot_id(guard, prompt.len())?;
                 if let Err(err) = self
                     .model
                     .engine()
@@ -505,6 +420,9 @@ impl Mistral5SessionManager {
                 {
                     if dst_slot_id != 0 {
                         let _ = self.model.engine().slot_destroy(dst_slot_id);
+                    } else {
+                        let _ = self.model.engine().slot_reset(0);
+                        guard.slot0_claimed = false;
                     }
                     return Err(metal_err(err));
                 }
@@ -564,7 +482,7 @@ impl Mistral5SessionManager {
                 parked.media_spans.clear();
                 parked.checkpoints.clear();
                 let (hydrated, tok_restored, hyd_ms) = if prompt_media_spans.is_empty() {
-                    self.try_hydrate_from_ssd(parked, prompt, chunks)
+                    self.try_hydrate_from_ssd(parked, prompt, chunks, false)
                 } else {
                     (0, 0, 0.0)
                 };
@@ -587,7 +505,7 @@ impl Mistral5SessionManager {
                 slot.media_spans.clear();
                 slot.checkpoints.clear();
                 let (hydrated, tok_restored, hyd_ms) = if prompt_media_spans.is_empty() {
-                    self.try_hydrate_from_ssd(slot, prompt, chunks)
+                    self.try_hydrate_from_ssd(slot, prompt, chunks, true)
                 } else {
                     (0, 0, 0.0)
                 };
@@ -625,7 +543,9 @@ impl Mistral5SessionManager {
         hint_tokens: usize,
     ) -> Result<usize, ModelError> {
         if guard.hot_slots.len() < self.cfg.max_slots
-            && (guard.hot_slots.is_empty() || guard.total_pool_bytes() < self.cfg.max_pool_bytes)
+            && (guard.hot_slots.is_empty()
+                || self.cfg.max_pool_bytes == 0
+                || guard.total_pool_bytes() < self.cfg.max_pool_bytes)
         {
             let id = self.alloc_new_slot_id(guard, hint_tokens)?;
             let tick = guard.next_tick();
@@ -695,89 +615,4 @@ pub(crate) fn get_slot_mut(
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn metal_err(e: oxil_metal::MetalError) -> ModelError {
     ModelError::UnsupportedFormat(e.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn route_planner_covers_live_rewind_fork_parked_and_cold() {
-        let base: Vec<u32> = (0..10_000).collect();
-        let cps = vec![4_096usize, 9_500usize];
-        let views = vec![SlotRouteView {
-            tokens: &base,
-            media_spans: &[],
-            cp_lens: &cps,
-        }];
-
-        let mut turn2 = base.clone();
-        turn2.extend(10_000..10_050);
-        assert_eq!(
-            decide_m5_route(&turn2, &[], &views, 4),
-            M5RoutePlan::HotLive {
-                slot_idx: 0,
-                matched_len: 10_000
-            }
-        );
-
-        let mut esc_edit = base[..9_500].to_vec();
-        esc_edit.extend(99_000..99_050);
-        assert_eq!(
-            decide_m5_route(&esc_edit, &[], &views, 4),
-            M5RoutePlan::HotEscRewind {
-                slot_idx: 0,
-                cp_idx: 1,
-                matched_len: 9_500,
-                discarded: 500
-            }
-        );
-
-        let mut forked = base[..4_096].to_vec();
-        forked.extend(88_000..88_100);
-        assert_eq!(
-            decide_m5_route(&forked, &[], &views, 4),
-            M5RoutePlan::HotFork {
-                src_slot_idx: 0,
-                cp_idx: 0,
-                matched_len: 4_096
-            }
-        );
-
-        let title_call: Vec<u32> = (50_000..50_300).collect();
-        assert_eq!(
-            decide_m5_route(&title_call, &[], &views, 4),
-            M5RoutePlan::ParkedSide
-        );
-
-        let new_repo: Vec<u32> = (70_000..74_000).collect();
-        assert_eq!(
-            decide_m5_route(&new_repo, &[], &views, 4),
-            M5RoutePlan::ColdOrSsd
-        );
-
-        // Multimodal guard: identical `[IMG]` tokens with different image hashes MUST NOT collide!
-        let hash_a = [0xAAu8; 32];
-        let hash_b = [0xBBu8; 32];
-        let mm_spans_a = [(12usize, hash_a)];
-        let mm_spans_b = [(12usize, hash_b)];
-        let mm_views = vec![SlotRouteView {
-            tokens: &base[..3_000],
-            media_spans: &mm_spans_a,
-            cp_lens: &[],
-        }];
-        let mut mm_t2 = base[..3_000].to_vec();
-        mm_t2.extend(3_000..3_020);
-        assert_eq!(
-            decide_m5_route(&mm_t2, &mm_spans_a, &mm_views, 4),
-            M5RoutePlan::HotLive {
-                slot_idx: 0,
-                matched_len: 3_000
-            }
-        );
-        assert_eq!(
-            decide_m5_route(&mm_t2, &mm_spans_b, &mm_views, 4),
-            M5RoutePlan::ColdOrSsd
-        );
-    }
 }

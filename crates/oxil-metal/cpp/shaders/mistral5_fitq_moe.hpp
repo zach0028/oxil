@@ -172,7 +172,7 @@ kernel void oxil_m5_fitq_w2_splitk_epilogue(
   const uint c_loc = lane * 4u;
   const uint row_off = blk_row0 + c_loc;
 
-  threadgroup float sm[10][128];
+  threadgroup float sm[16][128];
   if (sg < p.top_k) {
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     for (uint s = 0u; s < p.split_k; ++s) {

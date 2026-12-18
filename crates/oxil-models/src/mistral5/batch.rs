@@ -320,61 +320,62 @@ impl Mistral5SessionManager {
 
         let mut start_pos = 0usize;
         let media_spans = mm.map_or(&[][..], |m| m.media_spans);
-        {
-            let guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut best: Option<(u32, usize, Option<M5GdpCheckpoint>)> = None;
-            for hs in &guard.hot_slots {
-                let slen = hs.tokens.len();
-                if slen > 0
-                    && slen < prompt_tokens.len()
-                    && prompt_tokens[..slen] == hs.tokens[..]
-                    && media_spans_match(media_spans, &hs.media_spans, slen)
-                    && best.as_ref().is_none_or(|b| slen > b.1)
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut best: Option<(u32, usize, Option<M5GdpCheckpoint>)> = None;
+        for hs in &guard.hot_slots {
+            let slen = hs.tokens.len();
+            if slen > 0
+                && slen < prompt_tokens.len()
+                && prompt_tokens[..slen] == hs.tokens[..]
+                && media_spans_match(media_spans, &hs.media_spans, slen)
+                && best.as_ref().is_none_or(|b| slen > b.1)
+            {
+                best = Some((hs.slot_id, slen, None));
+            }
+            for cp in &hs.checkpoints {
+                if cp.len > 0
+                    && cp.len < prompt_tokens.len()
+                    && cp.len <= slen
+                    && prompt_tokens[..cp.len] == hs.tokens[..cp.len]
+                    && media_spans_match(media_spans, &hs.media_spans, cp.len)
+                    && best.as_ref().is_none_or(|b| cp.len > b.1)
                 {
-                    best = Some((hs.slot_id, slen, None));
-                }
-                for cp in &hs.checkpoints {
-                    if cp.len > 0
-                        && cp.len < prompt_tokens.len()
-                        && cp.len <= slen
-                        && prompt_tokens[..cp.len] == hs.tokens[..cp.len]
-                        && media_spans_match(media_spans, &hs.media_spans, cp.len)
-                        && best.as_ref().is_none_or(|b| cp.len > b.1)
-                    {
-                        best = Some((hs.slot_id, cp.len, Some(cp.clone())));
-                    }
+                    best = Some((hs.slot_id, cp.len, Some(cp.clone())));
                 }
             }
-            if let Some((src_id, mlen, cp_opt)) = best
-                && let Ok(mlen_u32) = u32::try_from(mlen)
-            {
-                let gdp_bytes = match cp_opt {
-                    Some(cp) => Ok((cp.gdp_bytes, cp.mtp_kv_pos)),
-                    None => self.capture_gdp_snapshot(src_id).map(|g| {
-                        let mpos = self.model.engine().slot_mtp_kv_pos(src_id).unwrap_or(0);
-                        (g, mpos)
-                    }),
-                };
-                if let Ok((gdp, mpos)) = gdp_bytes
-                    && self
-                        .model
-                        .engine()
-                        .slot_clone_prefix(src_id, slot_id, mlen_u32)
-                        .and_then(|()| {
-                            self.model
-                                .engine()
-                                .restore_gdp(slot_id, &gdp, mlen_u32, mpos)
-                        })
-                        .is_ok()
+        }
+        if let Some((src_id, mlen, cp_opt)) = best
+            && let Ok(mlen_u32) = u32::try_from(mlen)
+        {
+            let gdp_bytes = match cp_opt {
+                Some(cp) => Ok((cp.gdp_bytes, cp.mtp_kv_pos)),
+                None => self.capture_gdp_snapshot(src_id).map(|g| {
+                    let mpos = self.model.engine().slot_mtp_kv_pos(src_id).unwrap_or(0);
+                    (g, mpos)
+                }),
+            };
+            if let Ok((gdp, mpos)) = gdp_bytes {
+                if self
+                    .model
+                    .engine()
+                    .slot_clone_prefix(src_id, slot_id, mlen_u32)
+                    .and_then(|()| {
+                        self.model
+                            .engine()
+                            .restore_gdp(slot_id, &gdp, mlen_u32, mpos)
+                    })
+                    .is_ok()
                 {
                     start_pos = mlen;
                     report.cache_mode = M5CacheMode::HotFork;
                     report.cached_tokens = mlen;
                     report.prefix_reused_tokens = mlen;
                     report.hot_session_hit = true;
+                } else {
+                    let _ = self.model.engine().slot_reset(slot_id);
                 }
             }
         }
@@ -390,7 +391,7 @@ impl Mistral5SessionManager {
                 gpu_mem_bytes: 0,
             };
             let (hyd_c, hyd_tok, hyd_ms) =
-                self.try_hydrate_from_ssd(&mut tmp_slot, prompt_tokens, &chunks);
+                self.try_hydrate_from_ssd(&mut tmp_slot, prompt_tokens, &chunks, false);
             if hyd_tok > 0 {
                 start_pos = hyd_tok;
                 report.cache_mode = M5CacheMode::SsdPrefixRestore;
@@ -413,6 +414,7 @@ impl Mistral5SessionManager {
         else {
             return Ok(None);
         };
+        drop(guard);
         report.prefill_ms = pre_ms;
         report.recomputed_tokens = prompt_tokens.len().saturating_sub(report.cached_tokens);
         Ok(Some((batch_slot, first_tok, logits, report)))

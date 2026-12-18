@@ -98,6 +98,7 @@ M5StepOut m5_forward_core(
     const std::uint32_t* mm_pos,
     const std::uint16_t* mm_bf16,
     std::size_t mm_count,
+    std::size_t mm_bf16_len,
     bool copy_last_logits,
     bool copy_all_logits,
     bool save_spec_snapshots,
@@ -106,6 +107,9 @@ M5StepOut m5_forward_core(
   @autoreleasepool {
     auto* eng = lookup_m5_engine(handle);
     std::lock_guard<std::mutex> lk(eng->mu);
+    if (mm_bf16_len != mm_count * std::size_t(eng->dim)) {
+      throw std::runtime_error("oxil-metal m5: mm_embeds_bf16 count mismatch vs img_token_id count");
+    }
     const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());
     if (T == 0u || T > 512u) {
       throw std::runtime_error("oxil-metal m5: forward token chunk must be in 1..=512");
@@ -117,10 +121,19 @@ M5StepOut m5_forward_core(
     auto& slot = eng->active_slot();
     const std::uint32_t pos_start = slot.kv_pos;
     const std::uint32_t total_kv = pos_start + T;
-    eng->ensure_slot_kv_capacity(slot, total_kv + 4u, eng->mtp.enabled);
+    if (sync_mtp_prefill && eng->mtp.enabled && !save_spec_snapshots &&
+        pos_start > 0u && slot.mtp_kv_pos + 1u != pos_start) {
+      throw std::runtime_error("oxil-metal m5: sync_mtp_prefill requires mtp_kv_pos + 1 == pos_start");
+    }
+    const std::uint32_t mtp_end =
+        (sync_mtp_prefill && eng->mtp.enabled && !save_spec_snapshots && pos_start > 0u)
+            ? (slot.mtp_kv_pos + T)
+            : total_kv;
+    const std::uint32_t max_kv = std::max<std::uint32_t>(total_kv, mtp_end);
+    eng->ensure_slot_kv_capacity(slot, max_kv + 4u, eng->mtp.enabled);
 
     M5ScratchLayout L{};
-    m5_ensure_exact_scratch(*eng, T, total_kv, L);
+    m5_ensure_exact_scratch(*eng, T, max_kv, L);
 
     std::memcpy(eng->tok_id_buf.contents, tokens.data(), std::size_t(T) * sizeof(std::uint32_t));
     if (sync_mtp_prefill && eng->mtp.enabled && pos_start > 0u) {
@@ -187,8 +200,10 @@ M5StepOut m5_forward_core(
 
       for (std::uint32_t bi = st.block_begin; bi < st.block_end; ++bi) {
         const auto& b = eng->blocks[bi];
+        const bool hypic_active_here =
+            eng->hypic_recording && eng->active_slot_id == eng->hypic_slot_id;
         if (!prof && T <= 4u && !b.is_dsa && b.ffn_kind == 2u && !b.stream_experts_ondemand &&
-            b.expert_format != 2u && !eng->hypic_recording) {
+            b.expert_format != 2u && !hypic_active_here) {
           m5_encode_gdp_and_moe_concurrent(
               s, psos, *eng, b, slot.gdp_states[b.gdp_idx], L, T, save_spec_snapshots);
           m5_encode_wide_write_read_next(
@@ -456,7 +471,7 @@ M5StepOut m5_forward_core(
       }
       slot.last_spec_len = 0u;
       slot.mtp_step0_synced = false;
-      if (eng->hypic_recording) {
+      if (eng->hypic_recording && eng->active_slot_id == eng->hypic_slot_id) {
         eng->hypic_skip_remaining =
             (eng->hypic_skip_remaining > T) ? (eng->hypic_skip_remaining - T) : 0u;
       }
@@ -505,7 +520,7 @@ M5StepOut oxil_metal_m5_forward(
     bool sync_mtp_prefill,
     rust::Slice<float> out_logits) {
   return m5_forward_core(
-      handle, tokens, nullptr, nullptr, 0u, copy_last_logits, copy_all_logits,
+      handle, tokens, nullptr, nullptr, 0u, 0u, copy_last_logits, copy_all_logits,
       save_spec_snapshots, sync_mtp_prefill, out_logits);
 }
 
@@ -524,16 +539,10 @@ std::uint32_t oxil_metal_m5_forward_mm(
     }
   }
   const std::size_t m = mm_pos.size();
-  if (m > 0u) {
-    auto* eng = lookup_m5_engine(handle);
-    if (mm_embeds_bf16.size() != m * std::size_t(eng->dim)) {
-      throw std::runtime_error("oxil-metal m5: mm_embeds_bf16 count mismatch vs img_token_id count");
-    }
-  }
   M5StepOut out = m5_forward_core(
       handle, tokens, m > 0u ? mm_pos.data() : nullptr,
-      m > 0u ? mm_embeds_bf16.data() : nullptr, m, copy_last_logits, false,
-      false, sync_mtp_prefill, out_logits);
+      m > 0u ? mm_embeds_bf16.data() : nullptr, m, mm_embeds_bf16.size(),
+      copy_last_logits, false, false, sync_mtp_prefill, out_logits);
   return out.argmax_tokens.empty() ? 0u : out.argmax_tokens.back();
 }
 

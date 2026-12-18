@@ -57,8 +57,8 @@ struct M5BatchJob {
     event_tx: mpsc::UnboundedSender<M5StreamEvent>,
 }
 
-struct ActiveBatchStream {
-    slot: Mistral5BatchSlotGuard,
+struct ActiveBatchStream<S = Mistral5BatchSlotGuard> {
+    slot: S,
     job: M5BatchJob,
     next_input_token: u32,
     rng: SplitMix64,
@@ -78,22 +78,30 @@ pub struct Mistral5BatchWorker {
 
 impl Mistral5BatchWorker {
     /// Spawns the dedicated Mistral 5 continuous-batching worker thread.
-    pub fn spawn(sessions: Arc<Mistral5SessionManager>, max_batch_size: usize) -> Self {
+    pub fn spawn(
+        sessions: Arc<Mistral5SessionManager>,
+        max_batch_size: usize,
+    ) -> Result<Self, ModelError> {
         let cap = max_batch_size.clamp(1, M5_MAX_BATCH_STREAMS);
         let (tx, rx) = mpsc::unbounded_channel();
         let active = Arc::new(AtomicUsize::new(0));
         let queued = Arc::new(AtomicUsize::new(0));
         let active_bg = Arc::clone(&active);
         let queued_bg = Arc::clone(&queued);
-        let _ = thread::Builder::new()
+        thread::Builder::new()
             .name("oxil-m5-batch".to_owned())
-            .spawn(move || run_worker_loop(&sessions, rx, &active_bg, &queued_bg, cap));
-        Self {
+            .spawn(move || run_worker_loop(&sessions, rx, &active_bg, &queued_bg, cap))
+            .map_err(|e| {
+                ModelError::UnsupportedFormat(format!(
+                    "failed to spawn Mistral 5 batch worker: {e}"
+                ))
+            })?;
+        Ok(Self {
             tx,
             active,
             queued,
             max_batch_size: cap,
-        }
+        })
     }
 
     /// Returns live concurrency counters for `/health`.
@@ -123,8 +131,14 @@ impl Mistral5BatchWorker {
             cancel,
             event_tx,
         };
-        if self.tx.send(job).is_err() {
+        if let Err(send_err) = self.tx.send(job) {
             self.queued.fetch_sub(1, Ordering::AcqRel);
+            let _ = send_err
+                .0
+                .event_tx
+                .send(M5StreamEvent::Error(ModelError::UnsupportedFormat(
+                    "Mistral 5 batch worker stopped".into(),
+                )));
         }
         event_rx
     }
@@ -136,11 +150,80 @@ fn drain_queue(
     queued: &AtomicUsize,
 ) {
     while let Ok(job) = rx.try_recv() {
-        queued.fetch_sub(1, Ordering::AcqRel);
         if job.cancel.is_cancelled() || job.event_tx.is_closed() {
+            queued.fetch_sub(1, Ordering::AcqRel);
             continue;
         }
         pending.push_back(job);
+    }
+}
+
+fn prune_cancelled_active<S>(active: &mut Vec<ActiveBatchStream<S>>) {
+    let mut p_idx = 0usize;
+    while p_idx < active.len() {
+        if active[p_idx].job.cancel.is_cancelled() || active[p_idx].job.event_tx.is_closed() {
+            let mut finished = active.remove(p_idx);
+            finished.stats.decode_ms += finished.decode_start.elapsed().as_secs_f64() * 1000.0;
+            let _ = finished.job.event_tx.send(M5StreamEvent::Done {
+                stats: finished.stats,
+                prefill: finished.prefill,
+            });
+        } else {
+            p_idx += 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_batch_step_outputs<S>(
+    active: &mut Vec<ActiveBatchStream<S>>,
+    argmax_toks: &[u32],
+    logits_buf: &[f32],
+    any_sampled: bool,
+    vocab: usize,
+    eos: u32,
+    step_ms: f64,
+) {
+    let mut i = 0usize;
+    let mut row = 0usize;
+    while i < active.len() {
+        let argmax = argmax_toks.get(row).copied().unwrap_or(eos);
+        let logits_row = if any_sampled && active[i].job.sample.temperature > 0.0 {
+            logits_buf.get(row * vocab..(row + 1) * vocab)
+        } else {
+            None
+        };
+        row += 1;
+        let next_tok = Mistral5Model::sample_batch_row(
+            argmax,
+            logits_row,
+            active[i].job.sample,
+            &mut active[i].rng,
+        );
+        active[i].stats.verify_steps += 1;
+        active[i].stats.verify_ms += step_ms;
+        active[i].generated_count += 1;
+        active[i].stats.completion_tokens = active[i].generated_count;
+        let ok_send = active[i]
+            .job
+            .event_tx
+            .send(M5StreamEvent::Token(next_tok))
+            .is_ok();
+        let done = !ok_send
+            || next_tok == eos
+            || active[i].generated_count >= active[i].job.max_tokens
+            || active[i].job.cancel.is_cancelled();
+        if done {
+            let mut finished = active.remove(i);
+            finished.stats.decode_ms += finished.decode_start.elapsed().as_secs_f64() * 1000.0;
+            let _ = finished.job.event_tx.send(M5StreamEvent::Done {
+                stats: finished.stats,
+                prefill: finished.prefill,
+            });
+        } else {
+            active[i].next_input_token = next_tok;
+            i += 1;
+        }
     }
 }
 
@@ -163,8 +246,9 @@ fn run_worker_loop(
             let Some(first) = rx.blocking_recv() else {
                 break;
             };
-            queued_ctr.fetch_sub(1, Ordering::AcqRel);
-            if !first.cancel.is_cancelled() && !first.event_tx.is_closed() {
+            if first.cancel.is_cancelled() || first.event_tx.is_closed() {
+                queued_ctr.fetch_sub(1, Ordering::AcqRel);
+            } else {
                 pending.push_back(first);
             }
         }
@@ -176,6 +260,7 @@ fn run_worker_loop(
             let Some(job) = pending.pop_front() else {
                 continue;
             };
+            queued_ctr.fetch_sub(1, Ordering::AcqRel);
             active_ctr.store(1, Ordering::Release);
             let cancel_ref = &job.cancel;
             let tx_ref = &job.event_tx;
@@ -226,11 +311,15 @@ fn run_worker_loop(
             continue;
         }
 
+        // Prune cancelled active streams immediately BEFORE prefilling newly queued requests.
+        prune_cancelled_active(&mut active);
+
         // Admit waiting jobs into isolated batch slots up to `max_batch_size`.
         while active.len() < max_batch_size {
             let Some(job) = pending.pop_front() else {
                 break;
             };
+            queued_ctr.fetch_sub(1, Ordering::AcqRel);
             if job.cancel.is_cancelled() || job.event_tx.is_closed() {
                 continue;
             }
@@ -305,19 +394,7 @@ fn run_worker_loop(
         }
 
         // Prune cancelled / closed streams before GPU dispatch, sending real Done metrics.
-        let mut p_idx = 0usize;
-        while p_idx < active.len() {
-            if active[p_idx].job.cancel.is_cancelled() || active[p_idx].job.event_tx.is_closed() {
-                let mut finished = active.remove(p_idx);
-                finished.stats.decode_ms += finished.decode_start.elapsed().as_secs_f64() * 1000.0;
-                let _ = finished.job.event_tx.send(M5StreamEvent::Done {
-                    stats: finished.stats,
-                    prefill: finished.prefill,
-                });
-            } else {
-                p_idx += 1;
-            }
-        }
+        prune_cancelled_active(&mut active);
         active_ctr.store(active.len(), Ordering::Release);
         if active.is_empty() {
             continue;
@@ -333,48 +410,15 @@ fn run_worker_loop(
         let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
 
         match step_res {
-            Ok(argmax_toks) => {
-                let mut i = 0usize;
-                while i < active.len() {
-                    let argmax = argmax_toks.get(i).copied().unwrap_or(eos);
-                    let logits_row = if any_sampled && active[i].job.sample.temperature > 0.0 {
-                        logits_buf.get(i * vocab..(i + 1) * vocab)
-                    } else {
-                        None
-                    };
-                    let next_tok = Mistral5Model::sample_batch_row(
-                        argmax,
-                        logits_row,
-                        active[i].job.sample,
-                        &mut active[i].rng,
-                    );
-                    active[i].stats.verify_steps += 1;
-                    active[i].stats.verify_ms += step_ms;
-                    active[i].generated_count += 1;
-                    active[i].stats.completion_tokens = active[i].generated_count;
-                    let ok_send = active[i]
-                        .job
-                        .event_tx
-                        .send(M5StreamEvent::Token(next_tok))
-                        .is_ok();
-                    let done = !ok_send
-                        || next_tok == eos
-                        || active[i].generated_count >= active[i].job.max_tokens
-                        || active[i].job.cancel.is_cancelled();
-                    if done {
-                        let mut finished = active.remove(i);
-                        finished.stats.decode_ms +=
-                            finished.decode_start.elapsed().as_secs_f64() * 1000.0;
-                        let _ = finished.job.event_tx.send(M5StreamEvent::Done {
-                            stats: finished.stats,
-                            prefill: finished.prefill,
-                        });
-                    } else {
-                        active[i].next_input_token = next_tok;
-                        i += 1;
-                    }
-                }
-            }
+            Ok(argmax_toks) => apply_batch_step_outputs(
+                &mut active,
+                &argmax_toks,
+                &logits_buf,
+                any_sampled,
+                vocab,
+                eos,
+                step_ms,
+            ),
             Err(err) => {
                 let msg = err.to_string();
                 for st in active.drain(..) {
@@ -388,5 +432,80 @@ fn run_worker_loop(
             }
         }
         active_ctr.store(active.len(), Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_stream(
+        slot: u32,
+        sample: Mistral5SampleParams,
+        max_tokens: usize,
+    ) -> (
+        ActiveBatchStream<u32>,
+        mpsc::UnboundedReceiver<M5StreamEvent>,
+    ) {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let st = ActiveBatchStream {
+            slot,
+            job: M5BatchJob {
+                prepared: M5PreparedPrompt {
+                    prompt_ids: vec![1, 2],
+                    img_token_id: 10,
+                    mm_embeds_bf16: Vec::new(),
+                    media_spans: Vec::new(),
+                },
+                max_tokens,
+                sample,
+                cancel: CancellationToken::new(),
+                event_tx,
+            },
+            next_input_token: 10,
+            rng: SplitMix64::new(42),
+            generated_count: 0,
+            stats: Mistral5DecodeStats::default(),
+            prefill: M5PrefillReport::default(),
+            decode_start: Instant::now(),
+        };
+        (st, event_rx)
+    }
+
+    #[test]
+    fn batch_step_row_cursor_survives_early_eos_removal_without_shifting() {
+        let greedy = Mistral5SampleParams::default();
+        let sampled = Mistral5SampleParams {
+            temperature: 0.1,
+            top_k: 1,
+            ..Mistral5SampleParams::default()
+        };
+        let (s0, mut rx0) = mk_stream(1, greedy, 8);
+        let (s1, mut rx1) = mk_stream(2, greedy, 8);
+        let (s2, mut rx2) = mk_stream(3, sampled, 8);
+        let mut active = vec![s0, s1, s2];
+
+        // Row 0 emits EOS (2), Row 1 emits 41 (greedy), Row 2 has peak logit at token 3.
+        let argmax = [2u32, 41u32, 99u32];
+        let vocab = 4usize;
+        let logits = vec![
+            0.0, 0.0, 10.0, 0.0, // row 0 -> EOS
+            0.0, 10.0, 0.0, 0.0, // row 1 -> ignored (greedy uses argmax=41)
+            0.0, 0.0, 0.0, 20.0, // row 2 -> sampled top_k=1 must pick token 3!
+        ];
+        apply_batch_step_outputs(&mut active, &argmax, &logits, true, vocab, 2, 12.5);
+
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].slot, 2);
+        assert_eq!(active[0].next_input_token, 41);
+        assert_eq!(active[1].slot, 3);
+        assert_eq!(active[1].next_input_token, 3);
+
+        assert!(matches!(rx0.try_recv(), Ok(M5StreamEvent::Token(2))));
+        assert!(matches!(rx0.try_recv(), Ok(M5StreamEvent::Done { .. })));
+        assert!(matches!(rx1.try_recv(), Ok(M5StreamEvent::Token(41))));
+        assert!(rx1.try_recv().is_err());
+        assert!(matches!(rx2.try_recv(), Ok(M5StreamEvent::Token(3))));
+        assert!(rx2.try_recv().is_err());
     }
 }

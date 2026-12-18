@@ -56,25 +56,45 @@ void ensure_batch_buffers(Mistral5EngineImpl& eng, std::uint32_t B, bool need_lo
   id<MTLDevice> dev = OxilContext::instance().device();
   const std::size_t ptr_tbl_bytes =
       std::max<std::size_t>(1u, eng.num_gdp_layers) * kMaxBatchSlots * sizeof(std::uint64_t);
-  if (!eng.batch_gdp_conv_ptrs_buf || eng.batch_gdp_conv_ptrs_buf.length < ptr_tbl_bytes) {
-    eng.batch_gdp_conv_ptrs_buf =
+  if (!eng.batch_gdp_conv_ptrs_buf || eng.batch_gdp_conv_ptrs_buf.length < ptr_tbl_bytes ||
+      !eng.batch_gdp_ssm_ptrs_buf || eng.batch_gdp_ssm_ptrs_buf.length < ptr_tbl_bytes) {
+    id<MTLBuffer> conv_nb =
         [dev newBufferWithLength:ptr_tbl_bytes options:MTLResourceStorageModeShared];
-    eng.batch_gdp_ssm_ptrs_buf =
+    id<MTLBuffer> ssm_nb =
         [dev newBufferWithLength:ptr_tbl_bytes options:MTLResourceStorageModeShared];
-    if (!eng.batch_gdp_conv_ptrs_buf || !eng.batch_gdp_ssm_ptrs_buf) {
+    if (!conv_nb || !ssm_nb) {
       throw std::runtime_error("oxil-metal m5: batch GDP ptr table alloc failed");
     }
+    eng.batch_gdp_conv_ptrs_buf = conv_nb;
+    eng.batch_gdp_ssm_ptrs_buf = ssm_nb;
 #if OXIL_HAS_METAL32_SDK
     eng.engine_res_dirty = true;
 #endif
   }
-  const std::size_t need_av = std::size_t(B) * 256u * sizeof(float);
-  if (!eng.argmax_v_buf || eng.argmax_v_buf.length < need_av) {
-    eng.argmax_v_buf = [dev newBufferWithLength:need_av options:MTLResourceStorageModeShared];
-    eng.argmax_i_buf = [dev newBufferWithLength:need_av options:MTLResourceStorageModeShared];
-    eng.argmax_out_buf =
-        [dev newBufferWithLength:std::size_t(B) * sizeof(std::uint32_t)
-                         options:MTLResourceStorageModeShared];
+  const std::size_t argmax_blocks =
+      std::max<std::size_t>(256u, (std::size_t(eng.vocab_size) + 1023u) / 1024u);
+  const std::size_t need_av = std::size_t(B) * argmax_blocks * sizeof(float);
+  const std::size_t need_ai = std::size_t(B) * argmax_blocks * sizeof(std::uint32_t);
+  if (!eng.argmax_v_buf || eng.argmax_v_buf.length < need_av ||
+      !eng.argmax_i_buf || eng.argmax_i_buf.length < need_ai) {
+    id<MTLBuffer> av_nb = [dev newBufferWithLength:need_av options:MTLResourceStorageModeShared];
+    id<MTLBuffer> ai_nb = [dev newBufferWithLength:need_ai options:MTLResourceStorageModeShared];
+    if (!av_nb || !ai_nb) {
+      throw std::runtime_error("oxil-metal m5: batch argmax scratch alloc failed");
+    }
+    eng.argmax_v_buf = av_nb;
+    eng.argmax_i_buf = ai_nb;
+#if OXIL_HAS_METAL32_SDK
+    eng.engine_res_dirty = true;
+#endif
+  }
+  const std::size_t need_ao = std::size_t(B) * sizeof(std::uint32_t);
+  if (!eng.argmax_out_buf || eng.argmax_out_buf.length < need_ao) {
+    id<MTLBuffer> ao_nb = [dev newBufferWithLength:need_ao options:MTLResourceStorageModeShared];
+    if (!ao_nb) {
+      throw std::runtime_error("oxil-metal m5: batch argmax_out alloc failed");
+    }
+    eng.argmax_out_buf = ao_nb;
 #if OXIL_HAS_METAL32_SDK
     eng.engine_res_dirty = true;
 #endif
@@ -82,10 +102,11 @@ void ensure_batch_buffers(Mistral5EngineImpl& eng, std::uint32_t B, bool need_lo
   if (need_logits_buf || B >= 5u) {
     const std::size_t need_lg = std::size_t(B) * eng.vocab_size * sizeof(float);
     if (!eng.logits_buf || eng.logits_buf.length < need_lg) {
-      eng.logits_buf = [dev newBufferWithLength:need_lg options:MTLResourceStorageModeShared];
-      if (!eng.logits_buf) {
+      id<MTLBuffer> lg_nb = [dev newBufferWithLength:need_lg options:MTLResourceStorageModeShared];
+      if (!lg_nb) {
         throw std::runtime_error("oxil-metal m5: batch logits_buf alloc failed");
       }
+      eng.logits_buf = lg_nb;
 #if OXIL_HAS_METAL32_SDK
       eng.engine_res_dirty = true;
 #endif

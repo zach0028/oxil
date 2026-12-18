@@ -158,6 +158,13 @@ const fn align_up(v: u64) -> u64 {
     (v + M5S1_ALIGN - 1) & !(M5S1_ALIGN - 1)
 }
 
+const fn checked_align_up(v: u64) -> Option<u64> {
+    match v.checked_add(M5S1_ALIGN - 1) {
+        Some(x) => Some(x & !(M5S1_ALIGN - 1)),
+        None => None,
+    }
+}
+
 fn page_id_from_hash(hash: &[u8; 32]) -> PageId {
     let mut lo = [0u8; 8];
     lo.copy_from_slice(&hash[..8]);
@@ -329,9 +336,21 @@ pub fn read_m5s1_header(path: &Path) -> Result<M5ChunkMeta, KvError> {
     parse_m5s1_header(&hdr)
 }
 
-fn read_exact_at(f: &mut File, offset: u64, len: u64, page: PageId) -> Result<Vec<u8>, KvError> {
+fn read_exact_at(
+    f: &mut File,
+    offset: u64,
+    len: u64,
+    file_len: u64,
+    page: PageId,
+) -> Result<Vec<u8>, KvError> {
     if len == 0 {
         return Ok(Vec::new());
+    }
+    if offset.checked_add(len).is_none_or(|end| end > file_len) {
+        return Err(KvError::CorruptedPage {
+            page,
+            reason: "M5S1 section exceeds file length".into(),
+        });
     }
     let cap = usize::try_from(len).map_err(|_| KvError::CorruptedPage {
         page,
@@ -354,6 +373,7 @@ pub fn read_m5s1_file(
     mask: M5SectionMask,
 ) -> Result<M5ChunkRecord, KvError> {
     let mut f = File::open(path).map_err(|e| KvError::Io(e.to_string()))?;
+    let file_len = f.metadata().map_err(|e| KvError::Io(e.to_string()))?.len();
     let mut hdr = [0u8; M5S1_HEADER_BYTES];
     f.read_exact(&mut hdr)
         .map_err(|e| KvError::Io(format!("{}: {e}", path.display())))?;
@@ -366,26 +386,39 @@ pub fn read_m5s1_file(
         });
     }
 
+    let overflow = || KvError::CorruptedPage {
+        page,
+        reason: "M5S1 section offset overflow".into(),
+    };
     let kv_off = M5S1_ALIGN;
     let idx_off = if meta.kv_len > 0 {
-        align_up(kv_off + meta.kv_len)
+        kv_off
+            .checked_add(meta.kv_len)
+            .and_then(checked_align_up)
+            .ok_or_else(overflow)?
     } else {
         kv_off
     };
     let gdp_off = if meta.idx_len > 0 {
-        align_up(idx_off + meta.idx_len)
+        idx_off
+            .checked_add(meta.idx_len)
+            .and_then(checked_align_up)
+            .ok_or_else(overflow)?
     } else {
         idx_off
     };
     let hypic_off = if meta.gdp_len > 0 {
-        align_up(gdp_off + meta.gdp_len)
+        gdp_off
+            .checked_add(meta.gdp_len)
+            .and_then(checked_align_up)
+            .ok_or_else(overflow)?
     } else {
         gdp_off
     };
 
     let (kv_bytes, idx_bytes) = if mask.kv_idx {
-        let kv = read_exact_at(&mut f, kv_off, meta.kv_len, page)?;
-        let idx = read_exact_at(&mut f, idx_off, meta.idx_len, page)?;
+        let kv = read_exact_at(&mut f, kv_off, meta.kv_len, file_len, page)?;
+        let idx = read_exact_at(&mut f, idx_off, meta.idx_len, file_len, page)?;
         if compute_kv_idx_hash(&kv, &idx) != meta.kv_idx_blake3 {
             return Err(KvError::CorruptedPage {
                 page,
@@ -398,7 +431,7 @@ pub fn read_m5s1_file(
     };
 
     let gdp_bytes = if mask.gdp && meta.gdp_len > 0 {
-        let gdp = read_exact_at(&mut f, gdp_off, meta.gdp_len, page)?;
+        let gdp = read_exact_at(&mut f, gdp_off, meta.gdp_len, file_len, page)?;
         if *blake3::hash(&gdp).as_bytes() != meta.gdp_blake3 {
             return Err(KvError::CorruptedPage {
                 page,
@@ -411,7 +444,7 @@ pub fn read_m5s1_file(
     };
 
     let hypic_bytes = if mask.hypic && meta.hypic_len > 0 {
-        let hypic = read_exact_at(&mut f, hypic_off, meta.hypic_len, page)?;
+        let hypic = read_exact_at(&mut f, hypic_off, meta.hypic_len, file_len, page)?;
         if *blake3::hash(&hypic).as_bytes() != meta.hypic_blake3 {
             return Err(KvError::CorruptedPage {
                 page,

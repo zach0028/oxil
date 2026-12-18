@@ -20,8 +20,23 @@ use crate::mistral5::chunking::{MIN_M5_CHUNK_TOKENS, compute_content_hash};
 pub const HYPIC_M5_SEAM_TOKENS: usize = 64;
 /// Rolling anchor window length in tokens for variable-length mid-context lookup.
 pub const HYPIC_M5_ANCHOR_LEN: usize = 32;
-/// Four evenly spaced GDP layers probed for `DeltaS` recurrent-state drift.
+/// Four evenly spaced GDP layers probed for `DeltaS` recurrent-state drift on 32-layer models.
 pub const HYPIC_M5_GDP_PROBE_LAYERS: [u32; 4] = [0, 10, 20, 31];
+
+/// Computes evenly spaced GDP probe layer indices (`[0, 10, 20, 31]` for 32 GDP layers).
+#[must_use]
+pub fn gdp_probe_layers(num_gdp_layers: u32) -> Vec<u32> {
+    if num_gdp_layers == 32 {
+        return HYPIC_M5_GDP_PROBE_LAYERS.to_vec();
+    }
+    if num_gdp_layers == 0 {
+        return Vec::new();
+    }
+    let last = num_gdp_layers - 1;
+    let mut layers = vec![0, last / 3, (last * 2) / 3, last];
+    layers.dedup();
+    layers
+}
 
 const ROLL_P: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -144,10 +159,11 @@ pub fn plan_hypic_m5_stitches(
     if !ssd.has_any_hypic_anchors() {
         return Vec::new();
     }
-    if prompt.len().saturating_sub(start_pos) <= MIN_M5_CHUNK_TOKENS {
+    let scan_start = start_pos.max(1);
+    if prompt.len().saturating_sub(scan_start) <= MIN_M5_CHUNK_TOKENS {
         return Vec::new();
     }
-    let Some(mut roller) = RollingAnchor32::new(prompt, start_pos) else {
+    let Some(mut roller) = RollingAnchor32::new(prompt, scan_start) else {
         return Vec::new();
     };
     let mut spans = Vec::new();
@@ -198,6 +214,10 @@ pub fn plan_hypic_m5_stitches(
 #[must_use]
 pub fn extract_m5h1_seam_probes(blob: &[u8]) -> Option<&[u8]> {
     if blob.len() < 32 || &blob[0..4] != b"M5H1" {
+        return None;
+    }
+    let seam_skip = u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]) as usize;
+    if seam_skip != HYPIC_M5_SEAM_TOKENS {
         return None;
     }
     let probe_len = u32::from_le_bytes([blob[16], blob[17], blob[18], blob[19]]) as usize;
@@ -327,6 +347,9 @@ pub fn compute_seam_kv_drift(
             }
         }
         let rel = (diff2 / ref2.max(1e-12)).sqrt() as f32;
+        if !rel.is_finite() {
+            return (f32::NAN, f32::NAN, f32::NAN);
+        }
         if l == 0 {
             early = rel;
         }
@@ -452,15 +475,17 @@ pub fn slice_cached_tail_kv_idx(
     Some((out_kv, out_idx))
 }
 
-/// Captures the 4 GDP probe layers' `ssm_state` (`[4, 24, 64, 128]` BF16 = `1.50 MiB`) as little-endian bytes.
+/// Captures the GDP probe layers' `ssm_state` (`[P, 24, 64, 128]` BF16) as little-endian bytes.
 pub fn capture_gdp_probe_bytes(
     eng: &Mistral5MetalEngine,
     slot_id: u32,
+    num_gdp_layers: u32,
     gdp_heads: usize,
 ) -> Result<Vec<u8>, ModelError> {
-    let n_elems = HYPIC_M5_GDP_PROBE_LAYERS.len() * gdp_heads * 64 * 128;
+    let probe_layers = gdp_probe_layers(num_gdp_layers);
+    let n_elems = probe_layers.len() * gdp_heads * 64 * 128;
     let mut bf16 = vec![0u16; n_elems];
-    eng.snapshot_gdp_probes(slot_id, &HYPIC_M5_GDP_PROBE_LAYERS, &mut bf16)
+    eng.snapshot_gdp_probes(slot_id, &probe_layers, &mut bf16)
         .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
     let mut out = Vec::with_capacity(n_elems * 2);
     for v in bf16 {
@@ -519,14 +544,21 @@ pub fn execute_hypic_m5_span(
     .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
     slot_tokens.extend_from_slice(&prompt_tokens[dst_start..seam_end]);
 
-    // 2. Load cached chunk record (`kv + idx + M5H1 hypic_bytes`).
-    let Ok(Some(cached_rec)) = ssd.load_by_prefix(&span.meta.prefix_hash, M5SectionMask::ALL)
+    // 2. Load cached chunk record (`kv + idx + M5H1 hypic_bytes`, skipping 27.1 MiB GDP).
+    let Ok(Some(cached_rec)) =
+        ssd.load_by_prefix(&span.meta.prefix_hash, M5SectionMask::KV_AND_HYPIC)
     else {
         return Ok(HypicSpanOutcome::FallbackToExact {
             obs: DriftObservation::default(),
             drift_triggered: false,
         });
     };
+    if sync_mtp && !cached_rec.meta.has_mtp() {
+        return Ok(HypicSpanOutcome::FallbackToExact {
+            obs: DriftObservation::default(),
+            drift_triggered: false,
+        });
+    }
     let Some(cached_probes) = extract_m5h1_seam_probes(&cached_rec.hypic_bytes) else {
         return Ok(HypicSpanOutcome::FallbackToExact {
             obs: DriftObservation::default(),
@@ -577,11 +609,13 @@ pub fn execute_hypic_m5_span(
         HYPIC_M5_SEAM_TOKENS,
     );
 
-    let n_probes = HYPIC_M5_GDP_PROBE_LAYERS.len();
+    let probe_layers = gdp_probe_layers(layout.num_gdp_layers);
+    let n_probes = probe_layers.len();
     let mut live_probes = vec![0u16; n_probes * gdp_heads * 64 * 128];
-    if eng
-        .snapshot_gdp_probes(slot_id, &HYPIC_M5_GDP_PROBE_LAYERS, &mut live_probes)
-        .is_err()
+    if n_probes == 0
+        || eng
+            .snapshot_gdp_probes(slot_id, &probe_layers, &mut live_probes)
+            .is_err()
     {
         return Ok(HypicSpanOutcome::FallbackToExact {
             obs: DriftObservation::default(),
@@ -640,17 +674,25 @@ pub fn execute_hypic_m5_span(
         eng.slot_mtp_kv_pos(slot_id).unwrap_or(0)
     };
 
-    eng.slice_kv_load(
-        slot_id,
-        seam_end_u32,
-        tail_u32,
-        load_mtp,
-        &tail_kv,
-        &tail_idx,
-    )
-    .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
-    eng.hypic_compose_chunk(slot_id, &cached_rec.hypic_bytes, span_end_u32, new_mtp_pos)
-        .map_err(|e| ModelError::UnsupportedFormat(e.to_string()))?;
+    if eng
+        .slice_kv_load(
+            slot_id,
+            seam_end_u32,
+            tail_u32,
+            load_mtp,
+            &tail_kv,
+            &tail_idx,
+        )
+        .is_err()
+        || eng
+            .hypic_compose_chunk(slot_id, &cached_rec.hypic_bytes, span_end_u32, new_mtp_pos)
+            .is_err()
+    {
+        return Ok(HypicSpanOutcome::FallbackToExact {
+            obs,
+            drift_triggered: false,
+        });
+    }
     slot_tokens.extend_from_slice(&prompt_tokens[seam_end..span_end]);
 
     Ok(HypicSpanOutcome::Stitched {

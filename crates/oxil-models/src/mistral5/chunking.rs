@@ -41,14 +41,15 @@ pub fn compute_m5_model_fingerprint(
     config: &Mistral5Config,
     kv_mode: Mistral5KvMode,
     enable_mtp: bool,
+    quantize_trunk_fp8: bool,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"oxil.m5.model_fp.v1");
+    h.update(b"oxil.m5.model_fp.v2");
     h.update(&[match kv_mode {
         Mistral5KvMode::Fp8 => 0u8,
         Mistral5KvMode::Tq4 => 1u8,
     }]);
-    h.update(&[u8::from(enable_mtp)]);
+    h.update(&[u8::from(enable_mtp), u8::from(quantize_trunk_fp8)]);
     h.update(&u64::try_from(config.dim).unwrap_or(0).to_le_bytes());
     h.update(&u64::try_from(config.n_sublayers).unwrap_or(0).to_le_bytes());
     h.update(&u64::try_from(config.vocab_size).unwrap_or(0).to_le_bytes());
@@ -137,9 +138,10 @@ pub fn split_m5_prompt_chunks(tokens: &[u32], chunk_tokens: usize) -> Vec<M5Prom
     let mut prev_prefix = [0u8; 32];
 
     while pos < tokens.len() {
-        let next_end = if stride > EARLY_GRID_BOUNDARY && pos == 0 {
+        let use_early_split = stride >= EARLY_GRID_BOUNDARY + MIN_M5_CHUNK_TOKENS;
+        let next_end = if use_early_split && pos == 0 {
             EARLY_GRID_BOUNDARY
-        } else if stride > EARLY_GRID_BOUNDARY && pos == EARLY_GRID_BOUNDARY {
+        } else if use_early_split && pos == EARLY_GRID_BOUNDARY {
             stride
         } else {
             pos + stride
@@ -204,5 +206,10 @@ mod tests {
             assert_eq!(c.start, i * 512);
             assert_eq!(c.len, 512);
         }
+        // Stride in 1025..1535 must NEVER produce a sub-512 bridge chunk!
+        let mid = split_m5_prompt_chunks(&toks, 1200);
+        assert_eq!(mid.len(), 2);
+        assert_eq!((mid[0].start, mid[0].len), (0, 1200));
+        assert_eq!((mid[1].start, mid[1].len), (1200, 1200));
     }
 }
