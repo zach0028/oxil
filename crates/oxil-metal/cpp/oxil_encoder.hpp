@@ -41,6 +41,21 @@ class OxilCommandStream {
   // Appends stream-owned uniform ring buffers to `out` for cached residency set tracking.
   void collect_internal_buffers(std::vector<id<MTLBuffer>>& out) const;
 #endif
+  // Declares indirect `gpuAddress` resources on Metal 3 when MTLResidencySet is unavailable.
+  void use_resource(id<MTLResource> res, MTLResourceUsage usage) {
+    if (!use_m4_ && enc_m3_ && res) [enc_m3_ useResource:res usage:usage];
+  }
+  void use_resources(const std::vector<id<MTLBuffer>>& bufs, MTLResourceUsage usage) {
+    if (use_m4_ || !enc_m3_ || bufs.empty()) return;
+    std::vector<__unsafe_unretained id<MTLResource>> raw;
+    raw.reserve(bufs.size());
+    for (id<MTLBuffer> b : bufs) {
+      if (b) raw.push_back(b);
+    }
+    if (!raw.empty()) {
+      [enc_m3_ useResources:raw.data() count:static_cast<NSUInteger>(raw.size()) usage:usage];
+    }
+  }
 
   void set_pipeline(id<MTLComputePipelineState> pso);
   void set_buffer(const BufRef& ref, std::uint32_t index);

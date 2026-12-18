@@ -481,6 +481,7 @@ bool oxil_metal_m5_selftest() {
         !psos.moe_w1_mxfp4_dedup || !psos.moe_w2_mxfp4_dedup ||
         !psos.moe_bucket_slots || !psos.moe_w1_mxfp4_grp || !psos.moe_w2_mxfp4_grp ||
         !psos.moe_w1_q3_grp || !psos.moe_w2_q3_grp || !psos.moe_w2_reduce) {
+      std::fprintf(stderr, "oxil-metal m5 selftest: missing PSO in mistral5_psos()\n");
       return false;
     }
 
@@ -538,6 +539,13 @@ bool oxil_metal_m5_selftest() {
         }
       }
     }
+    if (!rset) {
+      stream.use_resource(w1_buf, MTLResourceUsageRead);
+      stream.use_resource(s1_buf, MTLResourceUsageRead);
+    }
+#else
+    stream.use_resource(w1_buf, MTLResourceUsageRead);
+    stream.use_resource(s1_buf, MTLResourceUsageRead);
 #endif
     struct M5MoeParamsHostLocal {
       std::uint32_t T, top_k, latent_dim, inter_dim;
@@ -571,7 +579,18 @@ bool oxil_metal_m5_selftest() {
     const float c = bf2f(f2bf(16.0f * std::tanh(static_cast<float>(dot) / 16.0f)));
     const float expected = (c > 0.0f) ? (c * c) : 0.0f;
     const float got = bf2f(static_cast<const std::uint16_t*>(out_buf.contents)[0]);
-    return std::fabs(got - expected) <= std::max(1.0f, expected * 0.01f);
+    const bool ok = std::fabs(got - expected) <= std::max(1.0f, expected * 0.01f);
+    if (!ok) {
+      std::fprintf(
+          stderr,
+          "oxil-metal m5 selftest mismatch: dev=%s m4=%d rset_cap=%d got=%f expected=%f\n",
+          ctx.caps().device_name.c_str(),
+          int(stream.using_metal4()),
+          int(ctx.caps().has_residency_set),
+          got,
+          expected);
+    }
+    return ok;
   }
 }
 

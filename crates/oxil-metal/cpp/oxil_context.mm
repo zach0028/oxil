@@ -222,6 +222,16 @@ void OxilContext::init_binary_archive() {
 void OxilContext::init_residency() {
 #if OXIL_HAS_METAL32_SDK
   if (@available(macOS 15.0, *)) {
+    // Probe whether this device actually supports MTLResidencySet (paravirtualized macOS VMs
+    // expose the OS 15+ selector but return nil from newResidencySetWithDescriptor).
+    MTLResidencySetDescriptor* probe_desc = [[MTLResidencySetDescriptor alloc] init];
+    probe_desc.initialCapacity = 4;
+    NSError* probe_err = nil;
+    id<MTLResidencySet> probe_set = [device_ newResidencySetWithDescriptor:probe_desc error:&probe_err];
+    if (!probe_set) {
+      caps_.has_residency_set = false;
+      return;
+    }
     // Hard-cap weight residency shards at 16 (well below Metal's 32-set-per-queue limit,
     // leaving 16+ slots free for OxilBatchResidency's <= 10 per-CB sets on all Macs up to 512 GB).
     constexpr std::uint64_t kMaxWeightShards = 16ULL;

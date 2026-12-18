@@ -658,9 +658,22 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
     std::size_t stage_idx,
     const std::uint32_t* slot_ids,
     std::size_t n_slots) {
+  auto attach_m3_indirect = [&]() {
+    if (stage_idx < stages.size()) s.use_resources(stages[stage_idx].weight_bufs, MTLResourceUsageRead);
+    else if (stage_idx == stages.size()) s.use_resources(mtp_weight_bufs, MTLResourceUsageRead);
+    if (staged_experts_buf) s.use_resource(staged_experts_buf, MTLResourceUsageRead);
+    for (std::size_t k = 0u; k < n_slots; ++k) {
+      auto it = slots.find(slot_ids[k]);
+      if (it == slots.end() || !it->second) continue;
+      for (const auto& g : it->second->gdp_states) {
+        s.use_resource(g.conv_state, MTLResourceUsageRead | MTLResourceUsageWrite);
+        s.use_resource(g.ssm_state, MTLResourceUsageRead | MTLResourceUsageWrite);
+      }
+    }
+  };
 #if OXIL_HAS_METAL32_SDK
   if (@available(macOS 15.0, *)) {
-    if (!OxilContext::instance().caps().has_residency_set) return;
+    if (!OxilContext::instance().caps().has_residency_set) { attach_m3_indirect(); return; }
     id<MTLDevice> dev = OxilContext::instance().device();
     // Tier 1: immutable model weights (committed ONCE at boot!)
     if (weights_res_dirty) {
@@ -760,10 +773,10 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
       sets[n_sets++] = slot_bucket_res_set[b];
     }
     if (n_sets > 0u) s.use_residency_sets(sets, n_sets);
+    return;
   }
-#else
-  (void)s; (void)stage_idx; (void)slot_ids; (void)n_slots;
 #endif
+  attach_m3_indirect();
 }
 
 void Mistral5EngineImpl::sync_residency_and_attach_stage(OxilCommandStream& s, std::size_t stage_idx) {

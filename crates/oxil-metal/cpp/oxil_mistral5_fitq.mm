@@ -403,6 +403,13 @@ void oxil_metal_m5_verify_fitq_moe(
         }
       }
     }
+    if (!rset) {
+      s.use_resources({w1w_buf, w1r_buf, w1i_buf, w1o_buf, w2w_buf, w2r_buf, w2i_buf, w2o_buf},
+                      MTLResourceUsageRead);
+    }
+#else
+    s.use_resources({w1w_buf, w1r_buf, w1i_buf, w1o_buf, w2w_buf, w2r_buf, w2i_buf, w2o_buf},
+                    MTLResourceUsageRead);
 #endif
     const M5MoeDedupParamsHost dp{
         t, top_k, latent_dim, inter_dim, clamp_scale, 1.0f / clamp_scale, num_experts, split_k};
