@@ -35,23 +35,30 @@ Mistral5EngineImpl::~Mistral5EngineImpl() {
     stream.reset();
 #if OXIL_HAS_METAL32_SDK
     if (@available(macOS 15.0, *)) {
-      for (auto& st : stages) {
+      for (std::size_t i = 0u; i < stages.size(); ++i) {
+        auto& st = stages[i];
         if (st.res_set) {
+          if (i == 0u && stage0_res_requested) [st.res_set endResidency];
           [st.res_set removeAllAllocations];
           [st.res_set commit];
           st.res_set = nil;
         }
       }
+      stage0_res_requested = false;
       if (mtp_res_set) {
+        if (mtp_res_requested) [mtp_res_set endResidency];
         [mtp_res_set removeAllAllocations];
         [mtp_res_set commit];
         mtp_res_set = nil;
       }
+      mtp_res_requested = false;
       if (scratch_res_set) {
+        if (scratch_res_requested) [scratch_res_set endResidency];
         [scratch_res_set removeAllAllocations];
         [scratch_res_set commit];
         scratch_res_set = nil;
       }
+      scratch_res_requested = false;
       for (std::size_t b = 0u; b < kSlotResBuckets; ++b) {
         if (slot_bucket_res_set[b]) {
           [slot_bucket_res_set[b] removeAllAllocations];

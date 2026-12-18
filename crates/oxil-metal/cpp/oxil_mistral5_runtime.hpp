@@ -319,7 +319,10 @@ struct Mistral5EngineImpl {
   id<MTLResidencySet> scratch_res_set API_AVAILABLE(macos(15.0)) = nil;
   id<MTLResidencySet> slot_bucket_res_set[kSlotResBuckets] API_AVAILABLE(macos(15.0)) = {};
   bool weights_res_dirty = true;
+  bool stage0_res_requested = false;
+  bool mtp_res_requested = false;
   bool engine_res_dirty = true;
+  bool scratch_res_requested = false;
   bool slot_bucket_dirty[kSlotResBuckets] = {true, true, true, true, true, true, true, true};
 #endif
 

@@ -690,6 +690,23 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
         }
         populate_weights_residency(mtp_weight_bufs, mtp_res_set);
       }
+      // Keep single-stage weights + MTP resident across CB transitions (prevents IOGPU from
+      // unwiring stages[0] when mtp_res_set runs solo during sync_mtp_prefill / draft / commit).
+      if (stages.size() == 1u) {
+        const std::uint64_t ws_lim = OxilContext::instance().caps().recommended_working_set_bytes;
+        const std::uint64_t st0_sz =
+            stages[0].res_set ? static_cast<std::uint64_t>(stages[0].res_set.allocatedSize) : 0ULL;
+        const std::uint64_t mtp_sz =
+            mtp_res_set ? static_cast<std::uint64_t>(mtp_res_set.allocatedSize) : 0ULL;
+        if (stages[0].res_set && !stage0_res_requested && st0_sz <= ws_lim) {
+          [stages[0].res_set requestResidency];
+          stage0_res_requested = true;
+        }
+        if (mtp_res_set && !mtp_res_requested && (st0_sz + mtp_sz) <= ws_lim) {
+          [mtp_res_set requestResidency];
+          mtp_res_requested = true;
+        }
+      }
       weights_res_dirty = false;
     }
     // Tier 2: shared engine scratch / logits / argmax / uniform ring
@@ -705,6 +722,10 @@ void Mistral5EngineImpl::sync_residency_and_attach_stage_slots(
         }
       }
       populate_scratch_residency(*this, s, scratch_res_set);
+      if (!scratch_res_requested) {
+        [scratch_res_set requestResidency];
+        scratch_res_requested = true;
+      }
       engine_res_dirty = false;
     }
     // Tier 3: <= 8 slot residency buckets (max 10 sets total per CB even at B=32!)
