@@ -82,15 +82,44 @@ impl MemoryGuard {
         self.config.retry_after_secs
     }
 
-    /// Evaluates pressure using `max(gpu_active, phys_footprint)` and macOS kernel VM pressure
-    /// (`kern.memorystatus_vm_pressure_level`: `2` = warn -> `Soft`, `4` = critical -> `Hard`).
+    /// Evaluates pressure using `max(gpu_active, phys_footprint)`, macOS kernel VM pressure
+    /// (`kern.memorystatus_vm_pressure_level`: `2` = warn -> `Soft`, `4` = critical -> `Hard`), and
+    /// live system-wide free RAM headroom (so peer VMs and apps count before macOS swaps).
     #[must_use]
     pub fn evaluate(
         &self,
         gpu_active: ByteBudget,
         phys_footprint: ByteBudget,
     ) -> MemoryPressureLevel {
-        self.evaluate_with_kernel_pressure(gpu_active, phys_footprint, macos_vm_pressure_level())
+        self.evaluate_with_headroom(
+            gpu_active,
+            phys_footprint,
+            macos_vm_pressure_level(),
+            live_headroom_bytes(),
+        )
+    }
+
+    /// [`Self::evaluate_with_kernel_pressure`] escalated by [`headroom_pressure`], regardless of
+    /// how small OXIL's own footprint ratio is.
+    #[must_use]
+    pub fn evaluate_with_headroom(
+        &self,
+        gpu_active: ByteBudget,
+        phys_footprint: ByteBudget,
+        kernel_pressure: u32,
+        free_headroom_bytes: u64,
+    ) -> MemoryPressureLevel {
+        let own = self.evaluate_with_kernel_pressure(gpu_active, phys_footprint, kernel_pressure);
+        if self.config.ceiling.as_bytes() == 0 {
+            return own;
+        }
+        match (headroom_pressure(free_headroom_bytes), own) {
+            (MemoryPressureLevel::Hard, _) | (_, MemoryPressureLevel::Hard) => {
+                MemoryPressureLevel::Hard
+            }
+            (MemoryPressureLevel::Soft, _) => MemoryPressureLevel::Soft,
+            (MemoryPressureLevel::Ok, own) => own,
+        }
     }
 
     /// Pure threshold + kernel-pressure evaluator (`kernel_pressure`: `1`=normal, `2`=warn, `4`=critical).
@@ -158,6 +187,40 @@ impl MemoryGuard {
             }),
         }
     }
+}
+
+/// Live free RAM below this is `Soft` pressure.
+pub(crate) const HEADROOM_SOFT_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+/// Live free RAM below this is `Hard` pressure.
+pub(crate) const HEADROOM_HARD_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
+/// Classifies system-wide free RAM headroom (`0` = unavailable -> `Ok`).
+#[must_use]
+pub(crate) const fn headroom_pressure(free_bytes: u64) -> MemoryPressureLevel {
+    if free_bytes == 0 || free_bytes >= HEADROOM_SOFT_BYTES {
+        MemoryPressureLevel::Ok
+    } else if free_bytes >= HEADROOM_HARD_BYTES {
+        MemoryPressureLevel::Soft
+    } else {
+        MemoryPressureLevel::Hard
+    }
+}
+
+/// Live `host_statistics64` headroom (free RAM after wired, compressed, and anonymous pages).
+#[cfg(not(test))]
+pub(crate) fn live_headroom_bytes() -> u64 {
+    oxil_backend::oxil_metal::free_ram_headroom_bytes()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Simulated headroom for this test thread, so results never depend on the host's load.
+    pub(crate) static TEST_HEADROOM_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn live_headroom_bytes() -> u64 {
+    TEST_HEADROOM_BYTES.get()
 }
 
 /// Reads the current process `phys_footprint` ledger from the Darwin kernel.
@@ -444,6 +507,29 @@ mod tests {
         assert_eq!(default_hot_checkpoints(48 * GIB), 4);
         assert_eq!(default_hot_checkpoints(64 * GIB), 4);
         assert_eq!(default_hot_checkpoints(0), 4);
+    }
+
+    #[test]
+    fn low_live_headroom_escalates_even_when_footprint_is_small() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let guard = MemoryGuard::new(MemoryGuardConfig::with_ceiling(ByteBudget(54 * GIB)));
+        let used = ByteBudget(20 * GIB); // ratio 0.37
+        for (free, want) in [
+            (8 * GIB, MemoryPressureLevel::Ok),
+            (6 * GIB - 1, MemoryPressureLevel::Soft),
+            (3 * GIB - 1, MemoryPressureLevel::Hard),
+            (0, MemoryPressureLevel::Ok),
+        ] {
+            TEST_HEADROOM_BYTES.set(free);
+            assert_eq!(guard.evaluate(used, used), want, "free={free}");
+        }
+        TEST_HEADROOM_BYTES.set(0);
+        // Disabled ceiling stays disabled.
+        let off = MemoryGuard::new(MemoryGuardConfig::with_ceiling(ByteBudget(0)));
+        assert_eq!(
+            off.evaluate_with_headroom(used, used, 1, GIB),
+            MemoryPressureLevel::Ok
+        );
     }
 
     #[test]

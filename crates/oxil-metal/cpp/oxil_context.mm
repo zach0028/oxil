@@ -183,6 +183,8 @@ OxilContext::OxilContext() {
 
     caps_.has_metal32_bfloat = (caps_.apple_family >= 9 && caps_.os_major >= 15);
     init_binary_archive();
+    // `instance()` is intentionally leaked, so it is still alive when exit handlers run.
+    std::atexit([] { OxilContext::instance().flush_binary_archive(true); });
 
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
@@ -439,9 +441,12 @@ id<MTLComputePipelineState> OxilContext::get_pipeline(
   return it->second;
 }
 
-void OxilContext::flush_binary_archive() {
+void OxilContext::flush_binary_archive(bool force) {
   std::lock_guard<std::mutex> lk(archive_mu_);
   if (!archive_ || !archive_dirty_ || archive_path_.empty()) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (!force && now - archive_flushed_at_ < std::chrono::seconds(60)) return;
+  archive_flushed_at_ = now;
   @autoreleasepool {
     std::string tmp = archive_path_ + ".tmp." + std::to_string(getpid());
     NSURL* tmp_url = file_url(tmp);

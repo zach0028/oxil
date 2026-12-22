@@ -5,7 +5,9 @@ use std::sync::atomic::Ordering;
 use oxil_backend::{ByteBudget, ComputeBackend};
 use oxil_models::{ResolvedVisionMode, VISION_TOWER_EST_BYTES};
 
-use crate::memory::{MemoryPressureLevel, current_phys_footprint};
+use crate::memory::{
+    MemoryPressureLevel, current_phys_footprint, headroom_pressure, live_headroom_bytes,
+};
 use crate::runtime::WorkerRuntime;
 use crate::types::EngineError;
 
@@ -80,6 +82,19 @@ pub(crate) fn evaluate_reclaim_pressure(
 ) -> MemoryPressureLevel {
     if rt.memory_guard.ceiling().as_bytes() == 0 {
         return MemoryPressureLevel::Ok;
+    }
+    // Live free RAM left after the requested allocation: reclaim before macOS has to swap.
+    let free = live_headroom_bytes();
+    if free > 0 {
+        let projected = headroom_pressure(free.saturating_sub(headroom_bytes).max(1));
+        if projected != MemoryPressureLevel::Ok {
+            let own = eval_with_headroom(rt, gpu, phys, headroom_bytes);
+            return if own == MemoryPressureLevel::Hard {
+                own
+            } else {
+                projected
+            };
+        }
     }
     let base = eval_with_headroom(rt, gpu, phys, headroom_bytes);
     if base != MemoryPressureLevel::Ok {
@@ -169,6 +184,7 @@ pub(crate) fn reclaim_memory(
             .evaluate_footprint_only(projected, projected)
             == MemoryPressureLevel::Ok
             && gpu.as_bytes().saturating_add(headroom_bytes) <= eff_soft
+            && headroom_pressure(live_headroom_bytes()) == MemoryPressureLevel::Ok
     };
 
     // Step 0: drain completed SSD handles, release transient Metal 4 residency sets so evicted or

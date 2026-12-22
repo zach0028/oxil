@@ -3,6 +3,7 @@
 #include "oxil_types.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -91,8 +92,10 @@ class OxilContext {
   void ensure_weight_residency_m3();
   void ensure_weight_residency_m4();
 
-  // Flushes any newly compiled pipelines into the atomic on-disk MTLBinaryArchive.
-  void flush_binary_archive();
+  // Flushes newly compiled pipelines into the atomic on-disk MTLBinaryArchive. Each flush rewrites
+  // the whole archive, so calls within 60 s of the last one are coalesced (and picked up by a later
+  // call or the atexit flush) unless `force` is set.
+  void flush_binary_archive(bool force = false);
 
  private:
   OxilContext();
@@ -107,6 +110,7 @@ class OxilContext {
   id<MTLBinaryArchive> archive_ = nil;
   std::string archive_path_;
   bool archive_dirty_ = false;
+  std::chrono::steady_clock::time_point archive_flushed_at_{};
 
   GpuCaps caps_;
 

@@ -102,7 +102,6 @@ const M5FitqBasePsos& get_fitq_base_psos() {
         ctx.get_pipeline("m5_fitq_rot_pairs_v6", src.c_str(), "oxil_m5_fitq_rot_pairs", 31u);
     g_m5_fitq_base.rot_pairs_sm =
         ctx.get_pipeline("m5_fitq_rot_pairs_sm_v1", src.c_str(), "oxil_m5_fitq_rot_pairs_sm", 31u);
-    ctx.flush_binary_archive();
   }
   return g_m5_fitq_base;
 }
@@ -154,7 +153,6 @@ const M5FitqExecPsos& get_fitq_exec_psos(int code_or_mixed, int mode) {
     }
     entry.w1 = p1;
     entry.w2 = p2;
-    ctx.flush_binary_archive();
   }
   return entry;
 }
@@ -351,6 +349,7 @@ id<MTLBuffer> m5_build_fitq_expert_ptrs_buf(
     (void)get_fitq_exec_psos(c1_homog, m);
     if (c2_homog != c1_homog) (void)get_fitq_exec_psos(c2_homog, m);
   }
+  OxilContext::instance().flush_binary_archive(true);  // one rewrite for the whole pre-warm
   return tbl;
 }
 
