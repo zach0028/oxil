@@ -91,6 +91,12 @@ bool gpu_is_available() {
     if (std::getenv("MLX_METAL_FAST_SYNCH") == nullptr) {
       mx::config::update("MLX_METAL_FAST_SYNCH", 1);
     }
+    // libmlx >= 0.33 runs `float32` matmul / SDPA on Apple10+ NAX units in TF32 (10-bit mantissa,
+    // ~7.7e-4 rel-L2 against CPU FP32). OXIL's exact oracles and HYPIC GDN state composition
+    // request `float32` because they need it, so keep true FP32 unless the user opts in.
+    if (std::getenv("MLX_ENABLE_TF32") == nullptr) {
+      mx::config::update("MLX_ENABLE_TF32", 0);
+    }
   });
   bool ok = mx::is_available(mx::Device::gpu);
   if (ok) {
