@@ -145,7 +145,8 @@ std::uint64_t OxilContext::free_ram_headroom_bytes() noexcept {
   const std::uint64_t unavail =
       (std::uint64_t(vm.wire_count) + std::uint64_t(vm.compressor_page_count) + non_purge_anon) *
       std::uint64_t(page_sz);
-  return (total_ram > unavail) ? (total_ram - unavail) : 0ULL;
+  // Saturated RAM clamps to 1 byte: `0` is reserved for "query failed" and fails open downstream.
+  return (total_ram > unavail) ? (total_ram - unavail) : 1ULL;
 }
 
 std::uint64_t OxilContext::avail_ram_bytes() noexcept {
@@ -155,6 +156,7 @@ std::uint64_t OxilContext::avail_ram_bytes() noexcept {
     return 0ULL;
   }
   std::uint64_t avail = free_ram_headroom_bytes();
+  if (avail == 0ULL) return 0ULL;
   // Add back this process's own anonymous footprint so already-loaded MLX/owned weights are
   // never double-subtracted when `OxilContext::instance()` initializes after model load!
   rusage_info_v4 ru{};
@@ -445,7 +447,10 @@ void OxilContext::flush_binary_archive(bool force) {
   std::lock_guard<std::mutex> lk(archive_mu_);
   if (!archive_ || !archive_dirty_ || archive_path_.empty()) return;
   const auto now = std::chrono::steady_clock::now();
-  if (!force && now - archive_flushed_at_ < std::chrono::seconds(60)) return;
+  if (!force && archive_ever_flushed_ && now - archive_flushed_at_ < std::chrono::seconds(60)) {
+    return;
+  }
+  archive_ever_flushed_ = true;
   archive_flushed_at_ = now;
   @autoreleasepool {
     std::string tmp = archive_path_ + ".tmp." + std::to_string(getpid());

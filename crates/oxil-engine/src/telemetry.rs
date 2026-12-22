@@ -196,7 +196,9 @@ impl JsonlBuffer {
         self.pending.push_str(line);
         self.pending.push('\n');
         self.entries += 1;
-        if self.entries >= FLUSH_ENTRIES || now.duration_since(self.since) >= FLUSH_INTERVAL {
+        if self.entries >= FLUSH_ENTRIES
+            || now.saturating_duration_since(self.since) >= FLUSH_INTERVAL
+        {
             self.flush();
         }
     }

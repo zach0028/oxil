@@ -6,7 +6,8 @@ use oxil_backend::{ByteBudget, ComputeBackend};
 use oxil_models::{ResolvedVisionMode, VISION_TOWER_EST_BYTES};
 
 use crate::memory::{
-    MemoryPressureLevel, current_phys_footprint, headroom_pressure, live_headroom_bytes,
+    MemoryPressureLevel, current_phys_footprint, live_headroom_bytes, macos_vm_pressure_level,
+    projected_headroom_bytes,
 };
 use crate::runtime::WorkerRuntime;
 use crate::types::EngineError;
@@ -83,19 +84,6 @@ pub(crate) fn evaluate_reclaim_pressure(
     if rt.memory_guard.ceiling().as_bytes() == 0 {
         return MemoryPressureLevel::Ok;
     }
-    // Live free RAM left after the requested allocation: reclaim before macOS has to swap.
-    let free = live_headroom_bytes();
-    if free > 0 {
-        let projected = headroom_pressure(free.saturating_sub(headroom_bytes).max(1));
-        if projected != MemoryPressureLevel::Ok {
-            let own = eval_with_headroom(rt, gpu, phys, headroom_bytes);
-            return if own == MemoryPressureLevel::Hard {
-                own
-            } else {
-                projected
-            };
-        }
-    }
     let base = eval_with_headroom(rt, gpu, phys, headroom_bytes);
     if base != MemoryPressureLevel::Ok {
         return base;
@@ -107,22 +95,30 @@ pub(crate) fn evaluate_reclaim_pressure(
     MemoryPressureLevel::Ok
 }
 
+/// Guard evaluation as if `headroom_bytes` were already allocated, both from OXIL's footprint
+/// and from live free RAM, so reclamation runs before macOS has to swap.
 fn eval_with_headroom(
     rt: &WorkerRuntime,
     gpu: ByteBudget,
     phys: ByteBudget,
     headroom_bytes: u64,
 ) -> MemoryPressureLevel {
-    if headroom_bytes == 0 {
-        rt.memory_guard.evaluate(gpu, phys)
+    let (gpu, phys) = if headroom_bytes == 0 {
+        (gpu, phys)
     } else {
         let projected = ByteBudget(
             gpu.as_bytes()
                 .max(phys.as_bytes())
                 .saturating_add(headroom_bytes),
         );
-        rt.memory_guard.evaluate(projected, projected)
-    }
+        (projected, projected)
+    };
+    rt.memory_guard.evaluate_with_headroom(
+        gpu,
+        phys,
+        macos_vm_pressure_level(),
+        projected_headroom_bytes(live_headroom_bytes(), headroom_bytes),
+    )
 }
 
 fn finish_reclaim(rt: &WorkerRuntime, hard: bool, mut stats: ReclaimStats) -> ReclaimStats {
@@ -184,7 +180,10 @@ pub(crate) fn reclaim_memory(
             .evaluate_footprint_only(projected, projected)
             == MemoryPressureLevel::Ok
             && gpu.as_bytes().saturating_add(headroom_bytes) <= eff_soft
-            && headroom_pressure(live_headroom_bytes()) == MemoryPressureLevel::Ok
+            && rt.memory_guard.headroom_pressure(projected_headroom_bytes(
+                live_headroom_bytes(),
+                headroom_bytes,
+            )) == MemoryPressureLevel::Ok
     };
 
     // Step 0: drain completed SSD handles, release transient Metal 4 residency sets so evicted or

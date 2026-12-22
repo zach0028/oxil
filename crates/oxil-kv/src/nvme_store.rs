@@ -67,8 +67,13 @@ impl NvmeTier {
         fs::create_dir_all(&chunks_dir).map_err(io_err)?;
         fs::create_dir_all(&boundaries_dir).map_err(io_err)?;
         let budget = WriteBudgetGuard::global();
-        let files = walk_files(&root);
-        budget.seed_from_dir(&root, &files);
+        // Seed only this store's directories: `<root>/m5s1/` is charged by `M5NvmeStore`.
+        let mut files = Vec::new();
+        for dir in [&chunks_dir, &boundaries_dir] {
+            let found = walk_files(dir);
+            budget.seed_from_dir(dir, &found);
+            files.extend(found);
+        }
         let stamps = files
             .iter()
             .filter(|(p, _)| p.extension().is_some_and(|e| e == "json"))

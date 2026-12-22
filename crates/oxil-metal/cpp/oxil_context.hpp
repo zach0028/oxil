@@ -110,6 +110,7 @@ class OxilContext {
   id<MTLBinaryArchive> archive_ = nil;
   std::string archive_path_;
   bool archive_dirty_ = false;
+  bool archive_ever_flushed_ = false;
   std::chrono::steady_clock::time_point archive_flushed_at_{};
 
   GpuCaps caps_;

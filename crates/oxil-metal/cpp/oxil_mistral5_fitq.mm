@@ -349,7 +349,7 @@ id<MTLBuffer> m5_build_fitq_expert_ptrs_buf(
     (void)get_fitq_exec_psos(c1_homog, m);
     if (c2_homog != c1_homog) (void)get_fitq_exec_psos(c2_homog, m);
   }
-  OxilContext::instance().flush_binary_archive(true);  // one rewrite for the whole pre-warm
+  OxilContext::instance().flush_binary_archive(false);  // coalesced; init and atexit pick up the rest
   return tbl;
 }
 

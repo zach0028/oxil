@@ -24,7 +24,7 @@ pub(crate) fn next_stamp() -> u64 {
     let now = stamp_of(SystemTime::now());
     let mut prev = LAST.load(Ordering::Relaxed);
     loop {
-        let next = now.max(prev + 1);
+        let next = now.max(prev.saturating_add(1));
         match LAST.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return next,
             Err(seen) => prev = seen,
