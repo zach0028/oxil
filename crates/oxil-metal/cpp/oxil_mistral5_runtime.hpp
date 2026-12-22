@@ -4,6 +4,7 @@
 #include "oxil_context.hpp"
 #include "oxil_encoder.hpp"
 #include "oxil_mistral5.hpp"
+#include "oxil_mistral5_affine.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -54,8 +55,9 @@ struct M5GpuLinear {
   std::size_t b_off = 0;
   std::uint32_t out_dim = 0;
   std::uint32_t in_dim = 0;
-  std::uint8_t format = 0;  // 0 = BF16, 1 = FP8 E4M3+UE8M0, 2 = Affine Q8 g64, 3 = Affine Q4 g64
+  std::uint8_t format = 0;  // 0 = BF16, 1 = FP8 E4M3+UE8M0, 2 = Q8 g64, 3 = Q4 g64, 4 = affine
   bool sb_is_f16 = false;
+  std::uint32_t meta = 0;  // format 4: bits | log2(gs) << 4 | f16 << 8
 };
 
 struct M5BufRef {
@@ -250,7 +252,20 @@ struct Mistral5PsoTable {
   id<MTLComputePipelineState> moe_w2_mxfp4_grp_nax = nil;
   id<MTLComputePipelineState> moe_w1_q3_grp_nax = nil;
   id<MTLComputePipelineState> moe_w2_q3_grp_nax = nil;
+  M5AffinePsos aff;
 };
+
+inline M5MoePsos m5_moe_psos(const Mistral5PsoTable& p, std::uint8_t expert_format) {
+  if (expert_format == kM5ExpertAffine) {
+    return {p.aff.w1, p.aff.w2_par, p.aff.w1_dedup, p.aff.w2_dedup, p.aff.w1_grp, p.aff.w2_grp};
+  }
+  if (expert_format == 1u) {
+    return {p.moe_w1_q3, p.moe_w2_q3_par, p.moe_w1_q3_dedup, p.moe_w2_q3_dedup,
+            p.moe_w1_q3_grp, p.moe_w2_q3_grp};
+  }
+  return {p.moe_w1_mxfp4, p.moe_w2_mxfp4_par, p.moe_w1_mxfp4_dedup, p.moe_w2_mxfp4_dedup,
+          p.moe_w1_mxfp4_grp, p.moe_w2_mxfp4_grp};
+}
 
 Mistral5PsoTable& mistral5_psos();
 
@@ -588,6 +603,24 @@ void m5_fill_cpu_embeds(
     std::size_t mm_count,
     std::uint32_t repeat_streams,
     void* dst_bf16);
+
+void m5_init_affine_psos(Mistral5PsoTable& tbl);
+
+// M3+ BF16-out affine GEMM via the shared QGEMM; `relu2_params` is the `M5LinearParams` block.
+void m5_encode_affine_qgemm(
+    OxilCommandStream& s, const Mistral5PsoTable& psos, const BufRef& x, const M5GpuLinear& lin,
+    const BufRef& y, std::uint32_t T, bool apply_relu2, const void* relu2_params,
+    std::size_t relu2_params_len);
+
+// BF16 / FP8 / Q8 / Q4 via `m5_resolve_linear`, any other affine layout zero-copy here.
+M5GpuLinear m5_resolve_linear_any(
+    Mistral5EngineImpl& eng, id<MTLDevice> dev, const M5LinearDesc& d,
+    bool quantize_bf16_to_fp8, std::vector<id<MTLBuffer>>& used_bufs);
+
+// Per-expert `{w1, s1, b1, w2, s2, b2, meta1, meta2}` table for affine `switch_mlp` experts.
+id<MTLBuffer> m5_build_affine_expert_ptrs_buf(
+    Mistral5EngineImpl& eng, id<MTLDevice> dev, const rust::Vec<M5ExpertDesc>& experts,
+    std::uint32_t expert_meta, std::vector<id<MTLBuffer>>& used_bufs);
 
 void m5_encode_linear(
     OxilCommandStream& s,

@@ -543,6 +543,7 @@ void m5_encode_moe_routed_tail(
         routed_out_buf, routed_out_off, L, T);
     return;
   }
+  const M5MoePsos mps = m5_moe_psos(psos, expert_format);
   const bool experts_is_q3 = (expert_format == 1u);
   id<MTLBuffer> sc = e.scratch_buf;
   const M5MoeParamsHost mp{
@@ -553,7 +554,7 @@ void m5_encode_moe_routed_tail(
     // or Metal 3/4 `simdgroup_matrix` MMA (`BM=32, BN=64, BK=64`) — ZERO wave-tail stalls!
     const bool use_moe_nax =
         s.using_metal4() && OxilContext::instance().caps().has_metal4_nax &&
-        (e.moe_latent_dim % 64u) == 0u && (e.moe_inter_dim % 64u) == 0u &&
+        expert_format != kM5ExpertAffine && (e.moe_latent_dim % 64u) == 0u && (e.moe_inter_dim % 64u) == 0u &&
         psos.moe_w1_mxfp4_grp_nax != nil;
     M5MoeParamsHost mp_grp = mp;
     mp_grp.pad1 = use_moe_nax ? 64u : 32u;
@@ -569,7 +570,7 @@ void m5_encode_moe_routed_tail(
     s.set_pipeline(
         use_moe_nax
             ? (experts_is_q3 ? psos.moe_w1_q3_grp_nax : psos.moe_w1_mxfp4_grp_nax)
-            : (experts_is_q3 ? psos.moe_w1_q3_grp : psos.moe_w1_mxfp4_grp));
+            : mps.w1_grp);
     s.set_buffer(mk_buf(sc, L.ws0), 0u);
     s.set_buffer(mk_buf(sc, L.ws11), 1u);
     s.set_buffer(mk_buf(sc, L.ws12), 2u);
@@ -582,7 +583,7 @@ void m5_encode_moe_routed_tail(
     s.set_pipeline(
         use_moe_nax
             ? (experts_is_q3 ? psos.moe_w2_q3_grp_nax : psos.moe_w2_mxfp4_grp_nax)
-            : (experts_is_q3 ? psos.moe_w2_q3_grp : psos.moe_w2_mxfp4_grp));
+            : mps.w2_grp);
     s.set_buffer(mk_buf(sc, L.ws2), 0u);
     s.set_buffer(mk_buf(sc, L.ws10), 1u);
     s.set_buffer(mk_buf(sc, L.ws11), 2u);
@@ -604,7 +605,7 @@ void m5_encode_moe_routed_tail(
     s.dispatch(MTLSizeMake(1u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
     s.barrier();
 
-    s.set_pipeline(experts_is_q3 ? psos.moe_w1_q3_dedup : psos.moe_w1_mxfp4_dedup);
+    s.set_pipeline(mps.w1_dedup);
     s.set_buffer(mk_buf(sc, L.ws0), 0u);
     s.set_buffer(mk_buf(sc, L.dedup_eids), 1u);
     s.set_buffer(mk_buf(sc, L.dedup_offs), 2u);
@@ -615,7 +616,7 @@ void m5_encode_moe_routed_tail(
     s.dispatch_indirect(mk_buf(sc, L.dedup_ind), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
 
-    s.set_pipeline(experts_is_q3 ? psos.moe_w2_q3_dedup : psos.moe_w2_mxfp4_dedup);
+    s.set_pipeline(mps.w2_dedup);
     s.set_buffer(mk_buf(sc, L.ws2), 0u);
     s.set_buffer(mk_buf(sc, L.ws10), 1u);
     s.set_buffer(mk_buf(sc, L.dedup_eids), 2u);
@@ -627,7 +628,7 @@ void m5_encode_moe_routed_tail(
     s.dispatch_indirect(mk_buf(sc, L.dedup_ind + 16u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
   } else {
-    s.set_pipeline(experts_is_q3 ? psos.moe_w1_q3 : psos.moe_w1_mxfp4);
+    s.set_pipeline(mps.w1);
     s.set_buffer(mk_buf(sc, L.ws0), 0u);
     s.set_buffer(mk_buf(sc, L.ws9), 1u);
     s.set_buffer(mk_buf(expert_ptrs_buf), 2u);
@@ -636,7 +637,7 @@ void m5_encode_moe_routed_tail(
     s.dispatch(MTLSizeMake((e.moe_inter_dim + 31u) / 32u, e.moe_top_k, T), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
 
-    s.set_pipeline(experts_is_q3 ? psos.moe_w2_q3_par : psos.moe_w2_mxfp4_par);
+    s.set_pipeline(mps.w2_par);
     s.set_buffer(mk_buf(sc, L.ws2), 0u);
     s.set_buffer(mk_buf(sc, L.ws9), 1u);
     s.set_buffer(mk_buf(sc, L.ws10), 2u);

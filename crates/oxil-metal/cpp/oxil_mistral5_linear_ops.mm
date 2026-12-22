@@ -68,6 +68,15 @@ inline float ld16_cpu(std::uint16_t h, bool is_f16) {
   return is_f16 ? f16_ld_cpu(h) : bf16_ld_cpu(h);
 }
 
+// LSB-first `bits`-wide element `i` of an MLX packed affine row.
+inline std::uint32_t affine_elem_cpu(const std::uint8_t* row, std::size_t i, std::uint32_t bits) {
+  const std::size_t bit = i * bits;
+  const std::uint32_t shift = static_cast<std::uint32_t>(bit & 7u);
+  std::uint32_t v = row[bit >> 3u];
+  if (shift + bits > 8u) v |= std::uint32_t(row[(bit >> 3u) + 1u]) << 8u;
+  return (v >> shift) & ((1u << bits) - 1u);
+}
+
 }  // namespace
 
 void m5_init_extra_psos(Mistral5PsoTable& tbl) {
@@ -86,6 +95,8 @@ void m5_init_extra_psos(Mistral5PsoTable& tbl) {
   tbl.q4_gemm_m8 = get31("m5_q4_gemm_m8", aff_src, "oxil_m5_q4_gemm_m8");
   tbl.q4_gemm_mma = get31("m5_q4_gemm_mma_v2", aff_src, "oxil_m5_q4_gemm_mma");
   tbl.q4_lm_head_argmax = get31("m5_q4_lm_head_argmax_v2", aff_src, "oxil_m5_q4_lm_head_argmax");
+
+  m5_init_affine_psos(tbl);
 
   if (ctx.caps().has_metal4_nax) {
     auto get40 = [&](const char* key, const char* fn) {
@@ -166,25 +177,12 @@ void m5_fill_cpu_embeds(
       const auto* qr = emb_base + tok * q_row_b;
       const auto* sr = sc_base + tok * n_groups;
       const auto* br = bi_base + tok * n_groups;
-      if (eng.tok_emb_bits == 8u) {
-        for (std::size_t g = 0u; g < n_groups; ++g) {
-          const float sc = ld16_cpu(sr[g], is_f16);
-          const float bi = ld16_cpu(br[g], is_f16);
-          const std::size_t base_d = g * gs;
-          for (std::size_t i = 0u; i < gs; ++i) {
-            tmp[base_d + i] = f32_to_bf16_cpu(std::fma(float(qr[base_d + i]), sc, bi));
-          }
-        }
-      } else {
-        for (std::size_t g = 0u; g < n_groups; ++g) {
-          const float sc = ld16_cpu(sr[g], is_f16);
-          const float bi = ld16_cpu(br[g], is_f16);
-          const std::size_t base_d = g * gs;
-          for (std::size_t i = 0u; i < gs; i += 2u) {
-            const std::uint8_t packed = qr[(base_d + i) >> 1u];
-            tmp[base_d + i] = f32_to_bf16_cpu(std::fma(float(packed & 0x0Fu), sc, bi));
-            tmp[base_d + i + 1u] = f32_to_bf16_cpu(std::fma(float(packed >> 4u), sc, bi));
-          }
+      const std::uint32_t bits = eng.tok_emb_bits;
+      for (std::size_t g = 0u; g < n_groups; ++g) {
+        const float sc = ld16_cpu(sr[g], is_f16);
+        const float bi = ld16_cpu(br[g], is_f16);
+        for (std::size_t i = g * gs; i < (g + 1u) * gs; ++i) {
+          tmp[i] = f32_to_bf16_cpu(std::fma(float(affine_elem_cpu(qr, i, bits)), sc, bi));
         }
       }
       for (std::uint32_t rs = 0u; rs < repeat_streams; ++rs) {
@@ -221,7 +219,8 @@ void m5_encode_linear(
       T, lin.out_dim, lin.in_dim,
       apply_relu2 ? 1u : 0u,
       out_f32 ? 1u : 0u,
-      (lin.format >= 2u && lin.sb_is_f16) ? 2u : 0u,
+      (lin.format == kM5GpuLinearAffine) ? lin.meta
+                                         : ((lin.format >= 2u && lin.sb_is_f16) ? 2u : 0u),
       clamp_scale,
       (clamp_scale > 0.0f) ? (1.0f / clamp_scale) : 0.0f,
   };
@@ -243,6 +242,17 @@ void m5_encode_linear(
       s.set_bytes(&lp, sizeof(lp), 5u);
     }
   };
+
+  if (lin.format == kM5GpuLinearAffine) {
+    if (!out_f32 && OxilContext::instance().caps().has_metal32_bfloat) {
+      m5_encode_affine_qgemm(s, psos, mk_buf(x_buf, x_off), lin, mk_buf(y_buf, y_off), T,
+                             apply_relu2, &lp, sizeof(lp));
+    } else {
+      bind_linear(psos.aff.gemm);
+      s.dispatch(MTLSizeMake((lin.out_dim + 3u) / 4u, T, 1u), MTLSizeMake(128u, 1u, 1u));
+    }
+    return;
+  }
 
   // Tier 2 Apple10/M5 Metal 4.0 Hardware Neural Accelerators (`TM in {8, 16, 32, 64}` for T >= 5).
   // `T <= 4` (MTP verify & small decode) stays on zero-SRAM-round-trip `gemv_t4`!
@@ -318,9 +328,12 @@ void m5_encode_lm_head_argmax(
     s.set_buffer(mk_buf(blk_v), 3u);
     s.set_buffer(mk_buf(blk_i), 4u);
     s.set_bytes(&lhp, sizeof(lhp), 5u);
-  } else if (lm_head.format == 2u || lm_head.format == 3u) {
-    const std::uint32_t w_f16 = lm_head.sb_is_f16 ? 1u : 0u;
-    s.set_pipeline((lm_head.format == 2u) ? psos.q8_lm_head_argmax : psos.q4_lm_head_argmax);
+  } else if (lm_head.format >= 2u) {
+    const bool generic = (lm_head.format == kM5GpuLinearAffine);
+    const std::uint32_t w_f16 = generic ? lm_head.meta : (lm_head.sb_is_f16 ? 1u : 0u);
+    s.set_pipeline(
+        generic ? psos.aff.lm_head_argmax
+                : ((lm_head.format == 2u) ? psos.q8_lm_head_argmax : psos.q4_lm_head_argmax));
     s.set_buffer(mk_buf(x_buf, x_off), 0u);
     s.set_buffer(mk_buf(lm_head.w_buf, lm_head.w_off), 1u);
     s.set_buffer(mk_buf(lm_head.s_buf, lm_head.s_off), 2u);
