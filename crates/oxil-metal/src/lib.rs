@@ -5,11 +5,14 @@ pub mod cohere_asr;
 mod ffi;
 mod ffi_asr;
 mod ffi_m5;
+mod ffi_qgemm;
 mod ffi_univ;
 /// Pure Direct Metal 4 execution engine for Mistral 5 (`NemoChonk`).
 pub mod mistral5;
 /// Standalone lazy Direct Metal 4 Vision ViT encoder for Mistral 5 (`Pixtral` 30-block ViT).
 pub mod mistral5_vision;
+/// Capability surface for the direct packed-weight NAX QGEMM route.
+pub mod qgemm;
 /// Pure Direct Metal 4 Universal Transformer + `DFlash2` engine (`Muse Glimmer`, `Llama`, `Qwen3`, `Gemma3`).
 pub mod univ;
 

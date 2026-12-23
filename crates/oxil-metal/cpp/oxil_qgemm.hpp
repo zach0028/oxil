@@ -4,6 +4,7 @@
 #include "rust/cxx.h"
 
 #include <cstdint>
+#include <initializer_list>
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
@@ -15,6 +16,17 @@ struct MetalCapsRaw;
 struct QgemmBenchOut;
 class OxilCommandStream;
 class OxilArena;
+
+/// Precomputed per-(row, quant-group) activation sums for direct packed-weight NAX QGEMM.
+/// Always pass an explicit per-call handle; NEVER memoize by buffer address (scratch reuses offsets).
+struct QgemmRowSums {
+  BufRef xs{};
+  std::uint32_t m = 0;
+  std::uint32_t k = 0;
+  std::uint32_t gs = 0;
+  bool valid = false;
+  bool x_is_f16 = false;  // element type of `xs`, for BF16/F16 handle parity checks
+};
 
 #ifdef __OBJC__
 // Internal ObjC++ encoding helpers shared by `oxil_dflash.mm` and `oxil_qwen4.mm` inside a 1-CB stream.
@@ -28,6 +40,18 @@ void encode_prescale_x(
     std::uint32_t m,
     std::uint32_t k,
     bool x_f16 = false);
+
+/// Encodes the row-sum prepass for `x` (`[m, k]`) over quant group size `gs`.
+/// Caller is responsible for a single `stream.barrier()` before consuming the handle.
+/// Gate 0 stub returns `valid = false`; P20 implements the real kernel.
+QgemmRowSums encode_qgemm_row_sums(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    const BufRef& x,
+    std::uint32_t m,
+    std::uint32_t k,
+    std::uint32_t gs,
+    bool x_is_f16 = false);
 
 void encode_qgemm_auto(
     OxilCommandStream& stream,
@@ -48,7 +72,8 @@ void encode_qgemm_auto(
     const BufRef* prescaled_unscale = nullptr,
     std::uint32_t dtype_flags = 0u,
     std::uint32_t y_stride = 0u,
-    std::uint32_t y_col_off = 0u);
+    std::uint32_t y_col_off = 0u,
+    const QgemmRowSums* row_sums = nullptr);
 
 void encode_dense_bf16_auto(
     OxilCommandStream& stream,
@@ -104,7 +129,21 @@ void encode_lm_head_argmax(
     const BufRef& argmax_shared_out,
     std::uint32_t dtype_flags = 0u,
     const BufRef* prescaled_x = nullptr,
-    const BufRef* prescaled_unscale = nullptr);
+    const BufRef* prescaled_unscale = nullptr,
+    const QgemmRowSums* row_sums = nullptr,
+    std::uint32_t prefix_rows = 0u,
+    std::uint32_t tail_start = 0u);
+
+/// Shared argument bounds check for the raw, bench, and parity entry points.
+void validate_qgemm_args(
+    std::uint32_t m, std::uint32_t n, std::uint32_t k, std::uint32_t bits, std::uint32_t gs);
+/// Attaches a per-stream Metal 4 residency set (`nil` on the Metal 3 path); keep the result alive
+/// until the stream has completed.
+id attach_ephemeral_residency_m4(
+    OxilCommandStream& stream,
+    const OxilArena& a0,
+    const OxilArena* a1,
+    std::initializer_list<std::uint64_t> extra_bufs);
 
 void encode_q4_m1_swiglu(
     OxilCommandStream& stream,
@@ -121,6 +160,8 @@ void warmup_qgemm_psos(std::uint32_t bits, std::uint32_t gs);
 MetalCapsRaw oxil_metal_probe_caps();
 std::uint64_t oxil_metal_free_ram_headroom_bytes();
 bool oxil_metal_selftest();
+/// Whether the direct packed-weight QGEMM route is available (`false` until P20).
+bool oxil_metal_qgemm_direct_supported();
 
 void oxil_metal_pin_weight(std::uint64_t mtl_buf);
 void oxil_metal_commit_weights();
