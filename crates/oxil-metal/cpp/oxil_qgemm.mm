@@ -46,15 +46,18 @@ id<MTLComputePipelineState> get_qgemm_pso(
   return pso;
 }
 
-namespace {
-
 void encode_qgemm_impl(
     OxilCommandStream& stream, OxilArena& arena,
     const BufRef& x, const BufRef& w, const BufRef& s, const BufRef& b, const BufRef& y,
     std::uint32_t m, std::uint32_t n, std::uint32_t k, std::uint32_t bits, std::uint32_t gs,
     std::uint32_t prefix_rows, std::uint32_t tail_start, std::uint32_t variant,
     const BufRef* prescaled_x, const BufRef* prescaled_unscale,
-    std::uint32_t dtype_flags = 0u, std::uint32_t y_stride = 0u, std::uint32_t y_col_off = 0u) {
+    std::uint32_t dtype_flags, std::uint32_t y_stride, std::uint32_t y_col_off,
+    const QgemmRowSums* row_sums, std::uint32_t direct_tn) {
+  // `variant` 9 forces the direct kernel, 10 replays the pre-direct routing (benchmarks only).
+  const bool legacy = (variant == kQgemmVariantLegacy);
+  const bool force_direct = (variant == kQgemmVariantDirect);
+  if (legacy || force_direct) variant = 0u;
   QgemmParams params{m, n, k, gs, bits, prefix_rows, tail_start, dtype_flags, y_stride, y_col_off, 0u, 0u};
   auto& ctx = OxilContext::instance();
 
@@ -62,7 +65,29 @@ void encode_qgemm_impl(
   const bool nax_gs_ok = (gs == 32u || gs == 64u || gs == 128u);
   const bool nax_ok = ((bits == 2u || bits == 3u || bits == 4u || bits == 5u || bits == 6u || bits == 8u)
       && nax_gs_ok && (k % 64u) == 0u && (w.offset % nax_align) == 0u);
-  if (stream.using_metal4() && ctx.caps().has_metal4_nax && variant == 0u && m >= 2u && nax_ok) {
+  // `M == 2` fast QMV beats the NAX matmul by ~2x (Qwen4 `L = 2`, M=2 verify): route it first.
+  const bool fast_qmv = (bits == 2u || bits == 3u || bits == 4u || bits == 6u || bits == 8u)
+      && ((k & 255u) == 0u) && ((x.offset % 8u) == 0u);
+  const std::uint64_t m2_w_al = (bits == 4u || bits == 2u) ? 8u : 4u;
+  const bool use_m2 = (m == 2u) && fast_qmv && ((w.offset % m2_w_al) == 0u);
+
+  if (force_direct || (!legacy && variant == 0u
+                       && qgemm_direct_preferred(m, n, k, bits, row_sums != nullptr))) {
+    if (try_encode_qgemm_direct(stream, x, w, s, b, y, params, row_sums, direct_tn)) return;
+  }
+  // Measured on Apple10: the SIMD skinny kernel beats the NAX matmul at `M = 3..4` (4- and
+  // 8-bit), at `M = 5..8` for 8-bit, and at `M = 5..8` for small-`N` 4-bit.
+  const bool skinny_wins = (m >= 3u && m <= 4u && (bits == 4u || bits == 8u))
+      || (m >= 5u && m <= 8u && (bits == 8u || (bits == 4u && n <= 2048u)));
+  if (!legacy && variant == 0u && stream.using_metal4() && ctx.caps().has_metal4_nax && skinny_wins
+      && k >= kQgemmRoutedMinK && prefix_rows == 0u && (w.offset % 8u) == 0u
+      && (x.offset % 8u) == 0u && qgemm_skinny_eligible(m, k, bits, gs)) {
+    encode_qgemm_skinny(stream, x, w, s, b, y, params);
+    return;
+  }
+
+  if (stream.using_metal4() && ctx.caps().has_metal4_nax && variant == 0u && m >= 2u && nax_ok
+      && (legacy || !use_m2)) {
     const bool x_f16 = ((dtype_flags & 1u) != 0u);
     const std::uint32_t tm_i = (m <= 8u) ? 0u : ((m <= 16u) ? 1u : ((m <= 32u) ? 2u : 3u));
     const std::uint32_t tm = (tm_i == 0u) ? 8u : ((tm_i == 1u) ? 16u : ((tm_i == 2u) ? 32u : 64u));
@@ -95,10 +120,6 @@ void encode_qgemm_impl(
   }
 
   if (m <= 2u && (variant == 0u || variant == 3u || variant == 4u)) {
-    const bool fast_qmv = (bits == 2u || bits == 3u || bits == 4u || bits == 6u || bits == 8u)
-        && ((k & 255u) == 0u) && ((x.offset % 8u) == 0u);
-    const std::uint64_t w_al = (bits == 4u || bits == 2u) ? 8u : 4u;
-    const bool use_m2 = (m == 2u) && fast_qmv && ((w.offset % w_al) == 0u);
     stream.set_pipeline(get_qgemm_pso(use_m2 ? "oxil_qmv_m2_fast" : "oxil_qmv_vec_l12", bits, gs));
     stream.set_buffer(x, 0); stream.set_buffer(w, 1); stream.set_buffer(s, 2);
     stream.set_buffer(b, 3); stream.set_buffer(y, 4); stream.set_bytes(&params, sizeof(params), 5);
@@ -167,8 +188,6 @@ void encode_qgemm_impl(
   stream.dispatch(MTLSizeMake((m + bm - 1u) / bm, (n + bn - 1u) / bn, 1), MTLSizeMake(tg_thr, 1, 1));
 }
 
-}  // namespace
-
 void encode_prescale_x(
     OxilCommandStream& stream, const BufRef& x, const BufRef& x_mma, const BufRef& x_unscale,
     std::uint32_t m, std::uint32_t k, bool x_f16) {
@@ -185,10 +204,11 @@ void encode_qgemm_auto(
     std::uint32_t m, std::uint32_t n, std::uint32_t k, std::uint32_t bits, std::uint32_t gs,
     std::uint32_t prefix_rows, std::uint32_t tail_start,
     const BufRef* prescaled_x, const BufRef* prescaled_unscale,
-    std::uint32_t dtype_flags, std::uint32_t y_stride, std::uint32_t y_col_off, const QgemmRowSums*) {
+    std::uint32_t dtype_flags, std::uint32_t y_stride, std::uint32_t y_col_off,
+    const QgemmRowSums* row_sums) {
   encode_qgemm_impl(
       stream, arena, x, w, s, b, y, m, n, k, bits, gs, prefix_rows, tail_start,
-      0u, prescaled_x, prescaled_unscale, dtype_flags, y_stride, y_col_off);
+      0u, prescaled_x, prescaled_unscale, dtype_flags, y_stride, y_col_off, row_sums, 0u);
 }
 
 void encode_dense_bf16_auto(
@@ -272,14 +292,29 @@ void encode_lm_head_argmax_impl(
     const BufRef& x, const BufRef& w, const BufRef& s, const BufRef& b,
     std::uint32_t m, std::uint32_t n, std::uint32_t k, std::uint32_t bits, std::uint32_t gs,
     const BufRef& argmax_shared_out, std::uint32_t dtype_flags, std::uint32_t variant,
-    const BufRef* prescaled_x = nullptr, const BufRef* prescaled_unscale = nullptr) {
-  std::uint32_t n_tiles = (n + 15u) / 16u;
-  const std::uint64_t tile_bytes = static_cast<std::uint64_t>(m) * n_tiles * 4ULL;
-  BufRef tile_vals = arena.alloc_scratch(tile_bytes);
-  BufRef tile_ids = arena.alloc_scratch(tile_bytes);
-  QgemmParams params{m, n, k, gs, bits, 0u, 0u, dtype_flags, 0u, 0u, 0u, 0u};
+    const BufRef* prescaled_x, const BufRef* prescaled_unscale,
+    const QgemmRowSums* row_sums, std::uint32_t prefix_rows, std::uint32_t tail_start) {
+  const bool legacy = (variant == kQgemmVariantLegacy);
+  if (legacy) variant = 2u;
+  QgemmParams params{m, n, k, gs, bits, prefix_rows, tail_start, dtype_flags, 0u, 0u, 0u, 0u};
+  std::uint32_t n_tiles = 0u;
+  BufRef tile_vals{}, tile_ids{};
+  if (!legacy && variant != 8u && m >= 3u && k >= kQgemmRoutedMinK) {
+    n_tiles = try_encode_lm_head_argmax_direct(
+        stream, arena, x, w, s, b, params, row_sums, tile_vals, tile_ids);
+  }
+  // Every stage-1 kernel maps split-vocabulary rows and reports real token ids.
+  const bool direct = (n_tiles != 0u);
+  if (!direct) {
+    n_tiles = (n + 15u) / 16u;
+    const std::uint64_t tile_bytes = static_cast<std::uint64_t>(m) * n_tiles * 4ULL;
+    tile_vals = arena.alloc_scratch(tile_bytes);
+    tile_ids = arena.alloc_scratch(tile_bytes);
+  }
 
-  if (m <= 2u) {
+  if (direct) {
+    // Stage 1 already encoded.
+  } else if (m <= 2u) {
     const bool fast_qmv = (bits == 2u || bits == 3u || bits == 4u || bits == 6u || bits == 8u)
         && ((k & 255u) == 0u) && ((x.offset % 8u) == 0u);
     const std::uint64_t w_al = (bits == 4u || bits == 2u) ? 8u : 4u;
@@ -343,15 +378,11 @@ void encode_lm_head_argmax(
     const BufRef& argmax_shared_out,
     std::uint32_t dtype_flags,
     const BufRef* prescaled_x,
-    const BufRef* prescaled_unscale, const QgemmRowSums*,
+    const BufRef* prescaled_unscale, const QgemmRowSums* row_sums,
     std::uint32_t prefix_rows, std::uint32_t tail_start) {
-  if (prefix_rows != 0u || tail_start != 0u) {
-    // Contract only until the narrow-vocab argmax kernels land: never score the wrong rows.
-    throw std::invalid_argument("oxil-metal lm_head argmax does not support split vocab yet");
-  }
   encode_lm_head_argmax_impl(
       stream, arena, x, w, s, b, m, n, k, bits, gs, argmax_shared_out, dtype_flags, 2u,
-      prescaled_x, prescaled_unscale);
+      prescaled_x, prescaled_unscale, row_sums, prefix_rows, tail_start);
 }
 
 MetalCapsRaw oxil_metal_probe_caps() {
@@ -471,11 +502,12 @@ QgemmBenchOut oxil_metal_bench_qgemm(
       (void)res_guard;
       if (fused_argmax) {
         encode_lm_head_argmax_impl(
-            stream, tile_arena, bx, bw, bs, bb, m, n, k, bits, gs, barg, 0u, variant);
+            stream, tile_arena, bx, bw, bs, bb, m, n, k, bits, gs, barg, 0u, variant,
+              nullptr, nullptr, nullptr, 0u, 0u);
       } else {
         encode_qgemm_impl(
             stream, tile_arena, bx, bw, bs, bb, by, m, n, k, bits, gs, 0u, 0u, variant,
-            nullptr, nullptr);
+            nullptr, nullptr, 0u, 0u, 0u, nullptr, 0u);
       }
       stream.commit_and_wait();
     };
@@ -508,16 +540,17 @@ QgemmBenchOut oxil_metal_bench_qgemm(
         if (fused_argmax) {
           tile_arena.reset_scratch();
           encode_lm_head_argmax_impl(
-              stream, tile_arena, bx, bw, bs, bb, m, n, k, bits, gs, barg, 0u, variant);
+              stream, tile_arena, bx, bw, bs, bb, m, n, k, bits, gs, barg, 0u, variant,
+              nullptr, nullptr, nullptr, 0u, 0u);
         } else if (reuse_prescale) {
           encode_qgemm_impl(
               stream, tile_arena, bx, bw, bs, bb, by, m, n, k, bits, gs, 0u, 0u, variant,
-              &xm_shared, &xu_shared);
+              &xm_shared, &xu_shared, 0u, 0u, 0u, nullptr, 0u);
         } else {
           tile_arena.reset_scratch();
           encode_qgemm_impl(
               stream, tile_arena, bx, bw, bs, bb, by, m, n, k, bits, gs, 0u, 0u, variant,
-              nullptr, nullptr);
+              nullptr, nullptr, 0u, 0u, 0u, nullptr, 0u);
         }
         stream.barrier();
       }
@@ -623,14 +656,15 @@ double oxil_metal_verify_parity(
           stream, arena,
           arena.shared_ref(off_x, x_bytes), arena.shared_ref(off_w, w_bytes),
           arena.shared_ref(off_s, sb_bytes), arena.shared_ref(off_b, sb_bytes),
-          m, n, k, bits, gs, arena.shared_ref(off_arg, m * 4ULL), 0u, variant);
+          m, n, k, bits, gs, arena.shared_ref(off_arg, m * 4ULL), 0u, variant,
+          nullptr, nullptr, nullptr, 0u, 0u);
     } else {
       encode_qgemm_impl(
           stream, arena,
           arena.shared_ref(off_x, x_bytes), arena.shared_ref(off_w, w_bytes),
           arena.shared_ref(off_s, sb_bytes), arena.shared_ref(off_b, sb_bytes),
           arena.shared_ref(off_y, y_bytes),
-          m, n, k, bits, gs, 0u, 0u, variant, nullptr, nullptr);
+          m, n, k, bits, gs, 0u, 0u, variant, nullptr, nullptr, 0u, 0u, 0u, nullptr, 0u);
     }
     stream.commit_and_wait();
 

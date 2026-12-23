@@ -337,6 +337,10 @@ inline void dense_nax_impl(
   }
 }
 
+inline uint oxil_map_row(uint r, constant QgemmParams& p) {
+  return (p.prefix_rows != 0u && r >= p.prefix_rows) ? (p.tail_start + (r - p.prefix_rows)) : r;
+}
+
 // Fused M5 NAX `lm_head + stage-1 tile argmax` (`TN = 64, BK = 64`, zero logits DRAM write!).
 // Accelerates Muse-Glimmer `V=202K` M=16 DFlash2 verify AND Qwen4 `oQ8e` `V=248K` 8-bit lm_head!
 template <typename XT, uint BITS, ushort TM>
@@ -369,11 +373,12 @@ inline void qgemm_lm_head_argmax_nax_impl(
   const uint c32 = tid & 1u;
   const uint out_r = col0 + r_loc;
   const bool ok = (out_r < p.N);
+  const uint src_r = ok ? oxil_map_row(out_r, p) : 0u;  // split-vocab weight row
   const ulong w_row_bytes = ulong(p.K) * ulong(BITS) / 8ULL;
   const ulong n_groups = ulong(p.K / p.group_size);
-  const device uint8_t* w_row = w + ulong(ok ? out_r : 0u) * w_row_bytes;
-  const device ushort* s_row = scales + ulong(ok ? out_r : 0u) * n_groups;
-  const device ushort* b_row = biases + ulong(ok ? out_r : 0u) * n_groups;
+  const device uint8_t* w_row = w + ulong(src_r) * w_row_bytes;
+  const device ushort* s_row = scales + ulong(src_r) * n_groups;
+  const device ushort* b_row = biases + ulong(src_r) * n_groups;
   threadgroup vec<XT, 4>* dst0 = reinterpret_cast<threadgroup vec<XT, 4>*>(wb0 + r_loc * BK_PAD + c32 * 32u);
   threadgroup vec<XT, 4>* dst1 = reinterpret_cast<threadgroup vec<XT, 4>*>(wb1 + r_loc * BK_PAD + c32 * 32u);
 
@@ -461,10 +466,10 @@ inline void qgemm_lm_head_argmax_nax_impl(
     const bool ok0 = (c0 < uint(n_rem));
     const bool ok1 = (c1 < uint(n_rem));
     float v = ok0 ? red[r * 64u + c0] : -FLT_MAX;
-    uint id = ok0 ? (col0 + c0) : 0xFFFFFFFFu;
+    uint id = ok0 ? oxil_map_row(col0 + c0, p) : 0xFFFFFFFFu;
     if (ok1) {
       const float v1 = red[r * 64u + c1];
-      const uint id1 = col0 + c1;
+      const uint id1 = oxil_map_row(col0 + c1, p);
       if (v1 > v || (v1 == v && id1 < id)) { v = v1; id = id1; }
     }
     for (ushort d = 16; d >= 1; d >>= 1) {

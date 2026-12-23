@@ -1,4 +1,5 @@
 #import "oxil_context.hpp"
+#import "shaders/qgemm_m4_direct.hpp"
 #import "shaders/qgemm_m4_nax.hpp"
 
 #include <IOKit/IOKitLib.h>
@@ -6,8 +7,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iomanip>
 #include <mach/mach.h>
@@ -224,6 +227,110 @@ OxilContext::OxilContext() {
     }
 
     init_residency();
+    caps_.has_direct_qgemm = caps_.has_metal4_nax && caps_.has_metal32_bfloat && probe_direct_qgemm();
+  }
+}
+
+bool OxilContext::probe_direct_qgemm() {
+  // `64 x 64 x 128` tile, `gs = 64` (two groups, so the ping-pong path runs), 4- and 8-bit.
+  constexpr std::uint32_t kM = 64u, kN = 64u, kK = 128u, kGs = 64u, kGroups = kK / kGs;
+  const auto to_bf16 = [](float v) {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return static_cast<std::uint16_t>(u >> 16u);
+  };
+  const auto from_bf16 = [](std::uint16_t v) {
+    const std::uint32_t u = static_cast<std::uint32_t>(v) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  struct { std::uint32_t M, K, seg_n, w_row0, out_col0, y_stride, flags, tile_base, n_tiles; }
+      dp{kM, kK, kN, 0u, 0u, kN, 0u, 0u, 0u};
+  // Fail closed: neither a C++ nor an Objective-C exception may escape context construction.
+  try {
+    @autoreleasepool {
+      @try {
+      for (std::uint32_t bits : {4u, 8u}) {
+        DirectConfig cfg;
+        cfg.bits = bits;
+        cfg.gs = kGs;
+        cfg.tm = kM;
+        cfg.tn = kN;
+        cfg.sums_in_kernel = true;
+        const std::string src = build_qgemm_direct_source(cfg);
+        id<MTLComputePipelineState> pso = get_pipeline(
+            "qdprobe1_b" + std::to_string(bits), src.c_str(), "oxil_qgemm_direct", 40u);
+        const std::size_t w_bytes = std::size_t(kN) * kK * bits / 8u;
+        auto make = [&](std::size_t n) {
+          return [device_ newBufferWithLength:n options:MTLResourceStorageModeShared];
+        };
+        id<MTLBuffer> x = make(std::size_t(kM) * kK * 2u), w = make(w_bytes),
+            sc = make(std::size_t(kN) * kGroups * 2u), bi = make(std::size_t(kN) * kGroups * 2u),
+            y = make(std::size_t(kM) * kN * 2u);
+        if (!x || !w || !sc || !bi || !y) return false;
+        auto* xp = static_cast<std::uint16_t*>(x.contents);
+        auto* wp = static_cast<std::uint8_t*>(w.contents);
+        auto* sp = static_cast<std::uint16_t*>(sc.contents);
+        auto* bp = static_cast<std::uint16_t*>(bi.contents);
+        for (std::uint32_t i = 0; i < kM * kK; ++i) {
+          xp[i] = to_bf16(static_cast<float>((i * 37u) % 101u) / 50.0f - 1.0f);
+        }
+        for (std::size_t i = 0; i < w_bytes; ++i) wp[i] = static_cast<std::uint8_t>(i * 149u + 11u);
+        for (std::uint32_t i = 0; i < kN * kGroups; ++i) {
+          sp[i] = to_bf16(0.001f * static_cast<float>(1u + i % 7u));
+          bp[i] = to_bf16(0.01f * static_cast<float>(i % 5u) - 0.02f);
+        }
+        id<MTLCommandBuffer> cb = [queue_m3_ commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:x offset:0 atIndex:0];
+        [enc setBuffer:w offset:0 atIndex:1];
+        [enc setBuffer:sc offset:0 atIndex:2];
+        [enc setBuffer:bi offset:0 atIndex:3];
+        [enc setBuffer:y offset:0 atIndex:4];
+        [enc setBytes:&dp length:sizeof(dp) atIndex:5];
+        [enc setBuffer:x offset:0 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32u * kDirectSimdgroups, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return false;
+        const auto* yp = static_cast<const std::uint16_t*>(y.contents);
+        double diff = 0.0, norm = 0.0;
+        for (std::uint32_t r = 0; r < kM; ++r) {
+          for (std::uint32_t c = 0; c < kN; ++c) {
+            double acc = 0.0;
+            for (std::uint32_t j = 0; j < kK; ++j) {
+              const std::uint32_t q = (bits == 8u) ? wp[c * kK + j]
+                  : ((wp[c * (kK / 2u) + j / 2u] >> (4u * (j & 1u))) & 15u);
+              const std::uint32_t g = c * kGroups + j / kGs;
+              acc += double(from_bf16(xp[r * kK + j]))
+                  * (double(q) * double(from_bf16(sp[g])) + double(from_bf16(bp[g])));
+            }
+            const double d = double(from_bf16(yp[r * kN + c])) - acc;
+            diff += d * d;
+            norm += acc * acc;
+          }
+        }
+        if (!(std::sqrt(diff) <= 4e-3 * std::sqrt(norm))) {
+          std::fprintf(stderr, "[oxil-metal] warn: direct %u-bit QGEMM probe mismatch; disabled\n", bits);
+          return false;
+        }
+      }
+      return true;
+      } @catch (...) {
+        std::fprintf(stderr, "[oxil-metal] warn: direct QGEMM probe raised; disabled\n");
+        return false;
+      }
+    }
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[oxil-metal] warn: direct QGEMM unavailable: %s\n", e.what());
+    return false;
+  } catch (...) {
+    return false;
   }
 }
 
