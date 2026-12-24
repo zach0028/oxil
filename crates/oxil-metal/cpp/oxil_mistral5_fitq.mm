@@ -377,10 +377,10 @@ void m5_encode_fitq_moe_routed_tail(
   const auto& w1_s_psos = use_dual ? get_fitq_exec_psos(w1_code, 0) : w1_psos;
   const auto& w2_s_psos = use_dual ? ((w2_code == w1_code) ? w1_s_psos : get_fitq_exec_psos(w2_code, 0)) : w2_psos;
 
-  // Wave 1: Bucket active experts (BM=64 NAX / BM=32 MMA flat tiles, single||multi decode) || w1 rot!
+  // Wave 1: Bucket active experts (BM=32 NAX / MMA flat tiles, single||multi decode) || w1 rot!
   const M5MoeDedupParamsHost dp{
       T, e.moe_top_k, e.moe_latent_dim, e.moe_inter_dim,
-      e.relu2_clamp, 1.0f / e.relu2_clamp, e.moe_num_experts, use_nax ? 64u : (use_mma ? 32u : 1u)};
+      e.relu2_clamp, 1.0f / e.relu2_clamp, e.moe_num_experts, use_flat ? 32u : 1u};
   if (use_flat) {
     s.set_pipeline(psos.moe_bucket_slots);
     s.set_buffer(mk_buf(sc, L.ws9), 0u); s.set_buffer(mk_buf(sc, L.ws11), 1u);
@@ -724,7 +724,7 @@ void oxil_metal_m5_verify_fitq_moe(
 #endif
     const M5MoeDedupParamsHost dp{
         t, top_k, latent_dim, inter_dim, clamp_scale, 1.0f / clamp_scale, num_experts,
-        use_nax ? 64u : (use_mma ? 32u : split_k)};
+        use_flat ? 32u : split_k};
     if (use_flat) {
       s.set_pipeline(psos.moe_bucket_slots);
       s.set_buffer(mk_buf(ids_buf), 0u); s.set_buffer(mk_buf(tdesc_buf), 1u);

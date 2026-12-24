@@ -420,3 +420,5 @@ fn mistral5_oqh_standalone_json_and_v1_rejection() {
     assert!(OqhConfig::parse_from_object(&v1_json).is_err());
     assert!(validate_no_oqh_v1_keys(["layers.6.experts.0.w1.oqh_signs"]).is_err());
 }
+
+mod nax;
