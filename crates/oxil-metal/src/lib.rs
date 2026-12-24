@@ -8,6 +8,8 @@ mod ffi_m5;
 mod ffi_qgemm;
 /// Pure Direct Metal 3/4 Qwen4 chunked prefill FFI (`M = 1..512`, 74 MiB aliased scratch).
 pub mod ffi_qwen4_prefill;
+/// In-command-buffer GPU row pruning of dense logits (max -> 64-bin histogram -> gather).
+pub mod ffi_row_prune;
 /// Zero-readback GPU exact Top-K/Top-P/Min-P + Leviathan sampling (Metal 3.1 M1–M6).
 pub mod ffi_sampling;
 mod ffi_univ;
@@ -449,11 +451,7 @@ pub fn qwen4_forward_batch_step(
     compute_argmax: bool,
     prefer_metal4: bool,
 ) -> Result<Qwen4StepOut, MetalError> {
-    let (pe_b, pe_o, pe_f16, pe_in) = match (ple_emb, ple_inline) {
-        (Some((r, f)), _) => (r.mtl_buf, r.offset, f, &[][..]),
-        (None, Some((s, f))) => (0, 0, f, s),
-        (None, None) => (0, 0, false, &[][..]),
-    };
+    let (pe_b, pe_o, pe_f16, pe_in) = ple_args(ple_emb, ple_inline);
     let (lg_b, lg_o) = logits_out.map_or((0, 0), |r| (r.mtl_buf, r.offset));
     Ok(ffi::raw::oxil_metal_qwen4_forward_batch_step(
         plan,
@@ -469,6 +467,18 @@ pub fn qwen4_forward_batch_step(
         compute_argmax,
         prefer_metal4,
     )?)
+}
+
+/// Splits the two PLE sources into the `(buffer, offset, is_f16, inline)` arguments of a step.
+fn ple_args(
+    emb: Option<(RawBuf, bool)>,
+    inline: Option<(&[u16], bool)>,
+) -> (u64, u64, bool, &[u16]) {
+    match (emb, inline) {
+        (Some((r, f)), _) => (r.mtl_buf, r.offset, f, &[]),
+        (None, Some((s, f))) => (0, 0, f, s),
+        (None, None) => (0, 0, false, &[]),
+    }
 }
 
 /// Releases cached per-stream Metal 4 residency sets once a multi-stream batch drains to `B = 0`.

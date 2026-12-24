@@ -2,6 +2,7 @@
 #import "oxil_qwen4_batch_spec.hpp"
 #import "oxil_gpu_sampling.hpp"
 #import "oxil_qgemm.hpp"
+#import "oxil_row_prune.hpp"
 #include "oxil-metal/src/ffi.rs.h"
 #include "oxil-metal/src/ffi_sampling.rs.h"
 
@@ -27,6 +28,7 @@ inline bool same_mut_ref(std::uint64_t ba, std::uint64_t oa, std::uint64_t bb, s
 
 id<MTLBuffer> g_q4_batch_pen_buf = nil;
 id<MTLBuffer> g_q4_batch_mask_buf = nil;
+OxilRowPruner g_q4_row_pruner;  // Guarded by `qwen4_runtime().mu`.
 
 BufRef upload_shared_u32(
     __strong id<MTLBuffer>& cache,
@@ -52,6 +54,12 @@ struct Q4BatchSampleArgs {
   rust::Slice<const std::uint32_t> constraint_mask;
   std::uint32_t mask_words_per_row = 0u;
   GpuSampleEvalOut* out = nullptr;
+};
+
+struct Q4BatchPruneArgs {
+  rust::Slice<const float> cutoffs;
+  rust::Slice<const std::uint32_t> top_ks;
+  rust::Vec<std::uint64_t>* out = nullptr;
 };
 
 }  // namespace
@@ -110,7 +118,8 @@ Qwen4StepOut run_qwen4_batch_impl(
     std::uint64_t logits_out_off,
     bool compute_argmax,
     bool prefer_metal4,
-    const Q4BatchSampleArgs* sample_args) {
+    const Q4BatchSampleArgs* sample_args,
+    const Q4BatchPruneArgs* prune_args) {
   const bool want_sample = (sample_args != nullptr);
   const std::uint32_t n_layers = static_cast<std::uint32_t>(plan.layers.size());
   const std::uint32_t B = static_cast<std::uint32_t>(tok_ids.size());
@@ -121,6 +130,11 @@ Qwen4StepOut run_qwen4_batch_impl(
       plan.hc_count == 0u || plan.hc_count > 8u ||
       plan.final_hc.hc_lowrank + plan.hc_count > 1024u) {
     throw std::invalid_argument("oxil_metal_qwen4_forward_batch_step invalid batch/plan dimensions");
+  }
+  if (prune_args != nullptr && (want_sample || logits_out_buf == 0ULL ||
+                                prune_args->cutoffs.size() != B || prune_args->top_ks.size() != B)) {
+    throw std::invalid_argument(
+        "oxil_metal_qwen4_forward_batch_pruned needs a logits buffer and one plan per stream");
   }
   for (std::uint32_t a = 0u; a < B; ++a) {
     for (std::uint32_t b = a + 1u; b < B; ++b) {
@@ -327,6 +341,7 @@ Qwen4StepOut run_qwen4_batch_impl(
         std::max<std::uint64_t>(64ULL * 1024ULL, sample_upload_off + sample_shared_tail);
     OxilArena& arena = rt.ensure_arena(priv_need, shared_need);
     rt.ensure_plan_pinned(plan);
+    if (prune_args != nullptr) g_q4_row_pruner.reserve(B);
 
     const BufRef argmax_shared = arena.shared_ref(0ULL, 256ULL);
     std::uint64_t eff_ple_buf = ple_emb_buf;
@@ -463,6 +478,8 @@ Qwen4StepOut run_qwen4_batch_impl(
       if (rt.kick_m4) rt.kick_m4->collect_internal_buffers(engine_bufs);
       if (rt.body_m4) rt.body_m4->collect_internal_buffers(engine_bufs);
       if (rt.commit_m4) rt.commit_m4->collect_internal_buffers(engine_bufs);
+      // Held by every step once allocated, so pruned and unpruned steps share one residency set.
+      if (g_q4_row_pruner.buffer()) engine_bufs.push_back(g_q4_row_pruner.buffer());
 
       auto push_raw = [](std::vector<id<MTLBuffer>>& dst, std::uint64_t raw) {
         if (raw != 0ULL) dst.push_back((__bridge id<MTLBuffer>)reinterpret_cast<void*>(raw));
@@ -565,6 +582,13 @@ Qwen4StepOut run_qwen4_batch_impl(
     } else {
       encode_q4_lm_head_and_argmax(
           *cur_s, arena, plan, sc, B, logits_out_buf, logits_out_off, argmax_shared, compute_argmax);
+      if (prune_args != nullptr) {
+        cur_s->barrier();
+        const BufRef logits{logits_out_buf, logits_out_off, static_cast<std::uint64_t>(B) * V * 2ULL};
+        g_q4_row_pruner.encode(
+            *cur_s, logits, f16 ? kGpuSampleDtypeF16 : kGpuSampleDtypeBf16, B, V,
+            prune_args->cutoffs.data(), prune_args->top_ks.data());
+      }
     }
 
     if (kick_end > 0u && !both_m4) body_stream.wait_for(kick_stream);
@@ -572,6 +596,9 @@ Qwen4StepOut run_qwen4_batch_impl(
     if (kick_end > 0u) kick_stream.wait_and_check_committed();
     stream_guard.armed = false;
     rt.batch_res.clear_step();
+    if (prune_args != nullptr) {
+      g_q4_row_pruner.collect(B, prune_args->cutoffs.data(), *prune_args->out);
+    }
     if (prof_split) {
       stage_prof.ms[kProfLmHead] += body_stream.last_gpu_ms();
       stage_prof.calls[kProfLmHead] += 1u;
@@ -612,7 +639,23 @@ Qwen4StepOut oxil_metal_qwen4_forward_batch_step(
     std::uint64_t logits_out_off, bool compute_argmax, bool prefer_metal4) {
   return run_qwen4_batch_impl(
       plan, stream_ids, caches_flat, tok_ids, ple_emb_buf, ple_emb_off, ple_emb_is_f16,
-      ple_emb_inline, logits_out_buf, logits_out_off, compute_argmax, prefer_metal4, nullptr);
+      ple_emb_inline, logits_out_buf, logits_out_off, compute_argmax, prefer_metal4, nullptr,
+      nullptr);
+}
+
+Qwen4StepOut oxil_metal_qwen4_forward_batch_pruned(
+    const Qwen4PlanDesc& plan, rust::Slice<const std::uint64_t> stream_ids,
+    rust::Slice<const Qwen4LayerCacheDesc> caches_flat, rust::Slice<const std::uint32_t> tok_ids,
+    std::uint64_t ple_emb_buf, std::uint64_t ple_emb_off, bool ple_emb_is_f16,
+    rust::Slice<const std::uint16_t> ple_emb_inline, std::uint64_t logits_out_buf,
+    std::uint64_t logits_out_off, bool compute_argmax, bool prefer_metal4,
+    rust::Slice<const float> cutoffs, rust::Slice<const std::uint32_t> top_ks,
+    rust::Vec<std::uint64_t>& pruned) {
+  Q4BatchPruneArgs args{cutoffs, top_ks, &pruned};
+  return run_qwen4_batch_impl(
+      plan, stream_ids, caches_flat, tok_ids, ple_emb_buf, ple_emb_off, ple_emb_is_f16,
+      ple_emb_inline, logits_out_buf, logits_out_off, compute_argmax, prefer_metal4, nullptr,
+      &args);
 }
 
 GpuSampleEvalOut oxil_metal_qwen4_forward_batch_sampled(
@@ -641,7 +684,7 @@ GpuSampleEvalOut oxil_metal_qwen4_forward_batch_sampled(
   Q4BatchSampleArgs args{rows_host.data(), penalty_words, penalty_stride, constraint_mask, mask_words_per_row, &out};
   (void)run_qwen4_batch_impl(
       plan, stream_ids, caches_flat, tok_ids, ple_emb_buf, ple_emb_off, ple_emb_is_f16,
-      ple_emb_inline, 0ULL, 0ULL, false, prefer_metal4, &args);
+      ple_emb_inline, 0ULL, 0ULL, false, prefer_metal4, &args, nullptr);
   return out;
 }
 

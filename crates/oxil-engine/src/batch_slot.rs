@@ -460,14 +460,15 @@ pub(crate) fn finish_prefill_to_slot(
 
 /// Samples one next token per active stream using a 3-tier zero-copy pipeline:
 /// - Tier 0: Pure GPU `argmax_tokens[b]` for fast-greedy rows (`0` GPU pruner work).
-/// - Tier 1: Single batched `logits_tail_pruned_per_row` call for all sampled/grammar rows.
+/// - Tier 1: Candidates of all sampled/grammar rows, pruned inside the step's command buffer
+///   (`logits_tail_pruned_per_row` after a sequential fallback step).
 /// - Tier 2: Single-row `backend.slice` fallback only for rows that overflow Tier 1 or fail
 ///   grammar exactness proof (never penalizing sibling rows).
 pub(crate) fn sample_batch_rows(
     backend: &MlxBackend,
     tokenizer: &Qwen4Tokenizer,
     slots: &mut [ActiveSlot],
-    out: &BatchDecodeOut,
+    out: &mut BatchDecodeOut,
 ) -> Result<Vec<TokenId>, EngineError> {
     let batch_size = slots.len();
     let vocab_len = tokenizer.vocab_size();
@@ -492,7 +493,9 @@ pub(crate) fn sample_batch_rows(
         plans.push(plan);
     }
 
-    let mut pruned_rows = if any_gpu_prune {
+    let mut pruned_rows = if let Some(rows) = out.pruned.take() {
+        Some(rows)
+    } else if any_gpu_prune {
         let logits = out.logits.as_ref().ok_or_else(|| {
             EngineError::Model(oxil_models::ModelError::InvalidShape(
                 "missing batch logits for GPU tail pruning".into(),

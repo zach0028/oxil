@@ -628,5 +628,9 @@ mod direct_dense_moe_tests;
 mod direct_batch_tests;
 
 #[cfg(test)]
+#[path = "direct_batch_prune_tests.rs"]
+mod direct_batch_prune_tests;
+
+#[cfg(test)]
 #[path = "direct_prefill_tests.rs"]
 mod direct_prefill_tests;

@@ -4,6 +4,9 @@
 //! `HC`, `GDN in/out`, `QSA qkv/o`, `MoE`, `lm_head`) and concurrent per-stream stateful waves
 //! (`PLE conv`, `GDN`, ragged `QSA`/Quest) inside TWO Early-Kick Metal 3/4 Command Buffers.
 
+use oxil_backend::oxil_metal::ffi_row_prune::{
+    PrunedRows, RowPrune, qwen4_forward_batch_step_pruned,
+};
 use oxil_backend::oxil_metal::{self, Qwen4LayerCacheDesc, Qwen4PlanDesc, RawBuf};
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
 
@@ -67,6 +70,8 @@ pub struct BatchDecodeOut {
     pub argmax_tokens: Vec<TokenId>,
     /// Optional `[B, vocab_size]` logits tensor (`Some` when `LogitsOnly` or `LogitsAndArgmax`).
     pub logits: Option<Tensor>,
+    /// Candidates of every row of [`Self::logits`], pruned in the step's own command buffer.
+    pub pruned: Option<PrunedRows>,
     /// `true` when executed via the fused Direct Metal 3/4 batched kernel path.
     pub used_direct_metal: bool,
 }
@@ -90,6 +95,24 @@ impl Qwen4MoeModel {
         caches: &mut [&mut Qwen4Cache],
         mode: BatchLogitsMode,
     ) -> Result<BatchDecodeOut, ModelError> {
+        self.forward_batch_step_pruned(backend, stream_ids, tokens, caches, mode, None)
+    }
+
+    /// [`Self::forward_batch_step`] that also prunes every logits row per `prune` (one plan per
+    /// stream) inside the Direct Metal command buffer, so sampling needs no further GPU pass.
+    /// [`BatchDecodeOut::pruned`] stays `None` without logits or on the sequential fallback.
+    ///
+    /// # Errors
+    /// Fails on a shape mismatch or a Metal execution error.
+    pub fn forward_batch_step_pruned(
+        &self,
+        backend: &MlxBackend,
+        stream_ids: &[u64],
+        tokens: &[TokenId],
+        caches: &mut [&mut Qwen4Cache],
+        mode: BatchLogitsMode,
+        prune: Option<RowPrune<'_>>,
+    ) -> Result<BatchDecodeOut, ModelError> {
         let batch_size = tokens.len();
         if batch_size == 0 || stream_ids.len() != batch_size || caches.len() != batch_size {
             return Err(ModelError::InvalidShape(format!(
@@ -100,7 +123,7 @@ impl Qwen4MoeModel {
         }
         if batch_size <= DIRECT_BATCH_MAX_STREAMS
             && let Some(out) =
-                self.try_forward_batch_direct(backend, stream_ids, tokens, caches, mode)?
+                self.try_forward_batch_direct(backend, stream_ids, tokens, caches, mode, prune)?
         {
             return Ok(out);
         }
@@ -114,6 +137,7 @@ impl Qwen4MoeModel {
         tokens: &[TokenId],
         caches: &mut [&mut Qwen4Cache],
         mode: BatchLogitsMode,
+        prune: Option<RowPrune<'_>>,
     ) -> Result<Option<BatchDecodeOut>, ModelError> {
         let Some(plan) = self.resolve_direct_plan(backend)? else {
             return Ok(None);
@@ -150,18 +174,35 @@ impl Qwen4MoeModel {
 
         backend.sync_for_metal();
         let t3 = prof.then(std::time::Instant::now);
-        let step_out = oxil_metal::qwen4_forward_batch_step(
-            &plan,
-            stream_ids,
-            &caches_flat,
-            &tok_u32,
-            ple_arg,
-            ple_inline_arg,
-            logits_raw,
-            compute_argmax,
-            prefer_metal4_queue(),
-        )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        let prefer_m4 = prefer_metal4_queue();
+        let step = match (prune, logits_raw) {
+            (Some(request), Some(logits)) => qwen4_forward_batch_step_pruned(
+                &plan,
+                stream_ids,
+                &caches_flat,
+                &tok_u32,
+                ple_arg,
+                ple_inline_arg,
+                logits,
+                compute_argmax,
+                prefer_m4,
+                request,
+            )
+            .map(|(step, rows)| (step, Some(rows))),
+            _ => oxil_metal::qwen4_forward_batch_step(
+                &plan,
+                stream_ids,
+                &caches_flat,
+                &tok_u32,
+                ple_arg,
+                ple_inline_arg,
+                logits_raw,
+                compute_argmax,
+                prefer_m4,
+            )
+            .map(|step| (step, None)),
+        };
+        let (step_out, pruned) = step.map_err(|e| ModelError::InvalidShape(e.to_string()))?;
         let t4 = prof.then(std::time::Instant::now);
         drop(ple_holder);
 
@@ -186,6 +227,7 @@ impl Qwen4MoeModel {
         Ok(Some(BatchDecodeOut {
             argmax_tokens,
             logits: logits_tensor,
+            pruned,
             used_direct_metal: true,
         }))
     }
@@ -708,6 +750,7 @@ impl Qwen4MoeModel {
         Ok(BatchDecodeOut {
             argmax_tokens,
             logits,
+            pruned: None,
             used_direct_metal: false,
         })
     }

@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 
+use oxil_backend::oxil_metal::ffi_row_prune::RowPrune;
 use oxil_backend::{ComputeBackend, TokenId};
 use oxil_kv::ChunkReuseMode;
 use oxil_models::{
@@ -731,11 +732,24 @@ fn step_active_batch(
 ) -> Result<(), EngineError> {
     let vocab_len = rt.tokenizer.vocab_size();
     let (mut any_argmax, mut any_logits) = (false, false);
+    let (mut cutoffs, mut top_ks) = (Vec::new(), Vec::new());
     for slot in active.iter() {
-        match slot.batch_prune_plan(vocab_len) {
-            BatchPrunePlan::UseGpuArgmax => any_argmax = true,
-            BatchPrunePlan::GpuPrune { .. } | BatchPrunePlan::FullRowFallback => any_logits = true,
-        }
+        let (cutoff, top_k) = match slot.batch_prune_plan(vocab_len) {
+            BatchPrunePlan::UseGpuArgmax => {
+                any_argmax = true;
+                (-1.0, 0)
+            }
+            BatchPrunePlan::GpuPrune { cutoff, top_k } => {
+                any_logits = true;
+                (cutoff, u32::try_from(top_k).unwrap_or(u32::MAX))
+            }
+            BatchPrunePlan::FullRowFallback => {
+                any_logits = true;
+                (-1.0, 0)
+            }
+        };
+        cutoffs.push(cutoff);
+        top_ks.push(top_k);
     }
     let mode = match (any_logits, any_argmax) {
         (false, _) => BatchLogitsMode::ArgmaxOnly,
@@ -745,9 +759,13 @@ fn step_active_batch(
     let sids: Vec<u64> = active.iter().map(|s| s.stream_id).collect();
     let toks: Vec<TokenId> = active.iter().map(|s| s.next_input_token).collect();
     let mut caches: Vec<&mut Qwen4Cache> = active.iter_mut().map(|s| &mut s.cache).collect();
-    let out = rt
-        .model
-        .forward_batch_step(&rt.backend, &sids, &toks, &mut caches, mode)?;
+    let prune = cutoffs.iter().any(|&c| c >= 0.0).then_some(RowPrune {
+        cutoffs: &cutoffs,
+        top_ks: &top_ks,
+    });
+    let mut out =
+        rt.model
+            .forward_batch_step_pruned(&rt.backend, &sids, &toks, &mut caches, mode, prune)?;
     drop(caches);
     for (slot, &fed) in active.iter_mut().zip(&toks) {
         slot.committed_tokens.push(fed);
@@ -756,7 +774,7 @@ fn step_active_batch(
             slot.cache.materialize_quest(&rt.backend)?;
         }
     }
-    let sampled = sample_batch_rows(&rt.backend, &rt.tokenizer, active, &out)?;
+    let sampled = sample_batch_rows(&rt.backend, &rt.tokenizer, active, &mut out)?;
     drop(out);
     for idx in (0..active.len()).rev() {
         if !apply_sampled_token(&rt.tokenizer, &mut active[idx], sampled[idx]) {
