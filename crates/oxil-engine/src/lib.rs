@@ -1,5 +1,7 @@
 //! Inference scheduler, admission control, and Apple Silicon memory safety for `oxil`.
 
+mod batch_admission;
+mod batch_sample;
 mod batch_scheduler;
 mod batch_slot;
 mod batch_spec;
@@ -17,6 +19,8 @@ mod grammar_schema_mask;
 mod grammar_tests;
 mod grammar_tool;
 mod grammar_types;
+mod hot_anchor;
+mod hot_park;
 mod hot_pool;
 mod hot_prefill;
 mod media_cache;

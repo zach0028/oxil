@@ -11,7 +11,9 @@ use oxil_models::{
     KvQuantMode, MtpDraftModel, Qwen4Cache, Qwen4MoeModel,
 };
 
-use crate::hot_pool::{HotSessionPool, PoolDecision};
+use crate::hot_anchor::{MediaSpans, SlotMeta, retain_checkpoints};
+use crate::hot_park::{PoolTake, take_warm};
+use crate::hot_pool::HotSessionPool;
 use crate::memory::{
     MemoryGuard, MemoryPressureLevel, current_phys_footprint, macos_vm_pressure_level,
 };
@@ -66,6 +68,8 @@ pub(crate) struct PrefillRun {
     pub(crate) hot_miss_reason: &'static str,
     pub(crate) diverged_at: Option<usize>,
     pub(crate) prior_checkpoints: Vec<HotCheckpoint>,
+    /// Routing metadata of the session this turn resumed (default on a miss).
+    pub(crate) prior_meta: SlotMeta,
 }
 
 impl PrefillRun {
@@ -113,87 +117,44 @@ pub(crate) fn run_adaptive_prefill(
         flat_tokens.len() + max_tokens.min(PRE_RESERVE_OUTPUT_CAP) + HOT_SESSION_HEADROOM;
     let ssd_prefix_tokens = planned_ssd_prefix_tokens(store, model_id, &chunk_refs);
 
-    let (preserve_existing_hot, hot_miss_reason, diverged_at) =
-        match hot_pool.decide(flat_tokens, ssd_prefix_tokens) {
-            PoolDecision::HotLive { slot_idx } => {
-                let hot = hot_pool.take_slot(slot_idx);
-                let matched = hot.live_tokens.len();
-                return finish_hot_delta(
-                    backend,
-                    model,
-                    mtp,
-                    dflash,
-                    model_id,
-                    kv_mode,
-                    store,
-                    hot,
-                    &chunk_refs,
-                    flat_tokens.len(),
-                    matched,
-                    reserve_total,
-                    0,
-                    "hot_live",
-                    None,
-                );
-            }
-            PoolDecision::HotRewind {
-                slot_idx,
-                cp_idx,
-                diverged_at: lcp,
-            } => {
-                let mut hot = hot_pool.take_slot(slot_idx);
-                let matched = hot.checkpoints[cp_idx].token_len;
-                let rewind_tokens = hot.live_tokens.len().saturating_sub(matched);
-                hot.cache.restore_hot(&hot.checkpoints[cp_idx].snap);
-                if let (Some(ms), Some(ms_snap)) = (
-                    hot.mtp_state.as_mut(),
-                    hot.checkpoints[cp_idx].mtp_snap.as_ref(),
-                ) {
-                    ms.restore(ms_snap);
-                }
-                if let (Some(ring), Some(df_snap)) = (
-                    hot.dflash_ring.as_mut(),
-                    hot.checkpoints[cp_idx].dflash_snap.as_ref(),
-                ) {
-                    ring.restore(df_snap);
-                }
-                hot.checkpoints.truncate(cp_idx + 1);
-                return finish_hot_delta(
-                    backend,
-                    model,
-                    mtp,
-                    dflash,
-                    model_id,
-                    kv_mode,
-                    store,
-                    hot,
-                    &chunk_refs,
-                    flat_tokens.len(),
-                    matched,
-                    reserve_total,
-                    rewind_tokens,
-                    "hot_rewind",
-                    Some(lcp),
-                );
-            }
-            PoolDecision::Miss {
-                diverged_at,
-                parked_side,
-                reason,
-            } => {
-                // Release Metal 4 transient residency before evicting cached KV/ring buffers into MLX.
-                oxil_backend::oxil_metal::clear_transient_residency();
-                let evicted = if parked_side {
-                    hot_pool.evict_lru_for_parked_side(flat_tokens.len(), kv_mode)
-                } else {
-                    hot_pool.evict_for_new_slot(flat_tokens.len(), kv_mode)
-                };
-                if evicted {
-                    backend.clear_cache();
-                }
-                (parked_side, reason, diverged_at)
-            }
-        };
+    let take = take_warm(
+        backend,
+        hot_pool,
+        flat_tokens,
+        ssd_prefix_tokens,
+        &MediaSpans::default(),
+        kv_mode,
+    );
+    let (preserve_existing_hot, hot_miss_reason, diverged_at) = match take {
+        PoolTake::Hit(warm) => {
+            let mut hot = warm.hot;
+            ensure_drafters(&mut hot, mtp, dflash, kv_mode);
+            let mut run = finish_hot_delta(
+                backend,
+                model,
+                mtp,
+                dflash,
+                model_id,
+                kv_mode,
+                store,
+                hot,
+                &chunk_refs,
+                flat_tokens.len(),
+                warm.matched,
+                reserve_total,
+                warm.rewind_tokens,
+                warm.cache_mode,
+                warm.diverged_at,
+            )?;
+            run.prior_meta = warm.meta;
+            return Ok(run);
+        }
+        PoolTake::Miss {
+            side,
+            reason,
+            diverged_at,
+        } => (side, reason, diverged_at),
+    };
 
     // Ephemeral side calls never reach the SSD.
     store.set_ssd_record_allowed(!preserve_existing_hot);
@@ -308,16 +269,55 @@ pub(crate) fn run_adaptive_prefill(
                 dflash_snap: c.dflash_snap,
             })
             .collect(),
+        prior_meta: SlotMeta::default(),
     })
 }
 
-fn push_checkpoint(
+/// Restores checkpoint `cp_idx`. A drafter without a snapshot there would be left ahead of the
+/// cache, so it is dropped (and recreated by [`ensure_drafters`]).
+pub(crate) fn rewind_to(hot: &mut HotSession, cp_idx: usize) {
+    let cp = &hot.checkpoints[cp_idx];
+    hot.cache.restore_hot(&cp.snap);
+    match (hot.mtp_state.as_mut(), cp.mtp_snap.as_ref()) {
+        (Some(state), Some(snap)) => state.restore(snap),
+        _ => hot.mtp_state = None,
+    }
+    match (hot.dflash_ring.as_mut(), cp.dflash_snap.as_ref()) {
+        (Some(ring), Some(snap)) => ring.restore(snap),
+        _ => hot.dflash_ring = None,
+    }
+    hot.checkpoints.truncate(cp_idx + 1);
+}
+
+/// Gives a resumed session fresh drafter state where it has none (batch-parked or desynced).
+/// As in cold serving, `MTP` state is only kept when `DFlash2` is not loaded.
+pub(crate) fn ensure_drafters(
+    hot: &mut HotSession,
+    mtp: Option<&MtpDraftModel>,
+    dflash: Option<&DFlash2DraftModel>,
+    kv_mode: KvQuantMode,
+) {
+    let len = hot.cache.offset();
+    if let Some(df) = dflash
+        && hot.dflash_ring.is_none()
+    {
+        let mut ring = df.new_ring();
+        ring.advance_skipped_prefix(len);
+        hot.dflash_ring = Some(ring);
+    }
+    if mtp.is_some() && dflash.is_none() && hot.mtp_state.is_none() {
+        hot.mtp_state = Some(HotMtpState::new(kv_mode));
+    }
+}
+
+/// Inserts or refreshes the checkpoint at `token_len`, keeping the ring sorted. Callers bound
+/// the ring with [`retain_checkpoints`] once every checkpoint of the turn is in.
+pub(crate) fn push_checkpoint(
     checkpoints: &mut Vec<HotCheckpoint>,
     token_len: usize,
     snap: HotSessionSnapshot,
     mtp_snap: Option<HotMtpSnap>,
     dflash_snap: Option<DFlashKvSnap>,
-    max_checkpoints: usize,
 ) {
     if token_len == 0 {
         return;
@@ -335,11 +335,6 @@ fn push_checkpoint(
         dflash_snap,
     });
     checkpoints.sort_by_key(|c| c.token_len);
-    let cap = max_checkpoints.max(1);
-    if checkpoints.len() > cap {
-        let drop_n = checkpoints.len() - cap;
-        checkpoints.drain(..drop_n);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -355,6 +350,7 @@ pub(crate) fn save_hot_session(
     prefill_tokens: Vec<TokenId>,
     prefill_snap: PrefillSnap,
     rewind_to_prefill: bool,
+    meta: SlotMeta,
 ) -> Result<(), EngineError> {
     if preserve_existing_hot {
         return Ok(());
@@ -386,7 +382,6 @@ pub(crate) fn save_hot_session(
     } else {
         live_tokens
     };
-    let max_checkpoints = hot_pool.max_checkpoints();
     checkpoints.retain(|c| c.token_len <= final_tokens.len());
     push_checkpoint(
         &mut checkpoints,
@@ -394,7 +389,6 @@ pub(crate) fn save_hot_session(
         cache_snap,
         mtp_snap,
         dflash_snap,
-        max_checkpoints,
     );
     if should_capture_reply_checkpoint(
         rewind_to_prefill,
@@ -411,20 +405,28 @@ pub(crate) fn save_hot_session(
             end_snap,
             end_mtp,
             end_dflash,
-            max_checkpoints,
         );
     }
-    hot_pool.push_mru(HotSession {
-        cache,
-        mtp_state,
-        dflash_ring,
-        live_tokens: final_tokens,
-        checkpoints,
-    });
+    retain_checkpoints(
+        &mut checkpoints,
+        final_tokens.len(),
+        &meta,
+        hot_pool.max_checkpoints(),
+    );
+    hot_pool.push_mru_with(
+        HotSession {
+            cache,
+            mtp_state,
+            dflash_ring,
+            live_tokens: final_tokens,
+            checkpoints,
+        },
+        meta,
+    );
     Ok(())
 }
 
-const fn should_capture_reply_checkpoint(
+pub(crate) const fn should_capture_reply_checkpoint(
     rewind_to_prefill: bool,
     final_len: usize,
     prefill_len: usize,
@@ -436,7 +438,11 @@ const fn should_capture_reply_checkpoint(
     !tight_pool || final_len.saturating_sub(prefill_len) >= MIN_REPLY_CHECKPOINT_DELTA
 }
 
-fn planned_ssd_prefix_tokens(store: &HypicStore, model_id: &str, chunks: &[&[TokenId]]) -> usize {
+pub(crate) fn planned_ssd_prefix_tokens(
+    store: &HypicStore,
+    model_id: &str,
+    chunks: &[&[TokenId]],
+) -> usize {
     if chunks.len() <= 1 {
         return 0;
     }
@@ -498,6 +504,7 @@ pub(crate) fn finish_hot_delta(
         hot_miss_reason: "none",
         diverged_at,
         prior_checkpoints: hot.checkpoints,
+        prior_meta: SlotMeta::default(),
     })
 }
 

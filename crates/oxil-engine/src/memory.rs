@@ -511,6 +511,19 @@ pub fn est_stream_cache_bytes(
     FIXED_RECURRENT_BYTES.saturating_add(reserved.saturating_mul(bytes_per_tok))
 }
 
+/// Zero-copy GDN/PLE anchor a batch stream pins at its prompt end; the first decode step detaches
+/// it from the live recurrent state, so it is charged on top of the live stream.
+const BATCH_ANCHOR_BYTES: u64 = 72 * 1024 * 1024;
+
+/// [`est_stream_cache_bytes`] plus the hot-pool anchor the stream carries.
+pub(crate) fn est_batch_stream_bytes(
+    prompt_tokens: usize,
+    max_tokens: usize,
+    kv_mode: KvQuantMode,
+) -> u64 {
+    est_stream_cache_bytes(prompt_tokens, max_tokens, kv_mode).saturating_add(BATCH_ANCHOR_BYTES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,14 +4,17 @@
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use oxil_backend::{ComputeBackend, MlxBackend, TokenId};
+use oxil_backend::{ComputeBackend, TokenId};
 use oxil_models::{
-    BatchDecodeOut, ChunkedPrefillDone, ChunkedPrefillDriver, DFlashKvRing, MtpDecodeStats,
-    Qwen4Cache, Qwen4Tokenizer, apply_preserve_thinking, collect_message_media,
+    ChunkedPrefillDone, ChunkedPrefillDriver, DFlashKvRing, MtpDecodeStats, Qwen4Cache,
+    apply_preserve_thinking, collect_message_media,
 };
 
+pub(crate) use crate::batch_sample::{apply_sampled_token, sample_batch_rows};
 use crate::emitter::StreamEmitter;
-use crate::grammar::{ConstrainedDecoder, ThinkStep};
+use crate::grammar::ConstrainedDecoder;
+use crate::hot_anchor::{MediaSpans, ends_with_user_turn};
+use crate::hot_park::{ParkState, PoolRoute, park_batch_slot, start_batch_prefill};
 use crate::media_cache::{PreparedMultimodal, prepare_multimodal_inputs, run_multimodal_prefill};
 use crate::memory::{MemoryPressureLevel, current_phys_footprint};
 use crate::reclaim::{
@@ -58,6 +61,8 @@ pub(crate) struct ActiveSlot {
     pub(crate) dflash_ring: Option<DFlashKvRing>,
     pub(crate) accept_ema: f32,
     pub(crate) pending_draft: Vec<TokenId>,
+    /// What returns this stream's session to the hot pool when it finishes.
+    pub(crate) park: ParkState,
 }
 
 impl ActiveSlot {
@@ -102,6 +107,10 @@ pub(crate) struct InflightPrefill {
     pub(crate) max_tokens: usize,
     pub(crate) constrained: Option<ConstrainedDecoder>,
     pub(crate) driver: PrefillDriverKind,
+    pub(crate) park: ParkState,
+    pub(crate) route: PoolRoute,
+    pub(crate) media: MediaSpans,
+    pub(crate) user_turn: bool,
 }
 
 impl InflightPrefill {
@@ -217,20 +226,26 @@ pub(crate) fn prepare_inflight_prefill(
     }
 
     let t_plan = Instant::now();
-    let driver = if let Some(prep) = mm_prep {
-        PrefillDriverKind::Multimodal(Box::new(prep))
+    let user_turn = ends_with_user_turn(effective_messages);
+    let (driver, park, route, media) = if let Some(prep) = mm_prep {
+        // The pool is consulted when the multimodal prefill runs.
+        let route = PoolRoute {
+            hot_mode: None,
+            matched: 0,
+            rewind_tokens: 0,
+            miss_reason: "batch",
+            diverged_at: None,
+        };
+        let media = prep.media.clone();
+        let driver = PrefillDriverKind::Multimodal(Box::new(prep));
+        (driver, ParkState::default(), route, media)
     } else {
-        match ChunkedPrefillDriver::start(
-            &rt.model,
-            &rt.backend,
-            &rt.cache_namespace,
-            chunks,
-            &mut rt.store,
-            rt.kv_mode,
-            max_tokens,
-        ) {
-            Ok(d) => PrefillDriverKind::Text(Box::new(d)),
-            Err(e) => return Err((e.into(), job, inflight_guard, active_guard, turn_had_media)),
+        match start_batch_prefill(rt, chunks, &flat_tokens, max_tokens) {
+            Ok((d, park, route)) => {
+                let driver = PrefillDriverKind::Text(Box::new(d));
+                (driver, park, route, MediaSpans::default())
+            }
+            Err(e) => return Err((e, job, inflight_guard, active_guard, turn_had_media)),
         }
     };
     let prefill_secs = t_plan.elapsed().as_secs_f64();
@@ -250,7 +265,27 @@ pub(crate) fn prepare_inflight_prefill(
         max_tokens,
         constrained,
         driver,
+        park,
+        route,
+        media,
+        user_turn,
     })
+}
+
+/// Drops a cancelled prefill. A warm one had claimed a pooled session, which goes back at the
+/// length it resumed from.
+pub(crate) fn release_inflight_prefill(rt: &mut WorkerRuntime, prefill: InflightPrefill) {
+    let PrefillDriverKind::Text(driver) = prefill.driver else {
+        return;
+    };
+    let park = prefill.park;
+    let (Some(_), Some(cache)) = (park.anchor.as_ref(), driver.into_cache()) else {
+        return;
+    };
+    let tokens = prefill.flat_tokens[..park.prompt_len].to_vec();
+    if let Err(err) = park_batch_slot(&rt.backend, &mut rt.hot_pool, cache, tokens, park, true) {
+        tracing::warn!(%err, "could not re-park a cancelled warm prefill");
+    }
 }
 
 /// Steps an [`InflightPrefill`] by at most one sub-chunk (`<= sub_chunk_budget` tokens).
@@ -281,6 +316,16 @@ pub(crate) fn step_inflight_prefill(
                 prep,
                 prefill.max_tokens,
             )?;
+            prefill.park.side = run.preserve_existing_hot;
+            prefill.park.prior = run.prior_checkpoints;
+            prefill.park.meta = run.prior_meta;
+            prefill.route = PoolRoute {
+                hot_mode: run.hot_hit.then_some(run.cache_mode),
+                matched: if run.hot_hit { run.prefix_reused } else { 0 },
+                rewind_tokens: run.hot_rewind_tokens,
+                miss_reason: run.hot_miss_reason,
+                diverged_at: run.diverged_at,
+            };
             Some(ChunkedPrefillDone {
                 logits: run.logits,
                 cache: run.cache,
@@ -356,13 +401,13 @@ pub(crate) fn finish_prefill_to_slot(
         ssd_hydrated: done.ssd_hydrated_chunks,
         ssd_recorded: done.ssd_recorded_chunks,
         ssd_total_bytes: rt.store.ssd_bytes_approx(),
-        hot_hit: false,
-        parked_hot: false,
-        hot_rewind_tokens: 0,
+        hot_hit: prefill.route.hot_mode.is_some(),
+        parked_hot: prefill.park.side,
+        hot_rewind_tokens: prefill.route.rewind_tokens,
         hot_checkpoints: 0,
-        cache_mode: done.cache_mode,
-        hot_miss_reason: "batch",
-        diverged_at: None,
+        cache_mode: prefill.route.hot_mode.unwrap_or(done.cache_mode),
+        hot_miss_reason: prefill.route.miss_reason,
+        diverged_at: prefill.route.diverged_at,
     };
 
     let t_first = Instant::now();
@@ -417,6 +462,15 @@ pub(crate) fn finish_prefill_to_slot(
         r.advance_skipped_prefix(prompt_tokens);
         r
     });
+    // Anchored before the first decode step, which copies every buffer the snapshot shares.
+    let mut park = prefill.park;
+    park.seal(
+        &done.cache,
+        prompt_tokens,
+        prefill.route.matched,
+        prefill.media,
+        prefill.user_turn,
+    );
     let slot = ActiveSlot {
         stream_id,
         job: prefill.job,
@@ -449,6 +503,7 @@ pub(crate) fn finish_prefill_to_slot(
         dflash_ring,
         accept_ema: 3.0,
         pending_draft: Vec::new(),
+        park,
     };
 
     if !keep_going || slot.remaining_tokens() == 0 {
@@ -456,235 +511,6 @@ pub(crate) fn finish_prefill_to_slot(
         return None;
     }
     Some(slot)
-}
-
-/// Samples one next token per active stream using a 3-tier zero-copy pipeline:
-/// - Tier 0: Pure GPU `argmax_tokens[b]` for fast-greedy rows (`0` GPU pruner work).
-/// - Tier 1: Single batched `logits_tail_pruned_per_row` call for all sampled/grammar rows.
-/// - Tier 2: Single-row `backend.slice` fallback only for rows that overflow Tier 1 or fail
-///   grammar exactness proof (never penalizing sibling rows).
-pub(crate) fn sample_batch_rows(
-    backend: &MlxBackend,
-    tokenizer: &Qwen4Tokenizer,
-    slots: &mut [ActiveSlot],
-    out: &BatchDecodeOut,
-) -> Result<Vec<TokenId>, EngineError> {
-    let batch_size = slots.len();
-    let vocab_len = tokenizer.vocab_size();
-    let mut plans = Vec::with_capacity(batch_size);
-    let mut cutoffs = Vec::with_capacity(batch_size);
-    let mut top_ks = Vec::with_capacity(batch_size);
-    let mut any_gpu_prune = false;
-
-    for slot in slots.iter() {
-        let plan = slot.batch_prune_plan(vocab_len);
-        match plan {
-            BatchPrunePlan::GpuPrune { cutoff, top_k } => {
-                any_gpu_prune = true;
-                cutoffs.push(cutoff);
-                top_ks.push(top_k);
-            }
-            BatchPrunePlan::UseGpuArgmax | BatchPrunePlan::FullRowFallback => {
-                cutoffs.push(-1.0);
-                top_ks.push(0);
-            }
-        }
-        plans.push(plan);
-    }
-
-    let mut pruned_rows = if any_gpu_prune {
-        let logits = out.logits.as_ref().ok_or_else(|| {
-            EngineError::Model(oxil_models::ModelError::InvalidShape(
-                "missing batch logits for GPU tail pruning".into(),
-            ))
-        })?;
-        Some(backend.logits_tail_pruned_per_row(logits, &cutoffs, &top_ks)?)
-    } else {
-        None
-    };
-
-    let mut results = Vec::with_capacity(batch_size);
-    for (b, slot) in slots.iter_mut().enumerate() {
-        // Defer `seen_tokens` recording for Phase A constrained slots until `preview_think_token`
-        // accepts the token (preventing `RejectAndForceClose` from poisoning `presence_penalty`).
-        let is_phase_a = slot
-            .constrained
-            .as_ref()
-            .is_some_and(ConstrainedDecoder::is_think_phase);
-        let is_phase_b = slot
-            .constrained
-            .as_ref()
-            .is_some_and(|d| !d.is_think_phase());
-        let tok = match plans[b] {
-            BatchPrunePlan::UseGpuArgmax => {
-                let t = *out.argmax_tokens.get(b).ok_or_else(|| {
-                    EngineError::Model(oxil_models::ModelError::InvalidShape(
-                        "missing GPU argmax token for batch row".into(),
-                    ))
-                })?;
-                if !is_phase_a && slot.sampler.params().has_presence_penalty() {
-                    slot.sampler.record_external_token(t);
-                }
-                t
-            }
-            BatchPrunePlan::GpuPrune { cutoff, top_k } => {
-                let row_opt = pruned_rows
-                    .as_mut()
-                    .and_then(|v| v.get_mut(b))
-                    .and_then(Option::take);
-                let tier1 = match (row_opt, is_phase_b) {
-                    (Some(row), true) => slot.constrained.as_ref().and_then(|dec| {
-                        dec.try_sample_from_pruned_row(
-                            &row,
-                            cutoff,
-                            top_k,
-                            &mut slot.sampler,
-                            tokenizer,
-                        )
-                    }),
-                    (Some(row), false) => slot
-                        .sampler
-                        .sample_from_pruned_row_opt_record(row, !is_phase_a),
-                    (None, _) => None,
-                };
-                match tier1 {
-                    Some(t) => t,
-                    None => sample_single_row_tier2(
-                        backend,
-                        tokenizer,
-                        slot,
-                        out,
-                        b,
-                        is_phase_b,
-                        !is_phase_a,
-                    )?,
-                }
-            }
-            BatchPrunePlan::FullRowFallback => {
-                sample_single_row_tier2(backend, tokenizer, slot, out, b, is_phase_b, !is_phase_a)?
-            }
-        };
-        results.push(tok);
-    }
-    Ok(results)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sample_single_row_tier2(
-    backend: &MlxBackend,
-    tokenizer: &Qwen4Tokenizer,
-    slot: &mut ActiveSlot,
-    out: &BatchDecodeOut,
-    row_idx: usize,
-    is_phase_b: bool,
-    record_seen: bool,
-) -> Result<TokenId, EngineError> {
-    let logits = out.logits.as_ref().ok_or_else(|| {
-        EngineError::Model(oxil_models::ModelError::InvalidShape(
-            "missing batch logits for Tier 2 row fallback".into(),
-        ))
-    })?;
-    let shape = logits.shape();
-    let row_i32 = i32::try_from(row_idx).map_err(|_| {
-        EngineError::Model(oxil_models::ModelError::InvalidShape(
-            "batch row index overflows i32".into(),
-        ))
-    })?;
-    let vocab_i32 = i32::try_from(*shape.last().unwrap_or(&0)).map_err(|_| {
-        EngineError::Model(oxil_models::ModelError::InvalidShape(
-            "vocab overflows i32".into(),
-        ))
-    })?;
-    let row_slice = if shape.len() == 2 {
-        backend.slice(logits, &[row_i32, 0], &[row_i32 + 1, vocab_i32])?
-    } else {
-        backend.slice(logits, &[0, row_i32, 0], &[1, row_i32 + 1, vocab_i32])?
-    };
-    let mut vals = row_slice.to_vec_f32()?;
-    if slot.exclude_eos_next_step {
-        slot.exclude_eos_next_step = false;
-        for &eos in tokenizer.eos_ids() {
-            if let Some(v) = vals.get_mut(eos.0 as usize) {
-                *v = f32::NEG_INFINITY;
-            }
-        }
-    }
-    if is_phase_b && let Some(dec) = slot.constrained.as_ref() {
-        return Ok(dec.sample_from_full_row(&vals, &mut slot.sampler, tokenizer));
-    }
-    Ok(slot
-        .sampler
-        .sample_from_slice_opt_record(&vals, record_seen))
-}
-
-/// Applies `sampled` to `slot` (including grammar Phase A/B transition without KV rollback) and
-/// returns `true` if `slot` should remain active for the next decode step.
-pub(crate) fn apply_sampled_token(
-    tokenizer: &Qwen4Tokenizer,
-    slot: &mut ActiveSlot,
-    sampled: TokenId,
-) -> bool {
-    if let Some(ref mut dec) = slot.constrained {
-        if dec.is_think_phase() {
-            let emit_tok = match dec.preview_think_token(tokenizer, sampled) {
-                ThinkStep::Allow | ThinkStep::TransitionClean => {
-                    let _ = dec.advance_token(tokenizer, sampled);
-                    sampled
-                }
-                ThinkStep::RejectAndForceClose => {
-                    // `sampled` has NOT been fed into `slot.cache` yet, so substituting `</think>`
-                    // requires zero KV/GDN rollback!
-                    if let Some(close_tok) = tokenizer.think_close_id() {
-                        let _ = dec.advance_token(tokenizer, close_tok);
-                        close_tok
-                    } else {
-                        let _ = dec.advance_token(tokenizer, sampled);
-                        sampled
-                    }
-                }
-            };
-            slot.sampler.record_external_token(emit_tok);
-            slot.next_input_token = emit_tok;
-            let keep = slot.emitter.push_token(tokenizer, emit_tok);
-            return keep && slot.remaining_tokens() > 0;
-        }
-        slot.constrained_steps += 1;
-        let _ = dec.advance_token(tokenizer, sampled);
-        slot.next_input_token = sampled;
-        let keep = slot.emitter.push_token(tokenizer, sampled);
-        return keep && slot.remaining_tokens() > 0;
-    }
-
-    if !slot.job.req.tools.is_empty()
-        && tokenizer.is_eos(sampled)
-        && !slot.emitter.has_visible_output_or_tool()
-        && !slot.did_empty_eos_recovery
-        && slot.remaining_tokens() > 1
-    {
-        slot.did_empty_eos_recovery = true;
-        slot.sampler.unrecord_token(sampled);
-        let bridge = if slot.emitter.is_in_think() {
-            tokenizer.think_close_id()
-        } else {
-            tokenizer.encode_segment("\n", false).first().copied()
-        };
-        if let Some(emit_tok) = bridge {
-            slot.exclude_eos_next_step = true;
-            tracing::warn!(
-                req_id = slot.job.req.id.0,
-                was_in_think = slot.emitter.is_in_think(),
-                "recovered from premature empty EOS on batched tool-enabled turn"
-            );
-            slot.sampler.record_external_token(emit_tok);
-            slot.next_input_token = emit_tok;
-            let keep = slot.emitter.push_token(tokenizer, emit_tok);
-            return keep && slot.remaining_tokens() > 0;
-        }
-    }
-
-    slot.next_input_token = sampled;
-    let keep = slot.emitter.push_token(tokenizer, sampled);
-    keep && slot.remaining_tokens() > 0
 }
 
 /// Flushes `slot`, records structured telemetry, releases its active/inflight guards, and emits the
@@ -698,10 +524,30 @@ pub(crate) fn finalize_slot(rt: &mut WorkerRuntime, mut slot: ActiveSlot, force_
     }
     let live_kv_bytes = slot.cache.kv_nbytes();
     let live_indexer_bytes = slot.cache.indexer_nbytes();
-    // Release per-stream Metal 4 residency before dropping `slot.cache` so MLX never recycles a
-    // freed KV/GDN MTLBuffer while it is still committed in `OxilBatchResidency`.
+    // Release per-stream Metal 4 residency before `slot.cache` moves or drops so MLX never
+    // recycles a freed KV/GDN MTLBuffer while it is still committed in `OxilBatchResidency`.
     oxil_models::Qwen4MoeModel::clear_direct_batch_residency();
-    drop((slot.cache, slot.dflash_ring));
+    drop(slot.dflash_ring);
+    // An asynchronous verify commit may still be writing this cache: wait before parking it.
+    let parked = match oxil_backend::oxil_metal::qwen4_sync() {
+        Ok(()) => park_batch_slot(
+            &rt.backend,
+            &mut rt.hot_pool,
+            slot.cache,
+            std::mem::take(&mut slot.committed_tokens),
+            std::mem::take(&mut slot.park),
+            cancelled,
+        ),
+        Err(err) => {
+            tracing::warn!(%err, "GPU sync failed; dropping batch session");
+            Ok(false)
+        }
+    };
+    match parked {
+        Ok(true) => slot.cache_summary.hot_checkpoints = rt.hot_pool.last_active_checkpoints(),
+        Ok(false) => {}
+        Err(err) => tracing::warn!(%err, "could not park batch session"),
+    }
 
     let finish_reason = slot
         .emitter

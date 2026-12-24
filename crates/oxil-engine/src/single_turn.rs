@@ -12,6 +12,8 @@ use crate::batch_slot::ActiveSlot;
 use crate::decode_dispatch::{run_constrained_decode_loop_yieldable, run_decode_loop_yieldable};
 use crate::emitter::StreamEmitter;
 use crate::grammar::{ConstrainedDecoder, ThinkStep};
+use crate::hot_anchor::{MediaSpans, ends_with_user_turn, turn_meta};
+use crate::hot_park::ParkState;
 use crate::hot_prefill::{run_adaptive_prefill, save_hot_session};
 use crate::media_cache::{prepare_multimodal_inputs, run_multimodal_prefill};
 use crate::memory::{MemoryPressureLevel, current_phys_footprint};
@@ -181,6 +183,17 @@ pub(crate) fn run_single_turn(
         Ok(p) => p,
         Err(e) => return Err((e, job, inflight_guard, active_guard, turn_had_media)),
     };
+    let media = mm_prep
+        .as_ref()
+        .map_or_else(MediaSpans::default, |p| p.media.clone());
+    let matched = if prefill.hot_hit {
+        prefill.prefix_reused
+    } else {
+        0
+    };
+    let user_turn = ends_with_user_turn(effective_messages);
+    let prior_meta = std::mem::take(&mut prefill.prior_meta);
+    let meta = turn_meta(&prior_meta, media, prompt_tokens, matched, user_turn);
     let _transient_res_guard = TransientResidencyGuard;
     let (prefill_ms, ssd_hydrate_ms) = (
         t_pre.elapsed().as_secs_f64() * 1_000.0,
@@ -243,8 +256,14 @@ pub(crate) fn run_single_turn(
             prefill.dflash_ring,
             committed_tokens.len(),
         );
-        drop(prefill_snap);
-        drop(prefill.prior_checkpoints);
+        // The first batched step copies every buffer the carried snapshots share.
+        let park = ParkState::promoted(
+            prefill_snap,
+            prefill.prior_checkpoints,
+            meta,
+            prefill.preserve_existing_hot,
+            prompt_tokens,
+        );
         let stream_id = rt.next_stream_id;
         rt.next_stream_id = rt.next_stream_id.wrapping_add(1).max(1);
         return Ok(SingleTurnResult::Promoted(Box::new(ActiveSlot {
@@ -279,6 +298,7 @@ pub(crate) fn run_single_turn(
             dflash_ring,
             accept_ema: 3.0,
             pending_draft: Vec::new(),
+            park,
         })));
     }
 
@@ -539,8 +559,14 @@ pub(crate) fn run_single_turn(
             keep_ring,
             committed_tokens.len(),
         );
-        drop(prefill_snap);
-        drop(prefill.prior_checkpoints);
+        // The first batched step copies every buffer the carried snapshots share.
+        let park = ParkState::promoted(
+            prefill_snap,
+            prefill.prior_checkpoints,
+            meta,
+            prefill.preserve_existing_hot,
+            prompt_tokens,
+        );
         let stream_id = rt.next_stream_id;
         rt.next_stream_id = rt.next_stream_id.wrapping_add(1).max(1);
         return Ok(SingleTurnResult::Promoted(Box::new(ActiveSlot {
@@ -575,6 +601,7 @@ pub(crate) fn run_single_turn(
             dflash_ring,
             accept_ema: 3.0,
             pending_draft: Vec::new(),
+            park,
         })));
     }
 
@@ -590,9 +617,30 @@ pub(crate) fn run_single_turn(
     // Clear Metal 4 transient residency sets BEFORE `save_hot_session` moves or drops KV/ring
     // buffers so MLX never frees or recycles allocations while still committed in a residency set.
     oxil_backend::oxil_metal::clear_transient_residency();
+    // Fail closed: a cache that disagrees with its tokens is rewound, never kept.
+    let inconsistent = prefill.cache.offset() != committed_tokens.len();
+    // A rewind restores the drafter's prefill snapshot, so its state must not be replaced then.
     let draft_desynced = (constrained_steps > 0 || recovery_desynced || mtp_stats.is_none())
         && (prefill.mtp_state.is_some() || prefill.dflash_ring.is_some())
-        && committed_tokens.len() > flat_tokens.len();
+        && committed_tokens.len() > flat_tokens.len()
+        && !cancelled
+        && !inconsistent;
+    // A drafter that did not see the whole reply is replaced rather than the reply discarded.
+    if draft_desynced {
+        prefill.mtp_state = None;
+        prefill.dflash_ring = rt.dflash.as_ref().map(|df| {
+            let mut ring = df.new_ring();
+            ring.advance_skipped_prefix(committed_tokens.len());
+            ring
+        });
+    }
+    if inconsistent && !cancelled {
+        tracing::warn!(
+            offset = prefill.cache.offset(),
+            tokens = committed_tokens.len(),
+            "solo cache length mismatch: rewinding to the prompt"
+        );
+    }
     if let Err(e) = save_hot_session(
         &rt.backend,
         &mut rt.hot_pool,
@@ -604,7 +652,8 @@ pub(crate) fn run_single_turn(
         committed_tokens,
         flat_tokens,
         prefill_snap,
-        cancelled || draft_desynced,
+        cancelled || inconsistent,
+        meta,
     ) {
         return Err((e, job, inflight_guard, active_guard, turn_had_media));
     }

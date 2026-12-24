@@ -4,6 +4,7 @@
 use oxil_backend::TokenId;
 use oxil_models::KvQuantMode;
 
+use crate::hot_anchor::{MediaSpans, SlotMeta, head_len};
 use crate::hot_prefill::HotSession;
 
 /// Default maximum concurrent live sessions / sub-agents retained hot in RAM.
@@ -47,6 +48,11 @@ pub(crate) enum PoolDecision {
     },
 }
 
+struct Entry {
+    session: HotSession,
+    meta: SlotMeta,
+}
+
 #[derive(Debug, Clone)]
 struct SlotSummary<'a> {
     live_len: usize,
@@ -56,7 +62,7 @@ struct SlotSummary<'a> {
 
 /// Bounded LRU pool of concurrent [`HotSession`] slots (index `0` = LRU, last = MRU).
 pub(crate) struct HotSessionPool {
-    slots: Vec<HotSession>,
+    slots: Vec<Entry>,
     max_pool_bytes: u64,
     max_slots: usize,
     max_checkpoints: usize,
@@ -122,41 +128,100 @@ impl HotSessionPool {
     }
 
     pub(crate) fn total_bytes(&self) -> u64 {
-        self.slots.iter().map(HotSession::approx_bytes).sum()
+        self.slots.iter().map(|e| e.session.approx_bytes()).sum()
     }
 
     pub(crate) fn has_free_slot(&self) -> bool {
         self.slots.len() < self.max_slots
     }
 
-    /// Evaluates all live slots against `incoming` and `ssd_prefix_tokens`.
-    pub(crate) fn decide(&self, incoming: &[TokenId], ssd_prefix_tokens: usize) -> PoolDecision {
+    /// Evaluates all live slots against `incoming` and `ssd_prefix_tokens`. A slot matches only
+    /// up to the first position where its visual content differs from `media`.
+    pub(crate) fn decide(
+        &self,
+        incoming: &[TokenId],
+        ssd_prefix_tokens: usize,
+        media: &MediaSpans,
+    ) -> PoolDecision {
         let cp_vecs: Vec<Vec<usize>> = self
             .slots
             .iter()
-            .map(|s| s.checkpoints.iter().map(|c| c.token_len).collect())
+            .map(|e| e.session.checkpoints.iter().map(|c| c.token_len).collect())
             .collect();
         let summaries: Vec<SlotSummary<'_>> = self
             .slots
             .iter()
             .zip(&cp_vecs)
-            .map(|(s, cps)| SlotSummary {
-                live_len: s.live_tokens.len(),
-                lcp: common_prefix_len(&s.live_tokens, incoming),
-                cp_lens: cps.as_slice(),
+            .map(|(e, cps)| {
+                let lcp = common_prefix_len(&e.session.live_tokens, incoming);
+                SlotSummary {
+                    live_len: e.session.live_tokens.len(),
+                    lcp: media
+                        .first_mismatch(&e.meta.media)
+                        .map_or(lcp, |at| lcp.min(at)),
+                    cp_lens: cps.as_slice(),
+                }
             })
             .collect();
-        decide_pool_match(
+        let decision = decide_pool_match(
             &summaries,
             incoming.len(),
             ssd_prefix_tokens,
             self.max_slots,
-        )
+        );
+        // Sharing only the system prompt is a different conversation: never steal its slot while
+        // another one is free.
+        match decision {
+            PoolDecision::HotRewind {
+                slot_idx,
+                cp_idx,
+                diverged_at,
+            } if self.has_free_slot() && cp_vecs[slot_idx][cp_idx] <= head_len(incoming) => {
+                PoolDecision::Miss {
+                    diverged_at: Some(diverged_at),
+                    parked_side: false,
+                    reason: "fork_new_slot",
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Slot that `incoming` would resume, if any.
+    pub(crate) fn matching_slot(&self, incoming: &[TokenId], media: &MediaSpans) -> Option<usize> {
+        match self.decide(incoming, 0, media) {
+            PoolDecision::HotLive { slot_idx } | PoolDecision::HotRewind { slot_idx, .. } => {
+                Some(slot_idx)
+            }
+            PoolDecision::Miss { .. } => None,
+        }
+    }
+
+    pub(crate) fn slot_bytes(&self, idx: usize) -> u64 {
+        self.slots.get(idx).map_or(0, |e| e.session.approx_bytes())
+    }
+
+    /// Moves slot `idx` to the MRU end so pressure reclamation drops it last.
+    pub(crate) fn promote(&mut self, idx: usize) {
+        if idx < self.slots.len() {
+            let entry = self.slots.remove(idx);
+            self.slots.push(entry);
+        }
+    }
+
+    /// Drops the single oldest slot, optionally never the MRU one.
+    pub(crate) fn evict_one_lru(&mut self, keep_mru: bool) -> bool {
+        if self.slots.len() <= usize::from(keep_mru) {
+            return false;
+        }
+        self.slots.remove(0);
+        true
     }
 
     /// Removes and returns slot `idx` for active execution.
-    pub(crate) fn take_slot(&mut self, idx: usize) -> HotSession {
-        self.slots.remove(idx)
+    pub(crate) fn take_slot(&mut self, idx: usize) -> (HotSession, SlotMeta) {
+        let entry = self.slots.remove(idx);
+        (entry.session, entry.meta)
     }
 
     /// Evicts oldest LRU slots before allocating a new session if slot count or RAM budget is full.
@@ -199,10 +264,15 @@ impl HotSessionPool {
         freed
     }
 
-    /// Inserts `session` at the MRU end and enforces slot count + total RAM budget.
+    #[cfg(test)]
     pub(crate) fn push_mru(&mut self, session: HotSession) {
+        self.push_mru_with(session, SlotMeta::default());
+    }
+
+    /// Inserts `session` at the MRU end and enforces slot count + total RAM budget.
+    pub(crate) fn push_mru_with(&mut self, session: HotSession, meta: SlotMeta) {
         self.last_active_checkpoints = session.checkpoints.len();
-        self.slots.push(session);
+        self.slots.push(Entry { session, meta });
         while self.slots.len() > self.max_slots
             || (self.slots.len() > 1 && self.total_bytes() > self.max_pool_bytes)
         {
@@ -217,8 +287,8 @@ impl HotSessionPool {
         self.slots[..idle_count]
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.live_tokens.len() < mru_cp_tokens)
-            .min_by_key(|(idx, s)| (s.live_tokens.len(), *idx))
+            .filter(|(_, e)| e.session.live_tokens.len() < mru_cp_tokens)
+            .min_by_key(|(idx, e)| (e.session.live_tokens.len(), *idx))
             .map(|(idx, _)| idx)
     }
 
@@ -244,15 +314,15 @@ impl HotSessionPool {
 
         // 1. Trim intermediate non-recovery checkpoints on older LRU slots first.
         let mut trimmed = 0usize;
-        for slot in &mut self.slots[..idle_count] {
-            trimmed += trim_intermediate_checkpoints(slot);
+        for entry in &mut self.slots[..idle_count] {
+            trimmed += trim_intermediate_checkpoints(&mut entry.session);
         }
         if trimmed > 0 {
             return (0, trimmed);
         }
 
         // 2. Before touching MRU's primary recovery checkpoint, evict any strictly cheaper idle slot.
-        let mru_cp_tokens = latest_rewind_len(&self.slots[n - 1]);
+        let mru_cp_tokens = latest_rewind_len(&self.slots[n - 1].session);
         if let Some(cp_toks) = mru_cp_tokens
             && let Some(victim) = self.cheaper_idle_victim(cp_toks)
         {
@@ -261,7 +331,8 @@ impl HotSessionPool {
         }
 
         // 3. Trim remaining unshared checkpoints on older LRU slots.
-        for slot in &mut self.slots[..idle_count] {
+        for entry in &mut self.slots[..idle_count] {
+            let slot = &mut entry.session;
             let live_len = slot.live_tokens.len();
             let before = slot.checkpoints.len();
             slot.checkpoints.retain(|c| c.token_len == live_len);
@@ -278,7 +349,7 @@ impl HotSessionPool {
         }
 
         // 5. Trim intermediate non-recovery checkpoints on MRU (keeping latest rewind intact).
-        let mru = &mut self.slots[0];
+        let mru = &mut self.slots[0].session;
         let mru_inter = trim_intermediate_checkpoints(mru);
         if mru_inter > 0 {
             self.last_active_checkpoints = mru.checkpoints.len();
@@ -302,7 +373,8 @@ impl HotSessionPool {
     pub(crate) fn trim_checkpoints(&mut self, force_drop_mru_rewind: bool) -> usize {
         let mut dropped = 0usize;
         let last_idx = self.slots.len().saturating_sub(1);
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
+        for (idx, entry) in self.slots.iter_mut().enumerate() {
+            let slot = &mut entry.session;
             let live_len = slot.live_tokens.len();
             let keep_rewind = if idx == last_idx && !force_drop_mru_rewind {
                 latest_rewind_len(slot)
@@ -315,7 +387,7 @@ impl HotSessionPool {
             dropped += before.saturating_sub(slot.checkpoints.len());
         }
         if let Some(mru) = self.slots.last() {
-            self.last_active_checkpoints = mru.checkpoints.len();
+            self.last_active_checkpoints = mru.session.checkpoints.len();
         }
         dropped
     }
@@ -525,6 +597,10 @@ fn select_rewind_checkpoint_idx(
 #[cfg(test)]
 #[path = "hot_pool_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "hot_anchor_tests.rs"]
+mod anchor_tests;
 
 #[cfg(test)]
 mod recovery_tests {

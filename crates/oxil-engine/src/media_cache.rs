@@ -7,15 +7,18 @@ use std::sync::{Arc, Mutex};
 use oxil_backend::{ComputeBackend, MlxBackend, TokenId};
 use oxil_kv::HypicStore;
 use oxil_models::{
-    ChatMessage, DFlash2DraftModel, HotMtpState, KvQuantMode, MediaExpansion, ModelError,
-    MtpDraftModel, ProcessedMedia, Qwen4MoeModel, ReasoningEffort, VisionSpecialTokens, VisualSpan,
-    chunk_qwen4_chat_multimodal, collect_message_media, media_input_key, preprocess_media,
+    ChatMessage, DFlash2DraftModel, HotMtpState, KvQuantMode, MediaExpansion, MediaInput,
+    ModelError, MtpDraftModel, ProcessedMedia, Qwen4MoeModel, ReasoningEffort, VisionSpecialTokens,
+    VisualSpan, chunk_qwen4_chat_multimodal, collect_message_media, media_input_key,
+    preprocess_media,
 };
 use serde_json::Value;
 
-use crate::hot_pool::{HotSessionPool, PoolDecision};
+use crate::hot_anchor::{MediaSpans, SlotMeta};
+use crate::hot_park::{PoolTake, take_warm};
+use crate::hot_pool::HotSessionPool;
 use crate::hot_prefill::{
-    HOT_SESSION_HEADROOM, PRE_RESERVE_OUTPUT_CAP, PrefillRun, finish_hot_delta,
+    HOT_SESSION_HEADROOM, PRE_RESERVE_OUTPUT_CAP, PrefillRun, ensure_drafters, finish_hot_delta,
 };
 use crate::reclaim::guard_before_vision_load;
 use crate::runtime::WorkerRuntime;
@@ -99,6 +102,8 @@ pub(crate) struct PreparedMultimodal {
     pub(crate) chunks: Vec<Vec<TokenId>>,
     pub(crate) flat_tokens: Vec<TokenId>,
     pub(crate) visual_spans: Vec<VisualSpan>,
+    /// Position and content hash of every visual span, guarding hot-session matches.
+    pub(crate) media: MediaSpans,
 }
 
 /// Preprocesses & encodes any images/videos referenced in `messages`, returning `Ok(None)` when
@@ -191,8 +196,10 @@ pub(crate) fn prepare_multimodal_inputs(
 
     let mut expansions = Vec::with_capacity(media_list.len());
     let mut visual_spans = Vec::new();
-    for (exp, spans) in resolved.into_iter().flatten() {
+    let mut span_hashes = Vec::new();
+    for (item, (exp, spans)) in media_list.iter().zip(resolved.into_iter().flatten()) {
         expansions.push(exp);
+        span_hashes.extend(std::iter::repeat_n(content_hash(item), spans.len()));
         visual_spans.extend(spans);
     }
 
@@ -205,10 +212,12 @@ pub(crate) fn prepare_multimodal_inputs(
         rt.chunk_tokens,
     );
     let flat_tokens: Vec<TokenId> = chunks.iter().flatten().copied().collect();
+    let media = media_spans(&flat_tokens, rt.model.vision_tokens(), &span_hashes);
     Ok(Some(PreparedMultimodal {
         chunks,
         flat_tokens,
         visual_spans,
+        media,
     }))
 }
 
@@ -232,32 +241,40 @@ pub(crate) fn run_multimodal_prefill(
         prep.flat_tokens.len() + max_tokens.min(PRE_RESERVE_OUTPUT_CAP) + HOT_SESSION_HEADROOM;
     let sp = model.vision_tokens();
 
-    let (preserve_existing_hot, hot_miss_reason, diverged_at) =
-        match hot_pool.decide(&prep.flat_tokens, 0) {
-            PoolDecision::HotLive { slot_idx } => {
-                let mut hot = hot_pool.take_slot(slot_idx);
-                let matched = hot.live_tokens.len();
-                let before_spans = count_visual_spans(&prep.flat_tokens[..matched], sp);
-                let delta_spans = &prep.visual_spans[before_spans..];
-                if delta_spans.is_empty() {
-                    return finish_hot_delta(
-                        backend,
-                        model,
-                        mtp,
-                        dflash,
-                        model_id,
-                        kv_mode,
-                        store,
-                        hot,
-                        &chunk_refs,
-                        prep.flat_tokens.len(),
-                        matched,
-                        reserve_total,
-                        0,
-                        "hot_live",
-                        None,
-                    );
-                }
+    let take = take_warm(
+        backend,
+        hot_pool,
+        &prep.flat_tokens,
+        0,
+        &prep.media,
+        kv_mode,
+    );
+    let (preserve_existing_hot, hot_miss_reason, diverged_at) = match take {
+        PoolTake::Hit(warm) => {
+            let mut hot = warm.hot;
+            ensure_drafters(&mut hot, mtp, dflash, kv_mode);
+            let matched = warm.matched;
+            let before_spans = count_visual_spans(&prep.flat_tokens[..matched], sp);
+            let delta_spans = &prep.visual_spans[before_spans..];
+            let mut run = if delta_spans.is_empty() {
+                finish_hot_delta(
+                    backend,
+                    model,
+                    mtp,
+                    dflash,
+                    model_id,
+                    kv_mode,
+                    store,
+                    hot,
+                    &chunk_refs,
+                    prep.flat_tokens.len(),
+                    matched,
+                    reserve_total,
+                    warm.rewind_tokens,
+                    warm.cache_mode,
+                    warm.diverged_at,
+                )?
+            } else {
                 let (logits, last_hidden) = model.prefill_multimodal(
                     backend,
                     &prep.flat_tokens[matched..],
@@ -267,7 +284,7 @@ pub(crate) fn run_multimodal_prefill(
                     dflash.zip(hot.dflash_ring.as_mut()),
                     reserve_total,
                 )?;
-                return Ok(PrefillRun {
+                PrefillRun {
                     logits,
                     last_hidden,
                     cache: hot.cache,
@@ -281,107 +298,27 @@ pub(crate) fn run_multimodal_prefill(
                     ssd_hydrate_ms: 0.0,
                     hot_hit: true,
                     preserve_existing_hot: false,
-                    hot_rewind_tokens: 0,
-                    cache_mode: "hot_live_mm",
+                    hot_rewind_tokens: warm.rewind_tokens,
+                    cache_mode: if warm.cache_mode == "hot_live" {
+                        "hot_live_mm"
+                    } else {
+                        "hot_rewind_mm"
+                    },
                     hot_miss_reason: "none",
-                    diverged_at: None,
+                    diverged_at: warm.diverged_at,
                     prior_checkpoints: hot.checkpoints,
-                });
-            }
-            PoolDecision::HotRewind {
-                slot_idx,
-                cp_idx,
-                diverged_at: lcp,
-            } => {
-                let mut hot = hot_pool.take_slot(slot_idx);
-                let matched = hot.checkpoints[cp_idx].token_len;
-                let rewind_tokens = hot.live_tokens.len().saturating_sub(matched);
-                hot.cache.restore_hot(&hot.checkpoints[cp_idx].snap);
-                if let (Some(ms), Some(ms_snap)) = (
-                    hot.mtp_state.as_mut(),
-                    hot.checkpoints[cp_idx].mtp_snap.as_ref(),
-                ) {
-                    ms.restore(ms_snap);
+                    prior_meta: SlotMeta::default(),
                 }
-                if let (Some(ring), Some(df_snap)) = (
-                    hot.dflash_ring.as_mut(),
-                    hot.checkpoints[cp_idx].dflash_snap.as_ref(),
-                ) {
-                    ring.restore(df_snap);
-                }
-                hot.checkpoints.truncate(cp_idx + 1);
-                let before_spans = count_visual_spans(&prep.flat_tokens[..matched], sp);
-                let delta_spans = &prep.visual_spans[before_spans..];
-                if delta_spans.is_empty() {
-                    return finish_hot_delta(
-                        backend,
-                        model,
-                        mtp,
-                        dflash,
-                        model_id,
-                        kv_mode,
-                        store,
-                        hot,
-                        &chunk_refs,
-                        prep.flat_tokens.len(),
-                        matched,
-                        reserve_total,
-                        rewind_tokens,
-                        "hot_rewind",
-                        Some(lcp),
-                    );
-                }
-                let (logits, last_hidden) = model.prefill_multimodal(
-                    backend,
-                    &prep.flat_tokens[matched..],
-                    delta_spans,
-                    &mut hot.cache,
-                    mtp.zip(hot.mtp_state.as_mut()),
-                    dflash.zip(hot.dflash_ring.as_mut()),
-                    reserve_total,
-                )?;
-                return Ok(PrefillRun {
-                    logits,
-                    last_hidden,
-                    cache: hot.cache,
-                    mtp_state: hot.mtp_state,
-                    dflash_ring: hot.dflash_ring,
-                    prefix_reused: matched,
-                    stitched: 0,
-                    recomputed: prep.flat_tokens.len() - matched,
-                    ssd_hydrated: 0,
-                    ssd_recorded: 0,
-                    ssd_hydrate_ms: 0.0,
-                    hot_hit: true,
-                    preserve_existing_hot: false,
-                    hot_rewind_tokens: rewind_tokens,
-                    cache_mode: "hot_rewind_mm",
-                    hot_miss_reason: "none",
-                    diverged_at: Some(lcp),
-                    prior_checkpoints: hot.checkpoints,
-                });
-            }
-            PoolDecision::Miss {
-                diverged_at,
-                parked_side,
-                reason,
-            } => {
-                // Interactive image/video sessions should occupy a free pool slot so Turn 2+
-                // follow-ups about the same visual hit `hot_live` without evicting large text slots.
-                // Clear Metal 4 transient residency before evicting cached KV/ring buffers.
-                oxil_backend::oxil_metal::clear_transient_residency();
-                let keep_parked = parked_side && !hot_pool.has_free_slot();
-                let evicted = if keep_parked {
-                    hot_pool.evict_lru_for_parked_side(prep.flat_tokens.len(), kv_mode)
-                } else {
-                    hot_pool.evict_for_new_slot(prep.flat_tokens.len(), kv_mode)
-                };
-                if evicted {
-                    backend.clear_cache();
-                }
-                (keep_parked, reason, diverged_at)
-            }
-        };
+            };
+            run.prior_meta = warm.meta;
+            return Ok(run);
+        }
+        PoolTake::Miss {
+            side,
+            reason,
+            diverged_at,
+        } => (side, reason, diverged_at),
+    };
 
     let mut cache = model.new_cache_reserved(backend, kv_mode, reserve_total)?;
     let mut mtp_state = mtp.map(|_| HotMtpState::new(kv_mode));
@@ -418,16 +355,25 @@ pub(crate) fn run_multimodal_prefill(
         hot_miss_reason,
         diverged_at,
         prior_checkpoints: Vec::new(),
+        prior_meta: SlotMeta::default(),
     })
 }
 
-fn count_visual_spans(tokens: &[TokenId], sp: VisionSpecialTokens) -> usize {
-    let mut count = 0usize;
+fn content_hash(item: &MediaInput) -> u64 {
+    let key = media_input_key(item);
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&key[..8]);
+    u64::from_le_bytes(head)
+}
+
+/// Start position of every visual pad run in `tokens`.
+fn visual_span_starts(tokens: &[TokenId], sp: VisionSpecialTokens) -> Vec<usize> {
+    let mut starts = Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
         let tid = tokens[i].0;
         if tid == sp.image_token_id || tid == sp.video_token_id {
-            count += 1;
+            starts.push(i);
             while i < tokens.len() && tokens[i].0 == tid {
                 i += 1;
             }
@@ -435,5 +381,51 @@ fn count_visual_spans(tokens: &[TokenId], sp: VisionSpecialTokens) -> usize {
             i += 1;
         }
     }
-    count
+    starts
+}
+
+fn count_visual_spans(tokens: &[TokenId], sp: VisionSpecialTokens) -> usize {
+    visual_span_starts(tokens, sp).len()
+}
+
+/// Pairs each pad run with its content hash. A count mismatch hashes every run as unknown
+/// content keyed by the whole set, so such prompts only match an identical set.
+fn media_spans(tokens: &[TokenId], sp: VisionSpecialTokens, hashes: &[u64]) -> MediaSpans {
+    let starts = visual_span_starts(tokens, sp);
+    let fallback = hashes.iter().fold(0u64, |acc, h| acc.rotate_left(7) ^ h);
+    let aligned = starts.len() == hashes.len();
+    MediaSpans(
+        starts
+            .into_iter()
+            .enumerate()
+            .map(|(i, at)| (at, if aligned { hashes[i] } else { fallback }))
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod span_tests {
+    use oxil_backend::TokenId;
+    use oxil_models::{MediaInput, MediaKind, VisionSpecialTokens};
+
+    use super::{content_hash, media_spans};
+
+    #[test]
+    fn same_size_images_get_distinct_spans_at_the_same_position() {
+        let sp = VisionSpecialTokens {
+            image_token_id: 7,
+            video_token_id: 8,
+            ..VisionSpecialTokens::default()
+        };
+        let tokens: Vec<TokenId> = [1, 2, 7, 7, 7, 3].map(TokenId).to_vec();
+        let image = |source: &str| MediaInput {
+            kind: MediaKind::Image,
+            source: source.to_owned(),
+        };
+        let cat = media_spans(&tokens, sp, &[content_hash(&image("data:cat"))]);
+        let dog = media_spans(&tokens, sp, &[content_hash(&image("data:dog"))]);
+        assert_eq!(cat.0.len(), 1);
+        assert_eq!((cat.0[0].0, dog.0[0].0), (2, 2));
+        assert_ne!(cat, dog);
+    }
 }
