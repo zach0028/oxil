@@ -365,6 +365,9 @@ void encode_q4_qsa_branch_batch(
   std::uint32_t eff_blks[kMaxBatchStreams] = {};
   bool has_sparse[kMaxBatchStreams] = {};
   bool use_quest[kMaxBatchStreams] = {};
+  const bool nax = q4_qsa_nax_ready(stream, qa.idx_heads, qa.idx_dim);
+  Qwen4QsaNaxJob nax_jobs[kMaxBatchStreams];
+  std::uint32_t n_nax = 0u;
   std::uint64_t score_off[kMaxBatchStreams] = {};
   bool any_sparse = false;
   bool any_quest = false;
@@ -378,15 +381,26 @@ void encode_q4_qsa_branch_batch(
             static_cast<std::uint64_t>(lc.quest_page_topk) * lc.quest_page_blocks;
     score_off[b] = score_cursor;
     score_cursor += qsa_stream_score_bytes(qa, lc);
-    any_sparse |= has_sparse[b];
     any_quest |= use_quest[b];
+    if (nax && has_sparse[b] && !use_quest[b]) {
+      // Exact tensor-unit selection runs apart from the legacy waves below.
+      nax_jobs[n_nax++] = Qwen4QsaNaxJob{
+          slice_ref(sc.qsa_q_idx, static_cast<std::uint64_t>(b) * qidx_row_bytes, qidx_row_bytes),
+          BufRef{lc.pooled_buf, lc.pooled_off, 0}, slice_ref(sc.qsa_scores, score_off[b]),
+          slice_ref(sc.qsa_top_blks, static_cast<std::uint64_t>(b) * 512ULL * 4ULL), 1u, eff_blks[b],
+          lc.kv_offset};
+    } else {
+      any_sparse |= has_sparse[b];
+    }
   }
+  const Qwen4QsaShape nax_shape{qa.idx_heads, qa.idx_dim, qa.compress_ratio, qa.block_topk};
+  encode_q4_qsa_nax_select(stream, arena, f16, nax_shape, nax_jobs, n_nax);
 
   // Wave 3a..3d: ragged sparse/Quest indexer selection (mixed dense / 1-stage / 2-level Quest in one batch!).
   if (any_sparse) {
     const float inv_sq = 1.0f / std::sqrt(static_cast<float>(qa.idx_dim));
     for (std::uint32_t b = 0u; b < B; ++b) {
-      if (!has_sparse[b]) continue;
+      if (!has_sparse[b] || (nax && !use_quest[b])) continue;
       const auto& lc = caches_flat[static_cast<std::size_t>(b) * n_layers + li];
       const BufRef qi_b = slice_ref(sc.qsa_q_idx, static_cast<std::uint64_t>(b) * qidx_row_bytes, qidx_row_bytes);
       const BufRef sc_b = slice_ref(sc.qsa_scores, score_off[b]);
@@ -418,7 +432,7 @@ void encode_q4_qsa_branch_batch(
 
     stream.set_pipeline(get_q4_qsa_select_pso("oxil_q4_qsa_select_topk", f16));
     for (std::uint32_t b = 0u; b < B; ++b) {
-      if (!has_sparse[b]) continue;
+      if (!has_sparse[b] || (nax && !use_quest[b])) continue;
       const auto& lc = caches_flat[static_cast<std::size_t>(b) * n_layers + li];
       const BufRef sc_b = slice_ref(sc.qsa_scores, score_off[b]);
       if (use_quest[b]) {

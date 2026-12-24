@@ -13,10 +13,8 @@ use crate::qwen4::cache::{LayerCache, Qwen4Cache};
 use crate::qwen4::cache_tq4::{KvQuantMode, reserve_attention_cache_typed, to_i32};
 use crate::qwen4::dflash_config::DFlashKvRing;
 use crate::qwen4::direct_target::alloc_zeros_act;
-use crate::qwen4::qsa_indexer::{
-    QUEST_EXACT_DIRECT_LIMIT, QUEST_LARGE_PAGE_TOPK, QUEST_MID_BLOCKS_LIMIT, QUEST_MID_PAGE_TOPK,
-    QUEST_PAGE_BLOCKS, QsaIndexer,
-};
+use crate::qwen4::qsa_indexer::{QUEST_PAGE_BLOCKS, QsaIndexer};
+use crate::qwen4::quest_route::{direct_exact_limit, quest_route};
 use crate::qwen4::{AttentionBranch, Qwen4DecoderLayer, Qwen4MoeModel};
 
 /// RAII drop guard placed FIRST in [`DecodeScratchGuard`] so any in-flight async Metal 3/4
@@ -131,17 +129,13 @@ impl CachedDirectQwen4 {
                     } else {
                         ac.pooled_blocks + (ac.raw_index_tail_len + seq_len) / cr
                     };
-                    let force_exact = ac.qsa_quest_pages_override == Some(0);
-                    let (page_topk, direct_limit) = match ac.qsa_quest_pages_override {
-                        Some(k) if k > 0 => (k, k.saturating_mul(QUEST_PAGE_BLOCKS)),
-                        _ if eff_blks <= QUEST_MID_BLOCKS_LIMIT => {
-                            (QUEST_MID_PAGE_TOPK, QUEST_EXACT_DIRECT_LIMIT)
-                        }
-                        _ => (QUEST_LARGE_PAGE_TOPK, QUEST_MID_BLOCKS_LIMIT),
-                    };
-                    let use_quest = !force_exact
-                        && eff_blks > direct_limit
-                        && fa.indexer.block_topk <= page_topk.saturating_mul(QUEST_PAGE_BLOCKS);
+                    let route = quest_route(
+                        eff_blks,
+                        fa.indexer.block_topk,
+                        ac.qsa_quest_pages_override,
+                        direct_exact_limit(),
+                    );
+                    let (page_topk, use_quest) = (route.page_topk, route.use_quest);
                     if use_quest != self.quest_active[li] {
                         return false;
                     }
@@ -588,17 +582,13 @@ impl Qwen4MoeModel {
                     } else {
                         c.pooled_blocks + (c.raw_index_tail_len + seq_len) / cr
                     };
-                    let force_exact = c.qsa_quest_pages_override == Some(0);
-                    let (page_topk, direct_limit) = match c.qsa_quest_pages_override {
-                        Some(k) if k > 0 => (k, k.saturating_mul(QUEST_PAGE_BLOCKS)),
-                        _ if eff_blks <= QUEST_MID_BLOCKS_LIMIT => {
-                            (QUEST_MID_PAGE_TOPK, QUEST_EXACT_DIRECT_LIMIT)
-                        }
-                        _ => (QUEST_LARGE_PAGE_TOPK, QUEST_MID_BLOCKS_LIMIT),
-                    };
-                    let use_quest = !force_exact
-                        && eff_blks > direct_limit
-                        && fa.indexer.block_topk <= page_topk.saturating_mul(QUEST_PAGE_BLOCKS);
+                    let route = quest_route(
+                        eff_blks,
+                        fa.indexer.block_topk,
+                        c.qsa_quest_pages_override,
+                        direct_exact_limit(),
+                    );
+                    let (page_topk, use_quest) = (route.page_topk, route.use_quest);
                     quest_active[li] = use_quest;
                     if use_quest && c.pooled_blocks / QUEST_PAGE_BLOCKS > c.quest_pages {
                         clear_res_once();

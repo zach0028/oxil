@@ -294,6 +294,12 @@ void encode_q4_qsa_branch(
       stream.set_bytes(&sp3, sizeof(sp3), 3);
       stream.dispatch(MTLSizeMake(1, L, 1), MTLSizeMake(512, 1, 1));
       stream.barrier();
+    } else if (q4_qsa_nax_ready(stream, qa.idx_heads, qa.idx_dim)) {
+      const Qwen4QsaNaxJob job{
+          sc.qsa_q_idx, BufRef{lc.pooled_buf, lc.pooled_off, 0}, sc.qsa_scores, sc.qsa_top_blks,
+          L, eff_blks, lc.kv_offset};
+      const Qwen4QsaShape shape{qa.idx_heads, qa.idx_dim, qa.compress_ratio, qa.block_topk};
+      encode_q4_qsa_nax_select(stream, arena, f16, shape, &job, 1u);
     } else {
       Q4QsaSelectParams sp{
           L, eff_blks, lc.kv_offset, qa.compress_ratio, qa.block_topk, qa.idx_heads, qa.idx_dim,

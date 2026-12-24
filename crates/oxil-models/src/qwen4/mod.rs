@@ -47,6 +47,7 @@ mod ple_config;
 mod ple_ram;
 pub(crate) mod prompt_lookup;
 mod qsa_indexer;
+mod quest_route;
 mod serving;
 mod serving_chunked;
 mod spec_calibrator;
@@ -630,3 +631,11 @@ mod direct_batch_tests;
 #[cfg(test)]
 #[path = "direct_prefill_tests.rs"]
 mod direct_prefill_tests;
+
+#[cfg(test)]
+#[path = "qsa_nax_tests.rs"]
+mod qsa_nax_tests;
+
+#[cfg(test)]
+#[path = "qsa_decode_parity_tests.rs"]
+mod qsa_decode_parity_tests;

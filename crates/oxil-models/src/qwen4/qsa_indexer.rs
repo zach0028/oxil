@@ -8,6 +8,7 @@ use oxil_backend::{MlxBackend, QsaQuestSelectParams, Tensor, Tq4Tensor};
 use crate::ModelError;
 use crate::config::{QuantizationMap, Qwen4MoeTextConfig};
 use crate::qwen4::cache::AttentionLayerCache;
+use crate::qwen4::quest_route::quest_route;
 use crate::weights::{LinearWeights, WeightStore};
 
 /// Position-independent pre-`RoPE` key/value and QSA indexer outputs captured for `HYPIC`.
@@ -249,14 +250,13 @@ impl QsaIndexer {
         batch: i32,
     ) -> Result<QsaSelection, ModelError> {
         let max_blocks = cache.pooled_blocks;
-        let force_exact = cache.qsa_quest_pages_override == Some(0);
-        let (page_topk, direct_limit) = match cache.qsa_quest_pages_override {
-            Some(k) if k > 0 => (k, k.saturating_mul(QUEST_PAGE_BLOCKS)),
-            _ if max_blocks <= QUEST_MID_BLOCKS_LIMIT => {
-                (QUEST_MID_PAGE_TOPK, QUEST_EXACT_DIRECT_LIMIT)
-            }
-            _ => (QUEST_LARGE_PAGE_TOPK, QUEST_MID_BLOCKS_LIMIT),
-        };
+        let route = quest_route(
+            max_blocks,
+            self.block_topk,
+            cache.qsa_quest_pages_override,
+            QUEST_EXACT_DIRECT_LIMIT,
+        );
+        let page_topk = route.page_topk;
 
         if batch == 1
             && self.head_dim.is_multiple_of(32)
@@ -268,7 +268,7 @@ impl QsaIndexer {
                 .pooled_index_keys
                 .as_ref()
                 .ok_or_else(|| ModelError::InvalidShape("missing pooled QSA buffer".into()))?;
-            if force_exact || max_blocks <= direct_limit {
+            if !route.use_quest {
                 let top_blocks = backend.qsa_select_topk_blocks(
                     q_rot,
                     pooled_buf,

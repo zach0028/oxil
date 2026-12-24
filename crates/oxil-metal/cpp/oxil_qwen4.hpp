@@ -410,6 +410,33 @@ void encode_q4_gdn_branch(
     const Qwen4TreeMeta& tree,
     bool in_place_commit);
 
+// Shape of the QSA indexer shared by every job of one tensor-unit selection.
+struct Qwen4QsaShape {
+  std::uint32_t idx_heads = 4u;
+  std::uint32_t idx_dim = 128u;
+  std::uint32_t compress = 4u;
+  std::uint32_t block_topk = 512u;
+};
+
+// One exact selection: `L` queries `[h, L, D]` against `n_blk` pooled keys, writing `[L, n_blk]`
+// scores and `[L, block_topk]` ascending block ids.
+struct Qwen4QsaNaxJob {
+  BufRef q_idx, pooled, scores, top_blks;
+  std::uint32_t L = 0u, n_blk = 0u, past_len = 0u;
+};
+
+// `true` when `stream` can run the exact tensor-unit QSA selection (Metal 4 + NAX, 4 x 128 indexer).
+bool q4_qsa_nax_ready(
+    const OxilCommandStream& stream, std::uint32_t idx_heads, std::uint32_t idx_dim) noexcept;
+void encode_q4_qsa_nax_select(
+    OxilCommandStream& stream,
+    OxilArena& arena,
+    bool act_is_f16,
+    const Qwen4QsaShape& shape,
+    const Qwen4QsaNaxJob* jobs,
+    std::uint32_t n_jobs);
+void warmup_q4_qsa_nax_psos(bool act_is_f16);
+
 void encode_q4_qsa_branch(
     OxilCommandStream& stream,
     OxilArena& arena,

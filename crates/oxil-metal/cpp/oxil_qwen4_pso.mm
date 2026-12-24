@@ -274,6 +274,7 @@ bool oxil_metal_qwen4_selftest() {
                                    "oxil_q4_moe_down_big_nax", "oxil_q4_moe_down_big16_nax"}) {
               if (!get_q4_moe_nax_pso(fn, f16, 4u, 64u, 4u, 64u)) return false;
             }
+            warmup_q4_qsa_nax_psos(f16);
           }
         }
         if (!oxil_metal_fitq_selftest()) return false;
@@ -295,6 +296,7 @@ void oxil_metal_qwen4_warmup_sparse(bool act_is_f16) {
     (void)get_q4_qsa_select_pso("oxil_q4_qsa_score_pages", act_is_f16);
     (void)get_q4_qsa_select_pso("oxil_q4_qsa_score_cand", act_is_f16);
     (void)get_q4_qsa_select_pso("oxil_q4_qsa_select_topk", act_is_f16);
+    warmup_q4_qsa_nax_psos(act_is_f16);
     (void)get_q4_qsa_attn_pso("oxil_q4_qsa_attn_tq4_p1", act_is_f16);
     (void)get_q4_qsa_attn_pso("oxil_q4_qsa_attn_dense_gqa8_p1", act_is_f16);
     (void)get_q4_qsa_attn_pso("oxil_q4_qsa_attn_dense_p1", act_is_f16);

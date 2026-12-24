@@ -46,7 +46,7 @@ Hybrid architectures combine recurrent linear attention (`30` `GatedDeltaNet` la
 ## 3. Long-Context KV Compression & Sparse Attention
 
 - **`Block-H64` `TurboQuant4` (`TQ4`)**: Fuses orthogonal Walsh-Hadamard rotation (`H64`) with Lloyd-Max 4-bit scalar quantization directly in Metal, cutting live KV + QSA index memory to **`6.20 MB / 1K tokens`** (`~6.0 GiB` total for `986K` tokens -> `43.2 GiB` total process RAM on 64 GB Macs).
-- **2-Level Admissible `Quest-RoPE` Sparse Attention**: Groups pooled index blocks into 16-block super-pages with exact min/max bounds (`Quest` Cauchy-Schwarz upper bound). Decode and `simdgroup_matrix` MMA prefill stay exact up to `131K` tokens and switch smoothly to sparse super-page selection up to `1,048,576` tokens (`~0.25%` of KV read per token).
+- **2-Level Admissible `Quest-RoPE` Sparse Attention**: Groups pooled index blocks into 16-block super-pages with exact min/max bounds (`Quest` Cauchy-Schwarz upper bound). On Metal 4 GPUs with tensor units, Direct Metal decode selects blocks exactly (`BF16` tensor-unit scoring + parallel GPU Top-K) up to `262,144` tokens; prefill, the `libmlx` path and other GPUs are exact up to `40,960` tokens. Past its exact ceiling, selection switches to sparse super-page selection up to `1,048,576` tokens (`~0.25%` of KV read per token).
 
 ---
 

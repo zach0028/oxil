@@ -11,10 +11,8 @@ use crate::qwen4::cache::{AttentionLayerCache, LayerCache, Qwen4Cache};
 use crate::qwen4::cache_tq4::{KvQuantMode, reserve_attention_cache_typed, to_i32};
 use crate::qwen4::direct_scratch::gdn_cache_desc;
 use crate::qwen4::direct_target::alloc_zeros_act;
-use crate::qwen4::qsa_indexer::{
-    QUEST_EXACT_DIRECT_LIMIT, QUEST_LARGE_PAGE_TOPK, QUEST_MID_BLOCKS_LIMIT, QUEST_MID_PAGE_TOPK,
-    QUEST_PAGE_BLOCKS,
-};
+use crate::qwen4::qsa_indexer::{QUEST_EXACT_DIRECT_LIMIT, QUEST_PAGE_BLOCKS};
+use crate::qwen4::quest_route::quest_route;
 use crate::qwen4::{AttentionBranch, CaptureOptions, Qwen4MoeModel};
 
 pub(super) enum PlePrefillInput {
@@ -133,19 +131,14 @@ const fn qsa_cache_desc(
 }
 
 fn quest_topk_for(c: &AttentionLayerCache, eff_blks: usize, block_topk: usize) -> u32 {
-    if c.qsa_quest_pages_override == Some(0) {
-        return 0;
-    }
-    let (page_topk, direct_limit) = match c.qsa_quest_pages_override {
-        Some(k) if k > 0 => (k, k.saturating_mul(QUEST_PAGE_BLOCKS)),
-        _ if eff_blks <= QUEST_MID_BLOCKS_LIMIT => (QUEST_MID_PAGE_TOPK, QUEST_EXACT_DIRECT_LIMIT),
-        _ => (QUEST_LARGE_PAGE_TOPK, QUEST_MID_BLOCKS_LIMIT),
-    };
-    if eff_blks > direct_limit
-        && block_topk <= page_topk.saturating_mul(QUEST_PAGE_BLOCKS)
-        && page_topk <= 1024
-    {
-        u32::try_from(page_topk).unwrap_or(0)
+    let route = quest_route(
+        eff_blks,
+        block_topk,
+        c.qsa_quest_pages_override,
+        QUEST_EXACT_DIRECT_LIMIT,
+    );
+    if route.use_quest && route.page_topk <= 1024 {
+        u32::try_from(route.page_topk).unwrap_or(0)
     } else {
         0
     }
