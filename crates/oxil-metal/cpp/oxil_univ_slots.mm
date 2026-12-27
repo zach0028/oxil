@@ -1,5 +1,6 @@
 #include "oxil_univ.hpp"
 #include "oxil_univ_runtime.hpp"
+#include "oxil_univ_prefill.hpp"
 
 #include "oxil-metal/src/ffi_univ.rs.h"
 
@@ -235,6 +236,10 @@ void UnivEngineImpl::attach_residency_on(
   eng_bufs.reserve(32u);
   eng_bufs.push_back(arena->private_buf());
   eng_bufs.push_back(arena->shared_buf());
+  if (ggml_prefill) {
+    eng_bufs.push_back(ggml_prefill->weights);
+    eng_bufs.push_back(ggml_prefill->output);
+  }
   stream->collect_internal_buffers(eng_bufs);
   if (stream_tail) stream_tail->collect_internal_buffers(eng_bufs);
   if (tail_arena) {
@@ -489,7 +494,7 @@ void warmup_univ_engine(UnivEngineImpl& eng) {
     if (eng.num_layers == 0u) return;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> warmed;
     auto maybe_warm = [&](const UnivGpuLinear& lin) {
-      if (!lin.present) return;
+      if (!lin.present || lin.ggml_type) return;
       const auto key = std::make_pair(lin.bits, lin.gs);
       if (std::find(warmed.begin(), warmed.end(), key) == warmed.end()) {
         warmed.push_back(key);

@@ -40,6 +40,7 @@ pub struct DirectUnivEngine {
     handle: u64,
     vocab_size: usize,
     has_dflash: bool,
+    ggml_head: bool,
     dflash_block_size: usize,
     kv_mode: u32,
 }
@@ -63,6 +64,7 @@ impl DirectUnivEngine {
             handle,
             vocab_size: desc.vocab_size as usize,
             has_dflash: desc.dflash.enabled,
+            ggml_head: desc.lm_head.ggml_type != 0,
             dflash_block_size: desc.dflash.block_size as usize,
             kv_mode,
         })
@@ -79,6 +81,12 @@ impl DirectUnivEngine {
     #[must_use]
     pub const fn has_dflash(&self) -> bool {
         self.has_dflash
+    }
+
+    /// Whether the output projection uses GGML blocks.
+    #[must_use]
+    pub const fn has_ggml_head(&self) -> bool {
+        self.ggml_head
     }
 
     /// Returns the configured `DFlash2` draft block size (e.g. `16` for Muse Glimmer 1.5).

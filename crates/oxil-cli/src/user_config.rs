@@ -478,7 +478,7 @@ pub(crate) fn src_bool(env_key: &str, in_file: bool) -> &'static str {
 
 fn validate_checkpoint_dir(raw: &str) -> Result<String, String> {
     let p = expand_tilde(raw);
-    if !p.join("config.json").is_file() {
+    if !p.join("config.json").is_file() && !crate::gguf_pull::is_glimmer_draft(&p) {
         return Err(format!("{} does not contain config.json", p.display()));
     }
     Ok(p.display().to_string())

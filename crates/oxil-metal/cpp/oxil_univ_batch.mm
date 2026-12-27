@@ -163,8 +163,8 @@ void UnivEngineImpl::run_batch_forward(
     const BufRef argmax_shared = arena->shared_ref(0u, std::uint64_t(B) * 4ULL);
 
     const bool has_bf16_hw = OxilContext::instance().caps().has_metal32_bfloat;
-    const bool use_shared_prescale = !has_bf16_hw && (B > 2u);
-    const bool use_a9_t16 = qgemm_wants_a9_table16(B) && (H % 64u) == 0u && (q_dim % 64u) == 0u && (I % 64u) == 0u;
+    const bool use_shared_prescale = !embed_tokens.ggml_type && !has_bf16_hw && (B > 2u);
+    const bool use_a9_t16 = !embed_tokens.ggml_type && qgemm_wants_a9_table16(B) && (H % 64u) == 0u && (q_dim % 64u) == 0u && (I % 64u) == 0u;
     const std::uint32_t emit_pre_mode = use_a9_t16 ? 2u : (use_shared_prescale ? 1u : 0u);
     const std::uint32_t m_pad = (B + 7u) & ~7u;
     const std::uint32_t dispatch_m = (emit_pre_mode != 0u) ? m_pad : B;
@@ -264,7 +264,7 @@ void UnivEngineImpl::run_batch_forward(
               1u, num_heads, num_kv_heads, head_dim, sl.kv_pos, kv.cap,
               ly.is_sliding ? 1u : 0u, ly.has_rope ? 1u : 0u,
               neg_log2_step, rms_norm_eps, qk_scale_factor,
-              layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, lkv_mode, 0u, 0u,
+              layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, lkv_mode, ly.q_proj.ggml_type ? 1u : 0u, 0u,
               0u, 0u, {0u, 0u}};
           const BufRef qr = slice_ref(q_buf, r * q_row_b, q_row_b);
           const BufRef kr = slice_ref(k_buf, r * kv_row_b, kv_row_b);

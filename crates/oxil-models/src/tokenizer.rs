@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::ModelError;
 use crate::pretokenize::{decode_base64, pretokenize_o200k, pretokenize_qwen4};
-use crate::tokenizer_hf::{PretokenizerKind, load_hf_tokenizer_json};
+use crate::tokenizer_hf::{HfTokenizerVocab, PretokenizerKind, load_hf_tokenizer_json};
 
 /// Number of reserved special token slots appended after the `tiktoken.model` base ranks.
 const QWEN4_RESERVED_SPECIALS: usize = 276;
@@ -48,19 +48,25 @@ struct AddedTokenEntry {
 }
 
 impl Qwen4Tokenizer {
-    /// Loads `tiktoken.model` or `HuggingFace` `tokenizer.json` (+ `tokenizer_config.json`) from `model_dir`
+    /// Loads embedded Glimmer GGUF tokens, `tiktoken.model` or `HuggingFace` `tokenizer.json` (+ `tokenizer_config.json`) from `model_dir`
     /// (or the parent folder of a `.fitq` file).
-    #[allow(clippy::too_many_lines)]
     pub fn load(model_dir: &Path) -> Result<Self, ModelError> {
+        if let Some(path) = crate::univ::glimmer_gguf::model_path(model_dir) {
+            return crate::univ::gguf_tokenizer::load(&path);
+        }
         let (dir, _) = crate::split_fitq_file_path(model_dir);
         let tiktoken_path = dir.join("tiktoken.model");
         let hf_path = dir.join("tokenizer.json");
-        let (encoder, mut decoder, mut known_specials, pretokenizer) = if tiktoken_path.is_file() {
+        let mut vocab = if tiktoken_path.is_file() {
             let (enc, dec) = load_tiktoken_vocab(&tiktoken_path)?;
-            (enc, dec, HashMap::new(), PretokenizerKind::Qwen4)
+            HfTokenizerVocab {
+                encoder: enc,
+                decoder: dec,
+                added_tokens: HashMap::new(),
+                pretokenizer: PretokenizerKind::Qwen4,
+            }
         } else if hf_path.is_file() {
-            let hf = load_hf_tokenizer_json(&hf_path)?;
-            (hf.encoder, hf.decoder, hf.added_tokens, hf.pretokenizer)
+            load_hf_tokenizer_json(&hf_path)?
         } else {
             return Err(ModelError::ConfigIo {
                 path: tiktoken_path,
@@ -71,7 +77,6 @@ impl Qwen4Tokenizer {
             });
         };
 
-        let num_base = decoder.len();
         let cfg_path = dir.join("tokenizer_config.json");
         let cfg: TokenizerConfigFile = if cfg_path.is_file() {
             let raw = fs::read_to_string(&cfg_path).map_err(|source| ModelError::ConfigIo {
@@ -89,10 +94,25 @@ impl Qwen4Tokenizer {
 
         for (id_str, entry) in cfg.added_tokens_decoder {
             if let Ok(id) = id_str.parse::<usize>() {
-                known_specials.entry(id).or_insert(entry.content);
+                vocab.added_tokens.entry(id).or_insert(entry.content);
             }
         }
 
+        Self::from_vocab(vocab, cfg.eos_token.as_deref(), cfg.pad_token.as_deref())
+    }
+
+    pub(crate) fn from_vocab(
+        vocab: HfTokenizerVocab,
+        turn_end: Option<&str>,
+        text_end: Option<&str>,
+    ) -> Result<Self, ModelError> {
+        let HfTokenizerVocab {
+            encoder,
+            mut decoder,
+            added_tokens: mut known_specials,
+            pretokenizer,
+        } = vocab;
+        let num_base = decoder.len();
         let max_special = known_specials.keys().copied().max().unwrap_or(0);
         let total_vocab = (num_base + QWEN4_RESERVED_SPECIALS).max(max_special + 1);
         decoder.resize(total_vocab, Vec::new());
@@ -121,15 +141,11 @@ impl Qwen4Tokenizer {
         // Longest match first so overlapping specials resolve deterministically.
         special_by_len_desc.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
-        let im_end_id = cfg
-            .eos_token
-            .as_deref()
+        let im_end_id = turn_end
             .and_then(|s| special_map.get(s).copied())
             .or_else(|| special_map.get("<|im_end|>").copied())
             .map(TokenId);
-        let endoftext_id = cfg
-            .pad_token
-            .as_deref()
+        let endoftext_id = text_end
             .and_then(|s| special_map.get(s).copied())
             .or_else(|| special_map.get("<|endoftext|>").copied())
             .map(TokenId);

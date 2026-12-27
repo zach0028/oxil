@@ -243,6 +243,15 @@ pub fn resolve_dflash_dir(
     if let Some(dir) = cli_dir {
         return Some((expand_tilde(dir), false));
     }
+    if let Some(base) = oxil_models::univ::glimmer_gguf::model_path(model_ckpt)
+        && let Some(name) = base.file_name().and_then(|s| s.to_str())
+        && name.to_ascii_lowercase().contains("muse-glimmer-1.5-30b")
+    {
+        let draft = base.with_file_name("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf");
+        if draft.is_file() {
+            return Some((draft, true));
+        }
+    }
     let raw_ckpt = oxil_models::split_fitq_file_path(model_ckpt).0;
     let ckpt_dir = std::fs::canonicalize(raw_ckpt).unwrap_or_else(|_| {
         if raw_ckpt.is_relative() {

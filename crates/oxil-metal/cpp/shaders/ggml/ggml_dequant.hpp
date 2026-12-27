@@ -20,7 +20,7 @@ inline std::uint32_t ggml_lut_words_for_type(int fixed_type, bool use_const_lut)
     case 21: return 512u;   // IQ3_S   (2 KB)
     case 19:
     case 29: return 1024u;  // IQ1_S / IQ1_M (4 KB)
-    default: return 0u;     // F32/F16/BF16/Q8_0/Q4_K/Q6_K/IQ4_NL/IQ4_XS/MXFP4 (0 B SRAM!)
+    default: return 0u;     // F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/MXFP4 (0 B SRAM!)
   }
 }
 
@@ -60,6 +60,7 @@ constant uint kGgmlTypeF32    = 0u;
 constant uint kGgmlTypeF16    = 1u;
 constant uint kGgmlTypeQ8_0   = 8u;
 constant uint kGgmlTypeQ4_K   = 12u;
+constant uint kGgmlTypeQ5_K   = 13u;
 constant uint kGgmlTypeQ6_K   = 14u;
 constant uint kGgmlTypeIQ2XXS = 16u;
 constant uint kGgmlTypeIQ2XS  = 17u;
@@ -79,8 +80,12 @@ inline ushort ggml_ld_u16(const device uint8_t* p) {
 }
 
 inline uint ggml_ld_u32(const device uint8_t* p) {
+#ifdef OXIL_UNIV_GGML_ALIGNED_K45
+  return *reinterpret_cast<const device uint*>(p);
+#else
   const device ushort* q = reinterpret_cast<const device ushort*>(p);
   return uint(q[0]) | (uint(q[1]) << 16u);
+#endif
 }
 
 inline float ggml_ld_f16(const device uint8_t* p) {
@@ -112,6 +117,7 @@ inline ulong ggml_row_bytes(uint ggml_type, uint K) {
     case kGgmlTypeBF16:   return ulong(K) * 2ULL;
     case kGgmlTypeQ8_0:   return ulong(K >> 5u) * 34ULL;
     case kGgmlTypeQ4_K:   return ulong(K >> 8u) * 144ULL;
+    case kGgmlTypeQ5_K:   return ulong(K >> 8u) * 176ULL;
     case kGgmlTypeQ6_K:   return ulong(K >> 8u) * 210ULL;
     case kGgmlTypeIQ2XXS: return ulong(K >> 8u) * 66ULL;
     case kGgmlTypeIQ2XS:  return ulong(K >> 8u) * 74ULL;
@@ -341,9 +347,11 @@ inline void ggml_decode_8(
       return;
     }
 #endif
-#if !defined(OXIL_GGML_FIXED_TYPE) || OXIL_GGML_FIXED_TYPE == 12
-    case kGgmlTypeQ4_K: {
-      const device uint8_t* blk = row_ptr + ulong(sb) * 144ULL;
+#if !defined(OXIL_GGML_FIXED_TYPE) || OXIL_GGML_FIXED_TYPE == 12 || OXIL_GGML_FIXED_TYPE == 13
+    case kGgmlTypeQ4_K:
+    case kGgmlTypeQ5_K: {
+      const bool q5 = gt == kGgmlTypeQ5_K;
+      const device uint8_t* blk = row_ptr + ulong(sb) * (q5 ? 176ULL : 144ULL);
       const float d = ggml_ld_f16(blk);
       const float dmin = ggml_ld_f16(blk + 2u);
       uint sc = 0u, m = 0u;
@@ -351,11 +359,16 @@ inline void ggml_decode_8(
       const float dl = d * float(sc);
       const float ml = dmin * float(m);
       const uint sh = (ib32 & 1u) * 4u;
-      const device uint8_t* q = blk + 16u + (ib32 >> 1u) * 32u + l * 8u;
-      w_lo = float4(float((q[0] >> sh) & 0xFu), float((q[1] >> sh) & 0xFu),
-                    float((q[2] >> sh) & 0xFu), float((q[3] >> sh) & 0xFu)) * dl - ml;
-      w_hi = float4(float((q[4] >> sh) & 0xFu), float((q[5] >> sh) & 0xFu),
-                    float((q[6] >> sh) & 0xFu), float((q[7] >> sh) & 0xFu)) * dl - ml;
+      const device uint8_t* h = blk + 16u + l * 8u;
+      const device uint8_t* q = h + (q5 ? 32u : 0u) + (ib32 >> 1u) * 32u;
+      uint lo = (ggml_ld_u32(q) >> sh) & 0x0F0F0F0Fu;
+      uint hi = (ggml_ld_u32(q + 4u) >> sh) & 0x0F0F0F0Fu;
+      if (q5) {
+        lo |= ((ggml_ld_u32(h) >> ib32) & 0x01010101u) << 4u;
+        hi |= ((ggml_ld_u32(h + 4u) >> ib32) & 0x01010101u) << 4u;
+      }
+      w_lo = float4(as_type<uchar4>(lo)) * dl - ml;
+      w_hi = float4(as_type<uchar4>(hi)) * dl - ml;
       return;
     }
 #endif

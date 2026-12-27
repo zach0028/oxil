@@ -105,7 +105,8 @@ pub fn dequantize_row(ggml_type: GgmlType, src: &[u8], out: &mut [f32]) -> Resul
             }
         }
         GgmlType::Q8_0 => dequant_q8_0(src, out),
-        GgmlType::Q4K => dequant_q4_k(src, out),
+        GgmlType::Q4K => dequant_q4_q5_k::<144>(src, out),
+        GgmlType::Q5K => dequant_q4_q5_k::<176>(src, out),
         GgmlType::Q6K => dequant_q6_k(src, out),
         GgmlType::Iq4Nl => dequant_iq4_nl(src, out),
         GgmlType::Iq4Xs => dequant_iq4_xs(src, out),
@@ -137,13 +138,17 @@ fn dequant_q8_0(src: &[u8], out: &mut [f32]) {
     }
 }
 
-fn dequant_q4_k(src: &[u8], out: &mut [f32]) {
-    for (bi, dst) in out.as_chunks_mut::<256>().0.iter_mut().enumerate() {
-        let blk = &src[bi * 144..(bi + 1) * 144];
+fn dequant_q4_q5_k<const BYTES: usize>(src: &[u8], out: &mut [f32]) {
+    for (blk, dst) in src
+        .as_chunks::<BYTES>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<256>().0)
+    {
         let d = f16_bits_to_f32(rd_u16(blk, 0));
         let dmin = f16_bits_to_f32(rd_u16(blk, 2));
         let scales = &blk[4..16];
-        let qs = &blk[16..144];
+        let qs = &blk[BYTES - 128..];
         let mut is = 0usize;
         for chunk in 0..4 {
             let (sc1, m1_q) = get_scale_min_k4(is, scales);
@@ -155,8 +160,9 @@ fn dequant_q4_k(src: &[u8], out: &mut [f32]) {
             let q = &qs[chunk * 32..(chunk + 1) * 32];
             let base = chunk * 64;
             for l in 0..32 {
-                dst[base + l] = d1 * f32::from(q[l] & 0x0F) - m1;
-                dst[base + 32 + l] = d2 * f32::from(q[l] >> 4) - m2;
+                let high = if BYTES == 176 { blk[16 + l] >> is } else { 0 };
+                dst[base + l] = d1 * f32::from((q[l] & 0x0F) | ((high & 1) << 4)) - m1;
+                dst[base + 32 + l] = d2 * f32::from((q[l] >> 4) | ((high & 2) << 3)) - m2;
             }
             is += 2;
         }

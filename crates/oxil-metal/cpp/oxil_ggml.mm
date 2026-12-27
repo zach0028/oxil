@@ -8,6 +8,7 @@
 #include "shaders/ggml/ggml_gemm.hpp"
 #include "shaders/ggml/ggml_gemv.hpp"
 #include "shaders/ggml/ggml_tile.hpp"
+#include "shaders/ggml/univ_ggml_decode.hpp"
 #include "shaders/ggml/mistral5_moe_ggml.hpp"
 #include "shaders/ggml/mistral5_moe_ggml_nax.hpp"
 
@@ -50,8 +51,6 @@ float oxil_half_to_f32_cpu(std::uint16_t h, bool is_bf16) {
 
 namespace {
 
-constexpr std::size_t kGgmlTileWBytes = 24ULL << 20;  // 24 MiB reusable BF16 weight tile
-constexpr std::size_t kGgmlTileYBytes = 16ULL << 20;  // 16 MiB reusable tile output (T<=512 x 4096 x 4B)
 constexpr std::uint32_t kMaxGgmlTypeId = 40u;
 
 inline BufRef mk_buf_g(id<MTLBuffer> b, std::size_t off = 0u) {
@@ -112,6 +111,23 @@ bool ggml_moe_nax_env_disabled() {
   return v != nullptr && v[0] == '0';
 }
 
+id<MTLComputePipelineState> f16_tile_dequant(std::uint32_t type) {
+  struct Entry {
+    std::once_flag once;
+    id<MTLComputePipelineState> pso = nil;
+  };
+  static Entry cache[kMaxGgmlTypeId];
+  auto& entry = cache[type];
+  std::call_once(entry.once, [&] {
+    const auto src = "#define OXIL_GGML_TILE_F16 1\n" + build_ggml_tile_source(static_cast<int>(type));
+    entry.pso = OxilContext::instance().get_pipeline(
+        "univ_ggml_dequant_f16_v1_t" + std::to_string(type), src.c_str(), "oxil_ggml_dequant_to_f16", 31u);
+  });
+  return entry.pso;
+}
+
+}  // namespace
+
 bool ggml_fused_gemm_env_disabled() {
   static const bool disabled = []() {
     const char* v = std::getenv("OXIL_GGML_FUSED_GEMM");
@@ -119,8 +135,6 @@ bool ggml_fused_gemm_env_disabled() {
   }();
   return disabled;
 }
-
-}  // namespace
 
 std::size_t oxil_ggml_row_bytes_cpu(std::uint32_t ggml_type, std::uint32_t cols) {
   auto div_ok = [&](std::uint32_t bs, std::size_t bsz) -> std::size_t {
@@ -133,6 +147,7 @@ std::size_t oxil_ggml_row_bytes_cpu(std::uint32_t ggml_type, std::uint32_t cols)
     case 30u: return std::size_t(cols) * 2u;        // BF16
     case 8u:  return div_ok(32u, 34u);              // Q8_0
     case 12u: return div_ok(256u, 144u);            // Q4_K
+    case 13u: return div_ok(256u, 176u);            // Q5_K
     case 14u: return div_ok(256u, 210u);            // Q6_K
     case 16u: return div_ok(256u, 66u);             // IQ2_XXS
     case 17u: return div_ok(256u, 74u);             // IQ2_XS
@@ -292,6 +307,55 @@ id<MTLBuffer> m5_build_ggml_expert_ptrs_buf(
   return buf;
 }
 
+bool try_univ_ggml_decode(
+    OxilCommandStream& stream, const BufRef& x, const M5GpuLinear& lin,
+    const BufRef& y, std::uint32_t tokens) {
+  const auto gt = lin.meta, n = lin.out_dim, k = lin.in_dim;
+  if (tokens == 0u || tokens > 7u || (gt != 12u && gt != 13u && gt != 14u && gt != 21u) ||
+      (k != 4096u && k != 6656u && k != 19968u && k != 33280u) ||
+      (n != 256u && n != 1024u && n != 4096u && n != 6656u && n != 19968u && n != 202048u) ||
+      (x.offset & 7u) || (y.offset & 1u) || (lin.w_off & 3u)) return false;
+
+  const bool narrow = tokens == 1u && n <= 1024u;
+  id<MTLComputePipelineState> pso = nil;
+  if (narrow) {
+    pso = m5_ggml_type_psos(gt).gemv_r1;
+  } else {
+    struct Entry {
+      std::once_flag once;
+      id<MTLComputePipelineState> pipeline = nil;
+    };
+    static Entry cache[kMaxGgmlTypeId][7];
+    auto& entry = cache[gt][tokens - 1u];
+    std::call_once(entry.once, [&] {
+      const auto key = "univ_ggml_decode_v1_g" + std::to_string(gt) + "_t" + std::to_string(tokens);
+      const auto src = build_univ_ggml_decode_source(static_cast<int>(gt), tokens);
+      try {
+        entry.pipeline = OxilContext::instance().get_pipeline(
+            key, src.c_str(), "oxil_univ_ggml_decode", 31u);
+      } catch (const std::runtime_error& e) {
+        std::fprintf(stderr, "[oxil-metal] %s unavailable, using baseline: %s\n", key.c_str(), e.what());
+      }
+    });
+    pso = entry.pipeline;
+  }
+  if (!pso || pso.threadExecutionWidth != 32u || pso.maxTotalThreadsPerThreadgroup < 128u) return false;
+  stream.set_pipeline(pso);
+  stream.set_buffer(x, 0u);
+  stream.set_buffer(mk_buf_g(lin.w_buf, lin.w_off), 1u);
+  stream.set_buffer(y, 2u);
+  if (narrow) {
+    const GgmlLinearParamsHost gp{tokens, n, k, gt, 0u, 0u, 0.0f, 0.0f};
+    stream.set_bytes(&gp, sizeof(gp), 3u);
+  } else {
+    const std::uint32_t shape[] = {n, k};
+    stream.set_bytes(shape, sizeof(shape), 3u);
+  }
+  const auto rows = tokens == 1u && !narrow ? 8u : 4u;
+  stream.dispatch(MTLSizeMake(n / rows, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
+  return true;
+}
+
 void m5_encode_ggml_linear(
     OxilCommandStream& s,
     const Mistral5PsoTable& psos,
@@ -334,7 +398,7 @@ void m5_encode_ggml_linear(
 
   const bool use_tile_gemm =
       (T >= 16u) && (lin.out_dim >= 64u) && ((lin.in_dim % 64u) == 0u) &&
-      (lin.s_buf != nil) && (lin.b_buf != nil);
+      (lin.s_buf != nil) && (lin.b_buf != nil || psos.ggml.f16_tile_nax != nil);
 
   if (!use_tile_gemm) {
     const GgmlLinearParamsHost gp{
@@ -377,45 +441,55 @@ void m5_encode_ggml_linear(
       static_cast<std::uint32_t>(kGgmlTileYBytes / (std::size_t(T) * elem_y_b));
   const std::uint32_t max_tile_raw = std::min<std::uint32_t>(max_rows_w, max_rows_y);
   const std::uint32_t max_tile = std::max<std::uint32_t>(64u, max_tile_raw & ~63u);
+  const auto half_nax = psos.ggml.f16_tile_nax;
+  const auto dequant = half_nax ? f16_tile_dequant(ggml_type) : tp.dequant_to_bf16;
+  auto encode_tile = [&](std::uint32_t rows, id<MTLBuffer> dest, std::size_t off) {
+    if (half_nax) {
+      const std::uint32_t gp[] = {T, rows, lin.in_dim, lin.out_dim};
+      s.set_pipeline(half_nax);
+      s.set_buffer(mk_buf_g(x_buf, x_off), 0u);
+      s.set_buffer(mk_buf_g(lin.s_buf), 1u);
+      s.set_buffer(mk_buf_g(dest, off), 2u);
+      s.set_bytes(&gp, sizeof(gp), 3u);
+      s.dispatch(MTLSizeMake((rows + 63u) / 64u, (T + 63u) / 64u, 1u), MTLSizeMake(128u, 1u, 1u));
+    } else {
+      M5GpuLinear bf16_lin{};
+      bf16_lin.w_buf = lin.s_buf;
+      bf16_lin.out_dim = rows;
+      bf16_lin.in_dim = lin.in_dim;
+      m5_encode_linear(s, psos, x_buf, x_off, bf16_lin, dest, off, T, apply_relu2, out_f32, clamp_scale);
+    }
+    s.barrier();
+  };
 
   if (lin.out_dim <= max_rows_w) {
     const GgmlDequantTileParamsHost dp{0u, lin.out_dim, lin.in_dim, ggml_type};
-    s.set_pipeline(tp.dequant_to_bf16);
+    s.set_pipeline(dequant);
     s.set_buffer(mk_buf_g(lin.w_buf, lin.w_off), 0u);
     s.set_buffer(mk_buf_g(lin.s_buf, 0u), 1u);
     s.set_bytes(&dp, sizeof(dp), 2u);
     s.dispatch(MTLSizeMake((lin.out_dim + 15u) / 16u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
 
-    M5GpuLinear bf16_lin{};
-    bf16_lin.w_buf = lin.s_buf;
-    bf16_lin.w_off = 0u;
-    bf16_lin.out_dim = lin.out_dim;
-    bf16_lin.in_dim = lin.in_dim;
-    bf16_lin.format = 0u;
-    m5_encode_linear(s, psos, x_buf, x_off, bf16_lin, y_buf, y_off, T, apply_relu2, out_f32, clamp_scale);
-    s.barrier();
+    encode_tile(lin.out_dim, y_buf, y_off);
     return;
   }
 
   for (std::uint32_t r0 = 0u; r0 < lin.out_dim; r0 += max_tile) {
     const std::uint32_t n_tile = std::min<std::uint32_t>(max_tile, lin.out_dim - r0);
     const GgmlDequantTileParamsHost dp{r0, n_tile, lin.in_dim, ggml_type};
-    s.set_pipeline(tp.dequant_to_bf16);
+    s.set_pipeline(dequant);
     s.set_buffer(mk_buf_g(lin.w_buf, lin.w_off), 0u);
     s.set_buffer(mk_buf_g(lin.s_buf, 0u), 1u);
     s.set_bytes(&dp, sizeof(dp), 2u);
     s.dispatch(MTLSizeMake((n_tile + 15u) / 16u, 1u, 1u), MTLSizeMake(128u, 1u, 1u));
     s.barrier();
 
-    M5GpuLinear bf16_lin{};
-    bf16_lin.w_buf = lin.s_buf;
-    bf16_lin.w_off = 0u;
-    bf16_lin.out_dim = n_tile;
-    bf16_lin.in_dim = lin.in_dim;
-    bf16_lin.format = 0u;
-    m5_encode_linear(s, psos, x_buf, x_off, bf16_lin, lin.b_buf, 0u, T, apply_relu2, out_f32, clamp_scale);
-    s.barrier();
+    if (half_nax) {
+      encode_tile(n_tile, y_buf, y_off + std::size_t(r0) * 2u);
+      continue;
+    }
+    encode_tile(n_tile, lin.b_buf, 0u);
 
     const GgmlScatterColsParamsHost sp{T, n_tile, lin.out_dim, r0, out_f32 ? 1u : 0u, 0u};
     s.set_pipeline(psos.ggml.scatter_cols);

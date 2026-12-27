@@ -1,4 +1,5 @@
 #include "oxil_univ.hpp"
+#include "oxil_univ_prefill.hpp"
 #include "oxil_univ_runtime.hpp"
 
 #include "oxil-metal/src/ffi_univ.rs.h"
@@ -48,7 +49,56 @@ void encode_univ_linear(
     std::uint32_t out_n, std::uint32_t prefix_rows, std::uint32_t tail_start) {
   const std::uint32_t n = (out_n > 0u) ? out_n : lin.rows;
   const std::uint32_t flags = lin.is_f16 ? 2u : 0u;
-  if (lin.bits == 0u) {
+  if (lin.ggml_type) {
+    if (n != lin.rows || prefix_rows || tail_start || !m ||
+        x.nbytes / 2u / m < lin.cols || y.nbytes / 2u / m < n) {
+      throw std::invalid_argument("oxil-metal univ: invalid GGML projection dimensions");
+    }
+    M5GpuLinear w{};
+    w.w_buf = OxilArena::unwrap(lin.w);
+    w.w_off = lin.w.offset;
+    w.in_dim = lin.cols;
+    w.out_dim = n;
+    w.meta = lin.ggml_type;
+    w.format = kM5GpuLinearGgml;
+    static const bool decode_enabled = [] {
+      const auto* flag = std::getenv("OXIL_UNIV_GGML_DECODE");
+      return !flag || std::strcmp(flag, "0") != 0;
+    }();
+    if (decode_enabled && m <= 7u && try_univ_ggml_decode(stream, x, w, y, m)) return;
+    const auto* tiles = lin.prefill;
+    // Each original 192-row split whose remainder is below eight uses GEMV, not MMA.
+    const auto tail = m % 192u;
+    const auto tiled_rows = tail < 8u ? m - tail : m;
+    std::size_t start = 0;
+    // The shared encoder rounds its minimum tile up to 64 rows. Its final barrier
+    // orders the next use of both buffers, but only within the same command stream.
+    if (tiles && tiles->owner == &stream && tiled_rows > 192u && m <= 1024u &&
+        n >= 64u && n % 64u == 0u && lin.cols % 64u == 0u &&
+        lin.cols <= kGgmlTileWBytes / (64u * 2u) &&
+        std::size_t(tiled_rows) * lin.cols * 2u <= tiles->output.length &&
+        (x.offset | y.offset) % 16u == 0u) {
+      auto tiled = w;
+      tiled.s_buf = tiles->weights;
+      const std::uint32_t vectors = tiled_rows * lin.cols / 4u;
+      stream.set_pipeline(tiles->convert_x);
+      stream.set_buffer(x, 0u);
+      stream.set_buffer(OxilArena::wrap(tiles->output, 0u, vectors * 8u), 1u);
+      stream.set_bytes(&vectors, sizeof(vectors), 2u);
+      stream.dispatch(MTLSizeMake((vectors + 255u) / 256u, 1u, 1u), MTLSizeMake(256u, 1u, 1u));
+      stream.barrier();
+      m5_encode_ggml_linear(stream, tiles->psos, tiles->output, 0u,
+                            tiled, OxilArena::unwrap(y), y.offset, tiled_rows, false, false, 0.0f);
+      start = tiled_rows;
+    }
+    // The shared encoder selects fused MMA through T=192 without tile scratch buffers.
+    static const Mistral5PsoTable no_tiles{};
+    for (; start < m; start += 192u) {
+      const auto count = std::min<std::size_t>(192u, m - start);
+      m5_encode_ggml_linear(stream, no_tiles, OxilArena::unwrap(x), x.offset + start * lin.cols * 2u,
+                            w, OxilArena::unwrap(y), y.offset + start * n * 2u, count, false, false, 0.0f);
+    }
+  } else if (lin.bits == 0u) {
     encode_dense_bf16_auto(stream, arena, x, lin.w, y, m, n, lin.cols, prescaled_x, prescaled_unscale, flags);
   } else {
     encode_qgemm_auto(

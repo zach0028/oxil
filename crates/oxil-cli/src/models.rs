@@ -9,7 +9,7 @@ use crate::client;
 use crate::configs;
 use crate::discover::{
     dir_size_bytes, expand_tilde, find_in_path, format_bytes, home_dir, is_dflash_dir,
-    is_mistral5_dir, list_dflash_checkpoints, list_mistral5_checkpoints, list_qwen4_checkpoints,
+    list_dflash_checkpoints, list_mistral5_checkpoints, list_qwen4_checkpoints,
     list_universal_checkpoints, normalize_checkpoint_path, resolve_dflash_dir, resolve_model_dir,
     same_path, unified_ram_bytes,
 };
@@ -31,19 +31,31 @@ struct CheckpointMeta {
 
 /// Lists all discovered `Qwen4`, `Mistral 5`, and `DFlash2` checkpoints on this Mac.
 pub fn cmd_list(cfg: &ServerConfig) {
-    let pinned_is_m5 = cfg
+    use crate::checkpoint_info::CheckpointFormat;
+    let pinned_format = cfg
         .model_dir
         .as_deref()
-        .is_some_and(|p| normalize_checkpoint_path(p).is_ok_and(|n| is_mistral5_dir(&n)));
+        .and_then(|p| normalize_checkpoint_path(p).ok())
+        .map(|p| inspect_checkpoint_dir(&p).format);
+    let pinned_is_m5 = pinned_format.is_some_and(CheckpointFormat::is_mistral5);
+    let pinned_universal = matches!(
+        pinned_format,
+        Some(CheckpointFormat::UniversalAffine | CheckpointFormat::GlimmerGguf)
+    );
     let base_paths = collect_with_pinned(
         list_qwen4_checkpoints(),
-        (!pinned_is_m5).then_some(cfg.model_dir.as_ref()).flatten(),
+        (!pinned_is_m5 && !pinned_universal)
+            .then_some(cfg.model_dir.as_ref())
+            .flatten(),
     );
     let m5_paths = collect_with_pinned(
         list_mistral5_checkpoints(),
         pinned_is_m5.then_some(cfg.model_dir.as_ref()).flatten(),
     );
-    let univ_paths = list_universal_checkpoints();
+    let univ_paths = collect_with_pinned(
+        list_universal_checkpoints(),
+        pinned_universal.then_some(cfg.model_dir.as_ref()).flatten(),
+    );
     let draft_paths = collect_with_pinned(list_dflash_checkpoints(), cfg.dflash_dir.as_ref());
     let live_model = client::get_health(&cfg.host, cfg.port)
         .ok()
@@ -173,7 +185,11 @@ pub fn cmd_list(cfg: &ServerConfig) {
 fn print_row(meta: &CheckpointMeta, active: bool) {
     let mark = if active { "*" } else { " " };
     let fmt_badge = if meta.is_dflash {
-        "dflash2"
+        if meta.path.is_file() {
+            "DFlash GGUF"
+        } else {
+            "dflash2"
+        }
     } else {
         meta.probe.format.badge()
     };
@@ -271,6 +287,26 @@ pub struct PullOpts<'a> {
 /// `HuggingFace` `org/repo` via `hf`, auto-bundling companion drafters/vision/audio add-ons.
 #[allow(clippy::too_many_lines)]
 pub fn cmd_pull(target: &str, opts: PullOpts<'_>) -> Result<(), String> {
+    let local = expand_tilde(target.trim());
+    if local.is_file()
+        && local
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        let path = crate::gguf_pull::link_local(&local, opts.dir, opts.dry_run)?;
+        println!("Local GGUF: {}", path.display());
+        if !opts.no_use && !opts.dry_run {
+            let mut saved = user_config::load();
+            if is_dflash_dir(&path) {
+                saved.dflash_dir = Some(path.display().to_string());
+                saved.no_dflash = Some(false);
+            } else {
+                saved.model_dir = Some(path.display().to_string());
+            }
+            user_config::save(&saved)?;
+        }
+        return Ok(());
+    }
     let (repo, folder, extra_hf_args) =
         if let Some((r, f, extra)) = crate::gguf_pull::resolve_gguf_pull_spec(target) {
             (r, f, extra)
@@ -299,6 +335,9 @@ pub fn cmd_pull(target: &str, opts: PullOpts<'_>) -> Result<(), String> {
     let m5_audio_dest = models_root.join("cohere-transcribe-2.0-nano");
     let want_glimmer = dflash_folder.to_ascii_lowercase().contains("glimmer");
     let matches_family = |p: &Path| {
+        if p.is_file() {
+            return false;
+        }
         let name = p.to_string_lossy().to_ascii_lowercase();
         if want_glimmer {
             name.contains("glimmer")
@@ -318,8 +357,13 @@ pub fn cmd_pull(target: &str, opts: PullOpts<'_>) -> Result<(), String> {
         || is_dflash_dir(&dflash_dest)
         || has_configured_dflash;
     let ram_gib = unified_ram_bytes().map(|b| b / (1024 * 1024 * 1024));
-    let bundle_dflash =
-        should_bundle_dflash(&repo, &folder, opts.no_dflash, ram_gib, has_local_dflash);
+    let bundle_dflash = should_bundle_dflash(
+        &repo,
+        &folder,
+        opts.no_dflash || !extra_hf_args.is_empty(),
+        ram_gib,
+        has_local_dflash,
+    );
     let has_local_vision = find_local_m5_vision(Some(&m5_vision_dest)).is_some();
     let has_local_audio = find_local_cohere_asr(Some(&m5_audio_dest)).is_some();
     let bundle_vision = should_bundle_m5_vision(&repo, &folder, opts.no_vision, has_local_vision);
@@ -414,10 +458,15 @@ pub fn cmd_pull(target: &str, opts: PullOpts<'_>) -> Result<(), String> {
         );
         return Ok(());
     }
+    let downloaded = crate::gguf_pull::downloaded_glimmer(&dest, target)?;
     if opts.no_use {
-        println!("Activate it later with: `oxil models use {folder}`");
+        let query = downloaded
+            .as_deref()
+            .and_then(Path::to_str)
+            .unwrap_or(&folder);
+        println!("Activate it later with: `oxil models use {query}`");
     } else {
-        let resolved = fs::canonicalize(&dest).unwrap_or(dest);
+        let resolved = downloaded.unwrap_or_else(|| fs::canonicalize(&dest).unwrap_or(dest));
         let is_draft = is_dflash_dir(&resolved);
         let mut saved = user_config::load();
         let display_path = resolved.display().to_string();
@@ -579,12 +628,12 @@ pub fn resolve_pull_spec(raw: &str) -> Result<(String, String), String> {
 fn resolve_model_query(cfg: &ServerConfig, query: &str) -> Result<PathBuf, String> {
     let direct = expand_tilde(query.trim());
     if direct.exists() {
-        let normalized = normalize_checkpoint_path(&direct)?;
-        return Ok(fs::canonicalize(&normalized).unwrap_or(normalized));
+        return normalize_selection(&direct);
     }
-    let mut all = collect_with_pinned(list_qwen4_checkpoints(), cfg.model_dir.as_ref());
+    let mut all = list_qwen4_checkpoints();
     all.extend(list_mistral5_checkpoints());
     all.extend(list_universal_checkpoints());
+    all = collect_with_pinned(all, cfg.model_dir.as_ref());
     all.extend(collect_with_pinned(
         list_dflash_checkpoints(),
         cfg.dflash_dir.as_ref(),
@@ -631,9 +680,16 @@ fn match_checkpoint_query(candidates: &[PathBuf], query: &str) -> Result<PathBuf
     }
 }
 
+fn normalize_selection(p: &Path) -> Result<PathBuf, String> {
+    if crate::gguf_pull::is_glimmer_draft(p) {
+        return std::path::absolute(p).map_err(|e| e.to_string());
+    }
+    normalize_checkpoint_path(p)
+}
+
 fn collect_with_pinned(mut out: Vec<PathBuf>, pinned: Option<&PathBuf>) -> Vec<PathBuf> {
     if let Some(p) = pinned
-        && let Ok(norm) = normalize_checkpoint_path(p)
+        && let Ok(norm) = normalize_selection(p)
         && !out.iter().any(|x| same_path(Some(x), Some(&norm)))
     {
         out.insert(0, norm);

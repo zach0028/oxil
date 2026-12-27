@@ -237,6 +237,36 @@ Every optimization is gated against unquantized BF16 reference logits and offici
 
 *(Measured Boot RAM includes `oxil-server` runtime + `DFlash2` + `MTP` overhead via Darwin `phys_footprint`. On tight-memory Macs, `oxil config set no_mtp true` runs `DFlash2`-only mode and saves up to `1.58 GiB` RAM on BF16-MTP checkpoints like `Swift-Qwen4` (`~0.5 GiB` on quantized `oQ*e-mtp`) while keeping peak coding speed.)*
 
+### Muse Glimmer 1.5 GGUF (experimental, text only)
+
+This branch supports the Unsloth 30B `UD-IQ4_XS` target and optional `Q4_K_M` DFlash2 companion. The target embeds its tokenizer. No MLX conversion or separate tokenizer download is needed.
+
+See [Glimmer on M5 Pro](docs/glimmer-gguf-benchmarks.md) for the Oxil GGUF, Oxil MLX and Splash comparison, parity results and reproduction steps.
+
+```sh
+cargo build --release --bin oxil --bin oxil-server
+# Skip either download if the file is already in ~/models.
+hf download unsloth/Muse-Glimmer-1.5-30B-GGUF \
+  Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf \
+  dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --local-dir ~/models
+
+./target/release/oxil models list
+./target/release/oxil-server \
+  --model-dir ~/models/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf \
+  --dflash-dir ~/models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
+```
+
+Stop any existing inference server first. Use `--no-dflash` instead of `--dflash-dir …` to run only the target. Check `model_format` and `dflash_loaded` at `http://127.0.0.1:8080/health`. The `glimmer-1.5` preset still selects the MLX checkpoint.
+
+GGUF decode kernels and greedy DFlash2 draft-ahead are enabled by default. Greedy verification uses linear chains of at most seven rows to avoid switching to half-precision matrix multiplication. To disable either optimization, set the corresponding variable before starting the server:
+
+```sh
+export OXIL_UNIV_GGML_DFLASH=0
+export OXIL_UNIV_GGML_DECODE=0
+```
+
+**Experimental:** `OXIL_UNIV_GGML_PREFILL=1` enables tiled FP16 NAX prefill on supported hardware. It exceeded the 0.001 KL divergence limit against reference GGUF execution on an M5 Pro and is off by default.
+
 ### 1. Install `oxil` & pull a model (`GGUF v3`, `FITQ`, or `MLX`)
 
 **Prebuilt macOS arm64 binary (fastest, no Rust/Xcode required):**

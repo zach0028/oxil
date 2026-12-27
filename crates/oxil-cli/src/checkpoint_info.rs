@@ -32,6 +32,8 @@ pub enum CheckpointFormat {
     Mistral5Gguf,
     /// Universal Direct Metal 4 Transformer checkpoint (`Muse Glimmer`, `Llama`, `Qwen3`, `Gemma3`).
     UniversalAffine,
+    /// Muse Glimmer GGUF file.
+    GlimmerGguf,
 }
 
 impl CheckpointFormat {
@@ -49,6 +51,7 @@ impl CheckpointFormat {
             Self::Mistral5Q3Mixed => "M5 Q3-Mixed",
             Self::Mistral5Fitq => "M5 FITQ",
             Self::Mistral5Gguf => "M5 GGUF",
+            Self::GlimmerGguf => "Glimmer GGUF",
             Self::UniversalAffine => "universal",
         }
     }
@@ -106,11 +109,12 @@ pub fn list_fitq_files(dir: &Path) -> Vec<PathBuf> {
 #[must_use]
 pub fn inspect_checkpoint_dir(dir: &Path) -> CheckpointProbe {
     let resolved = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let folder_name = resolved
+    let glimmer = crate::gguf_pull::is_glimmer_file(dir);
+    let folder_name = if glimmer { dir } else { &resolved }
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("unknown");
-    if crate::gguf_pull::is_gguf_nemochonk(dir) {
+    if glimmer || crate::gguf_pull::is_gguf_nemochonk(dir) {
         let lower = folder_name.to_ascii_lowercase();
         let quant = [
             "iq3_s", "iq3_xxs", "iq2_s", "iq2_xs", "iq2_xxs", "iq4_xs", "iq4_nl", "q4_k", "q6_k",
@@ -120,10 +124,14 @@ pub fn inspect_checkpoint_dir(dir: &Path) -> CheckpointProbe {
         .find(|q| lower.contains(q))
         .map(str::to_ascii_uppercase);
         return CheckpointProbe {
-            format: CheckpointFormat::Mistral5Gguf,
+            format: if glimmer {
+                CheckpointFormat::GlimmerGguf
+            } else {
+                CheckpointFormat::Mistral5Gguf
+            },
             bits_label: quant.or_else(|| Some("GGUF".to_owned())),
-            has_vision: crate::gguf_pull::has_companion_mmproj_gguf(dir),
-            has_mtp: crate::gguf_pull::has_companion_mtp_gguf(dir),
+            has_vision: !glimmer && crate::gguf_pull::has_companion_mmproj_gguf(dir),
+            has_mtp: !glimmer && crate::gguf_pull::has_companion_mtp_gguf(dir),
             has_unquantized_ple: false,
         };
     }

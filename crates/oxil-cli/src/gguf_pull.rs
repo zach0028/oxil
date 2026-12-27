@@ -7,6 +7,18 @@ use std::path::{Path, PathBuf};
 /// Reads the first 64 KiB of a `.gguf` file and extracts `general.architecture` (`< 0.1 ms`).
 #[must_use]
 pub fn inspect_gguf_arch(path: &Path) -> Option<String> {
+    inspect_metadata(path, false).map(|m| m.arch)
+}
+
+#[derive(Default)]
+struct Metadata {
+    arch: String,
+    width: u32,
+    blocks: u32,
+}
+
+fn inspect_metadata(path: &Path, geometry: bool) -> Option<Metadata> {
+    let mut meta = Metadata::default();
     if !path.is_file() {
         return None;
     }
@@ -35,7 +47,7 @@ pub fn inspect_gguf_arch(path: &Path) -> Option<String> {
     };
     let rd_str = |p: &mut usize| -> Option<String> {
         let len = usize::try_from(rd_u64(p)?).ok()?;
-        let s = buf.get(*p..*p + len)?;
+        let s = buf.get(*p..p.checked_add(len)?)?;
         *p += len;
         Some(String::from_utf8_lossy(s).into_owned())
     };
@@ -53,7 +65,26 @@ pub fn inspect_gguf_arch(path: &Path) -> Option<String> {
         let key = rd_str(&mut pos)?;
         let vt = rd_u32(&mut pos)?;
         if key == "general.architecture" && vt == 8 {
-            return rd_str(&mut pos);
+            meta.arch = rd_str(&mut pos)?;
+            if !geometry {
+                return Some(meta);
+            }
+            continue;
+        }
+        if vt == 4
+            && let Some((prefix, field)) = key.split_once('.')
+            && prefix == meta.arch
+        {
+            let value = rd_u32(&mut pos)?;
+            match field {
+                "block_count" => meta.blocks = value,
+                "embedding_length" => meta.width = value,
+                _ => continue,
+            }
+            if meta.blocks != 0 && meta.width != 0 {
+                return Some(meta);
+            }
+            continue;
         }
         if let Some(sz) = scalar_sz(vt) {
             pos = pos.checked_add(sz)?;
@@ -65,6 +96,12 @@ pub fn inspect_gguf_arch(path: &Path) -> Option<String> {
         } else if vt == 9 {
             let et = rd_u32(&mut pos)?;
             let cnt = usize::try_from(rd_u64(&mut pos)?).ok()?;
+            if et == 8 {
+                for _ in 0..cnt {
+                    rd_str(&mut pos)?;
+                }
+                continue;
+            }
             let sz = scalar_sz(et)?;
             pos = pos.checked_add(sz.checked_mul(cnt)?)?;
             if pos > buf.len() {
@@ -74,11 +111,25 @@ pub fn inspect_gguf_arch(path: &Path) -> Option<String> {
             return None;
         }
     }
-    None
+    (!meta.arch.is_empty()).then_some(meta)
+}
+
+pub fn is_glimmer_draft(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        && inspect_metadata(path, true)
+            .is_some_and(|m| m.arch == "dflash" && m.width == 6656 && m.blocks == 5)
+}
+
+pub fn matches_glimmer_base(path: &Path) -> bool {
+    inspect_metadata(path, true)
+        .is_some_and(|m| m.arch == "muse-glimmer" && m.width == 6656 && m.blocks == 52)
 }
 
 fn is_companion_gguf_name(name_lower: &str) -> bool {
-    name_lower.starts_with("mmproj") || name_lower.starts_with("mtp")
+    name_lower.starts_with("mmproj")
+        || name_lower.starts_with("mtp")
+        || name_lower.starts_with("dflash")
 }
 
 /// Finds the primary model `.gguf` file inside `path` (either `path` itself if a file, or the
@@ -108,6 +159,63 @@ pub fn find_primary_gguf(path: &Path) -> Option<PathBuf> {
         .collect();
     cands.sort();
     cands.into_iter().next()
+}
+
+pub fn is_glimmer_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| !is_companion_gguf_name(&n.to_ascii_lowercase()))
+        && inspect_gguf_arch(path).as_deref() == Some("muse-glimmer")
+}
+
+pub fn collect_glimmer_files(
+    root: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    pred: fn(&Path) -> bool,
+) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if pred(&path) {
+            out.push(path);
+        } else if depth > 0 && path.is_dir() {
+            collect_glimmer_files(&path, depth - 1, out, pred);
+        }
+    }
+}
+
+pub fn glimmer_path(path: &Path) -> Result<Option<PathBuf>, String> {
+    let file = if is_glimmer_file(path) {
+        path.to_owned()
+    } else if path.is_dir()
+        && !path.join("config.json").is_file()
+        && !path.join("params.json").is_file()
+    {
+        let mut files = Vec::new();
+        collect_glimmer_files(path, 0, &mut files, is_glimmer_file);
+        match files.as_slice() {
+            [] => return Ok(None),
+            [only] => only.clone(),
+            _ => {
+                return Err(format!(
+                    "multiple Muse Glimmer GGUF files in {}; select a file",
+                    path.display()
+                ));
+            }
+        }
+    } else {
+        return Ok(None);
+    };
+    // Hugging Face snapshot symlinks resolve to extensionless blob names.
+    std::path::absolute(file)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 /// Returns `true` when `path` is a GGUF file or directory containing a `nemochonk` trunk model.
@@ -158,6 +266,67 @@ fn has_companion_prefix(path: &Path, prefix: &str) -> bool {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.to_ascii_lowercase().starts_with(prefix))
     })
+}
+
+pub fn downloaded_glimmer(dest: &Path, target: &str) -> Result<Option<PathBuf>, String> {
+    let Some((_, name)) = target.trim().split_once(':') else {
+        return Ok(None);
+    };
+    let name = name.trim();
+    if !name.to_ascii_lowercase().ends_with(".gguf") {
+        return Ok(None);
+    }
+    let mut files = Vec::new();
+    let draft = name.to_ascii_lowercase().contains("dflash");
+    collect_glimmer_files(
+        dest,
+        name.matches('/').count().max(1),
+        &mut files,
+        if draft {
+            is_glimmer_draft
+        } else {
+            is_glimmer_file
+        },
+    );
+    files.retain(|p| p.ends_with(name));
+    match files.as_slice() {
+        [] if !target.to_ascii_lowercase().contains("glimmer") => Ok(None),
+        [only] => std::path::absolute(only)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        [] => Err(format!(
+            "no Muse Glimmer GGUF matching {name} in {}",
+            dest.display()
+        )),
+        _ => Err(format!(
+            "multiple GGUF files matching {name}; specify the repository subdirectory"
+        )),
+    }
+}
+
+pub fn link_local(source: &Path, dir: Option<&Path>, dry_run: bool) -> Result<PathBuf, String> {
+    if !is_glimmer_file(source) && !is_glimmer_draft(source) {
+        return Err(format!(
+            "{} is not a Muse Glimmer model or draft GGUF",
+            source.display()
+        ));
+    }
+    let source = std::path::absolute(source).map_err(|e| e.to_string())?;
+    let root = dir.map_or_else(
+        || crate::discover::home_dir().join("models"),
+        |d| crate::discover::expand_tilde(&d.to_string_lossy()),
+    );
+    let root = std::path::absolute(root).map_err(|e| e.to_string())?;
+    let dest = root.join(source.file_name().ok_or("missing GGUF filename")?);
+    if !crate::discover::same_path(Some(&source), Some(&dest)) {
+        println!("Link : {} -> {}", dest.display(), source.display());
+        if !dry_run {
+            fs::create_dir_all(&root)
+                .and_then(|()| std::os::unix::fs::symlink(&source, &dest))
+                .map_err(|e| format!("cannot link {}: {e}", dest.display()))?;
+        }
+    }
+    Ok(dest)
 }
 
 /// Resolves `org/repo:QUANT` GGUF specs or `nemochonk-iq*` GSQ-RCO presets into
@@ -229,8 +398,10 @@ pub fn resolve_gguf_pull_spec(raw: &str) -> Option<(String, String, Vec<String>)
             inc.push("--include".to_owned());
             inc.push(format!("*/{quant}"));
         }
-        inc.push("--include".to_owned());
-        inc.push("mtp*.gguf".to_owned());
+        if !lower.contains("glimmer") {
+            inc.push("--include".to_owned());
+            inc.push("mtp*.gguf".to_owned());
+        }
         (folder, inc)
     } else {
         let folder = format!("{repo_name}-{}", quant.replace('/', "-"));

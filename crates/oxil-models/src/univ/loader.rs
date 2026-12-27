@@ -1,4 +1,7 @@
-//! Zero-copy Safetensors shard mapper building `UnivInitDesc` for `DirectUnivEngine`.
+//! Zero-copy Safetensors and GGUF shard mapper for `DirectUnivEngine`.
+
+mod gguf;
+mod gguf_draft;
 
 use std::path::Path;
 
@@ -74,6 +77,7 @@ impl TensorDir {
                 shard: loc.shard_idx,
                 off: loc.abs_offset,
                 is_f16: loc.dtype == "F16",
+                is_f32: loc.dtype == "F32",
                 present: true,
             })
     }
@@ -123,6 +127,7 @@ fn resolve_linear(
             cols: cols as u32,
             bits,
             gs,
+            ggml_type: 0,
             is_f16: s.dtype == "F16",
             present: true,
         })
@@ -138,20 +143,25 @@ fn resolve_linear(
             cols: w_cols as u32,
             bits: 0,
             gs: 0,
+            ggml_type: 0,
             is_f16: w.dtype == "F16",
             present: true,
         })
     }
 }
 
-/// Builds the complete zero-copy `UnivInitDesc` for `DirectUnivEngine::create`.
-#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
-pub fn build_univ_init_desc(
+struct TargetWeights {
+    shard_paths: Vec<String>,
+    embed_tokens: UnivLinearDesc,
+    final_norm: UnivBufDesc,
+    lm_head: UnivLinearDesc,
+    layers: Vec<UnivLayerDesc>,
+}
+
+fn safetensors_weights(
     model_dir: &Path,
     cfg: &UniversalConfig,
-    dflash_dir: Option<&Path>,
-    kv_mode: u32,
-) -> Result<UnivInitDesc, ModelError> {
+) -> Result<TargetWeights, ModelError> {
     let mut shard_paths = Vec::new();
     let base = TensorDir::open(
         &mut shard_paths,
@@ -231,6 +241,34 @@ pub fn build_univ_init_desc(
         });
     }
 
+    Ok(TargetWeights {
+        shard_paths,
+        embed_tokens,
+        final_norm,
+        lm_head,
+        layers,
+    })
+}
+
+/// Builds the complete zero-copy `UnivInitDesc` for `DirectUnivEngine::create`.
+#[allow(clippy::cast_possible_truncation)]
+pub fn build_univ_init_desc(
+    model_dir: &Path,
+    cfg: &UniversalConfig,
+    dflash_dir: Option<&Path>,
+    kv_mode: u32,
+) -> Result<UnivInitDesc, ModelError> {
+    let TargetWeights {
+        mut shard_paths,
+        embed_tokens,
+        final_norm,
+        lm_head,
+        layers,
+    } = if let Some(path) = super::glimmer_gguf::model_path(model_dir) {
+        gguf::weights(&path, cfg)?
+    } else {
+        safetensors_weights(model_dir, cfg)?
+    };
     let dflash = if let Some(df_dir) = dflash_dir {
         build_dflash_desc(&mut shard_paths, df_dir, cfg)?
     } else {
@@ -239,9 +277,9 @@ pub fn build_univ_init_desc(
 
     let mut desc = UnivInitDesc {
         shard_paths,
-        hidden_size: h as u32,
-        intermediate_size: inter as u32,
-        vocab_size: v as u32,
+        hidden_size: cfg.hidden_size as u32,
+        intermediate_size: cfg.intermediate_size as u32,
+        vocab_size: cfg.vocab_size as u32,
         num_layers: cfg.num_layers as u32,
         num_heads: cfg.num_heads as u32,
         num_kv_heads: cfg.num_kv_heads as u32,
@@ -370,6 +408,13 @@ fn build_dflash_desc(
     df_dir: &Path,
     target: &UniversalConfig,
 ) -> Result<UnivDFlashDesc, ModelError> {
+    if df_dir.is_file()
+        && df_dir
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+    {
+        return gguf_draft::weights(shard_paths, df_dir, target);
+    }
     let df_cfg = UnivDFlashConfig::from_dir(df_dir, target)?;
     let map = TensorDir::open(
         shard_paths,

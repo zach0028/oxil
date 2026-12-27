@@ -222,3 +222,110 @@ fn resolves_mistral5_and_glimmer_presets_with_matching_dflash() {
         false
     ));
 }
+
+#[test]
+fn glimmer_gguf_discovery_pull_and_launch() -> Result<(), String> {
+    use crate::gguf_pull::{
+        collect_glimmer_files, downloaded_glimmer, link_local, resolve_gguf_pull_spec,
+    };
+    let root = std::env::temp_dir().join(format!("oxil-gguf-{}", std::process::id()));
+    let dest = root.join("models");
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let blob = root.join("blob");
+    let name = "Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf";
+    let source = root.join(name);
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend(3u32.to_le_bytes());
+    bytes.extend(0u64.to_le_bytes());
+    bytes.extend(1u64.to_le_bytes());
+    bytes.extend(20u64.to_le_bytes());
+    bytes.extend(b"general.architecture");
+    bytes.extend(8u32.to_le_bytes());
+    bytes.extend(12u64.to_le_bytes());
+    bytes.extend(b"muse-glimmer");
+    fs::write(&blob, &bytes).map_err(|e| e.to_string())?;
+    std::os::unix::fs::symlink(&blob, &source).map_err(|e| e.to_string())?;
+    let linked = link_local(&source, Some(&dest), false)?;
+    fs::write(dest.join("mmproj.gguf"), &bytes).map_err(|e| e.to_string())?;
+    fs::write(dest.join("invalid.gguf"), b"invalid").map_err(|e| e.to_string())?;
+    let mut files = Vec::new();
+    collect_glimmer_files(&dest, 3, &mut files, crate::gguf_pull::is_glimmer_file);
+    assert_eq!(files, std::slice::from_ref(&linked));
+    assert_eq!(normalize_checkpoint_path(&dest)?, linked);
+    let spec = format!("unsloth/Muse-Glimmer-1.5-30B-GGUF:{name}");
+    let (_, _, args) = resolve_gguf_pull_spec(&spec).ok_or("pull spec")?;
+    assert!(args.iter().any(|arg| arg == name));
+    assert!(!args.iter().any(|arg| arg.contains("mtp")));
+    assert_eq!(downloaded_glimmer(&dest, &spec)?, Some(linked.clone()));
+    let meta = inspect_checkpoint(&linked, false);
+    assert_eq!(meta.probe.format.badge(), "Glimmer GGUF");
+    assert_eq!(format_caps(&meta), "IQ4_XS");
+    let cfg = ServerConfig::from_env(None, None, Some(linked.clone()), None, false, false);
+    assert_eq!(
+        resolve_model_query(&cfg, &linked.to_string_lossy())?,
+        linked
+    );
+    let args = server::build_server_args(&cfg, &[])?;
+    assert_eq!(args[1], linked.to_string_lossy());
+    assert!(!args.iter().any(|a| a == "--dflash-dir"));
+    fs::remove_dir_all(root).map_err(|e| e.to_string())
+}
+
+#[test]
+fn glimmer_gguf_draft_selection() -> Result<(), String> {
+    use crate::gguf_pull::{
+        downloaded_glimmer, is_glimmer_draft, is_glimmer_file, resolve_gguf_pull_spec,
+    };
+    fn header(arch: &str, width: u32, blocks: u32) -> Vec<u8> {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(3u64.to_le_bytes());
+        bytes.extend(20u64.to_le_bytes());
+        bytes.extend(b"general.architecture");
+        bytes.extend(8u32.to_le_bytes());
+        bytes.extend((arch.len() as u64).to_le_bytes());
+        bytes.extend(arch.as_bytes());
+        for (key, value) in [("embedding_length", width), ("block_count", blocks)] {
+            let key = format!("{arch}.{key}");
+            bytes.extend((key.len() as u64).to_le_bytes());
+            bytes.extend(key.as_bytes());
+            bytes.extend(4u32.to_le_bytes());
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes
+    }
+    let root = std::env::temp_dir().join(format!("oxil-draft-gguf-{}", std::process::id()));
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let name = "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf";
+    let draft = root.join(name);
+    let base = root.join("Muse-Glimmer-1.5-30B-IQ4_XS.gguf");
+    let bad = root.join("dflash-Qwen.gguf");
+    fs::write(&base, header("muse-glimmer", 6656, 52)).map_err(|e| e.to_string())?;
+    fs::write(&draft, header("dflash", 6656, 5)).map_err(|e| e.to_string())?;
+    fs::write(&bad, header("dflash", 4096, 5)).map_err(|e| e.to_string())?;
+    assert!(!is_glimmer_draft(&bad));
+    assert!(!is_glimmer_file(&draft));
+    assert!(is_dflash_dir(&draft));
+    assert!(normalize_checkpoint_path(&draft).is_err());
+    let mut cfg = ServerConfig::from_env(None, None, Some(base), Some(bad), false, false);
+    assert_eq!(resolve_model_query(&cfg, &draft.to_string_lossy())?, draft);
+    let args = server::build_server_args(&cfg, &[])?;
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "--dflash-dir" && w[1] == draft.to_string_lossy())
+    );
+    let explicit = root.join("explicit.gguf");
+    fs::write(&explicit, header("dflash", 6656, 5)).map_err(|e| e.to_string())?;
+    cfg.dflash_dir = Some(explicit.clone());
+    assert_eq!(resolve_dflash_dir(&cfg), Some(explicit));
+    cfg.no_dflash = true;
+    let args = server::build_server_args(&cfg, &[])?;
+    assert!(args.iter().any(|arg| arg == "--no-dflash"));
+    assert!(!args.iter().any(|arg| arg == "--dflash-dir"));
+    let spec = format!("unsloth/Muse-Glimmer-1.5-30B-GGUF:{name}");
+    let (_, _, args) = resolve_gguf_pull_spec(&spec).ok_or("draft pull spec")?;
+    assert!(args.iter().any(|a| a == name));
+    assert_eq!(downloaded_glimmer(&root, &spec)?, Some(draft));
+    fs::remove_dir_all(root).map_err(|e| e.to_string())
+}

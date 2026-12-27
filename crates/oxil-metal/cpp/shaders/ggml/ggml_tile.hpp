@@ -21,7 +21,11 @@ struct GgmlDequantTileParams {
 // Dequantizes rows `[row_start .. row_start + n_rows)` of ANY GGML weight tensor directly into a
 // contiguous `[n_rows, K]` BF16 tile buffer (`16 rows/TG` = `4` SGs x `4` rows, exact SRAM LUT).
 // Grid: {ceil(n_rows / 16), 1, 1}, TG: {128, 1, 1}.
+#ifdef OXIL_GGML_TILE_F16
+kernel void oxil_ggml_dequant_to_f16(
+#else
 kernel void oxil_ggml_dequant_to_bf16(
+#endif
     const device uint8_t* w [[buffer(0)]],
     device ushort* out_bf16 [[buffer(1)]],
     constant GgmlDequantTileParams& p [[buffer(2)]],
@@ -47,10 +51,15 @@ kernel void oxil_ggml_dequant_to_bf16(
       float4 w_lo, w_hi;
       ggml_decode_8(p.ggml_type, w_row, b32, l, tg_lut, tg_signs, w_lo, w_hi);
       const uint k0 = b32 * 32u + l * 8u;
+#ifdef OXIL_GGML_TILE_F16
+      reinterpret_cast<device half4*>(dst + k0)[0] = half4(w_lo);
+      reinterpret_cast<device half4*>(dst + k0 + 4u)[0] = half4(w_hi);
+#else
       reinterpret_cast<device ushort4*>(dst + k0)[0] =
           ushort4(m5_bf16_st(w_lo.x), m5_bf16_st(w_lo.y), m5_bf16_st(w_lo.z), m5_bf16_st(w_lo.w));
       reinterpret_cast<device ushort4*>(dst + k0 + 4u)[0] =
           ushort4(m5_bf16_st(w_hi.x), m5_bf16_st(w_hi.y), m5_bf16_st(w_hi.z), m5_bf16_st(w_hi.w));
+#endif
     }
   }
 }

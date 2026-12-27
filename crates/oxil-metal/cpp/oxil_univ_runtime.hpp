@@ -55,7 +55,7 @@ struct alignas(16) UnivQkPrepParamsHost {
   std::uint32_t M = 0u, n_q = 0u, n_kv = 0u, head_dim = 128u;
   std::uint32_t pos_base = 0u, kv_cap = 0u, is_sliding = 0u, has_rope = 1u;
   float neg_log2_step = 0.0f, rms_eps = 1e-5f, qk_scale_factor = 1.0f;
-  std::uint32_t qk_norm_mode = 0u, qk_norm_is_f16 = 0u, kv_mode = 0u, pad0 = 0u, pad1 = 0u;
+  std::uint32_t qk_norm_mode = 0u, qk_norm_is_f16 = 0u, kv_mode = 0u, interleaved_qk = 0u, pad1 = 0u;
   std::uint32_t q_kvh_major = 0u, tree_active = 0u, depth_packed[2] = {};
 };
 static_assert(sizeof(UnivQkPrepParamsHost) == 80u, "UnivQkPrepParamsHost must be 80B");
@@ -155,10 +155,14 @@ struct UnivShardMap {
   std::vector<id<MTLBuffer>> straddle_bufs;
 };
 
+struct UnivGgmlPrefill;
+
 struct UnivGpuLinear {
   BufRef w, s, b;
+  std::uint32_t ggml_type = 0;
   std::uint32_t rows = 0, cols = 0, bits = 0, gs = 64;
   bool is_f16 = false, present = false;
+  const UnivGgmlPrefill* prefill = nullptr;
 };
 
 struct UnivGpuNorm {
@@ -304,6 +308,7 @@ struct UnivEngineImpl {
 
   UnivDFlashState dflash;
   UnivPsos psos;
+  std::unique_ptr<UnivGgmlPrefill> ggml_prefill;
   std::unique_ptr<OxilCommandStream> stream;
   std::unique_ptr<OxilArena> arena;
   std::unique_ptr<OxilCommandStream> stream_tail;

@@ -343,8 +343,8 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         // over 80% physical RAM; explicit `--dflash-dir` is always honored.
         let df_resolved = match df_resolved {
             Some((ref p, true)) if phys_ram > 0 => {
-                let target_b = dir_safetensors_bytes(&model_root);
-                let draft_b = dir_safetensors_bytes(p);
+                let target_b = checkpoint_bytes(&model_root);
+                let draft_b = checkpoint_bytes(p);
                 let ram_cap = phys_ram.saturating_mul(80) / 100;
                 if target_b.saturating_add(draft_b) > ram_cap {
                     let target_mib = target_b >> 20;
@@ -560,8 +560,16 @@ fn log_metal_runtime_caps(backend: &MlxBackend) {
     }
 }
 
-/// Sums top-level `.safetensors` sizes in `dir` for pre-flight RAM headroom checks.
-fn dir_safetensors_bytes(dir: &std::path::Path) -> u64 {
+fn checkpoint_bytes(dir: &std::path::Path) -> u64 {
+    if !dir.join("config.json").is_file()
+        && let Ok(shards) = oxil_models::gguf::resolve_gguf_shards(dir)
+    {
+        return shards
+            .iter()
+            .filter_map(|p| p.metadata().ok())
+            .map(|m| m.len())
+            .sum();
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
     };

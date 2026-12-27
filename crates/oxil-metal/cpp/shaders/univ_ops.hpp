@@ -105,6 +105,9 @@ kernel void univ_embed_tokens(
   device OxilBfT* dst = out + size_t(row) * size_t(p.H);
 
   float ss = 0.0f;
+#ifdef UNIV_GGML_VOCAB
+  ss = univ_ggml_embed_row(w, tok_id, p.H, tid, reinterpret_cast<device ushort*>(dst), p.embed_scale);
+#else
   if (p.bits == 0u) {
     const device ushort* src = reinterpret_cast<const device ushort*>(w) + size_t(tok_id) * size_t(p.H);
     for (uint c = tid; c < p.H; c += 256u) {
@@ -126,12 +129,13 @@ kernel void univ_embed_tokens(
       ss = fma(v, v, ss);
     }
   }
+#endif
   if (p.weightless_norm == 0u) return;
 
   threadgroup float sm[8];
   ss = simd_sum(ss);
   if (lane == 0u) sm[sg] = ss;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
   float tot = 0.0f;
   for (int i = 0; i < 8; ++i) tot += sm[i];
   const float inv = metal::rsqrt(tot / float(p.H) + p.eps);
@@ -483,13 +487,18 @@ struct UnivQkPrepParams {
   uint qk_norm_mode;    // 0 = none, 1 = weightless, 2 = weighted w, 3 = weighted (1+w)
   uint qk_norm_is_f16;
   uint kv_mode;         // 0 = BF16, 1 = TQ4 sym, 2 = q4_gs32_zpf16 asym
-  uint pad0;
+  uint interleaved_qk;
   uint pad1;
   // Wave 2A trailing fields (16B aligned, total struct size = 80 B):
   uint q_kvh_major;     // 0 = [M, n_q, D] in-place, 1 = [n_kv, M, gqa, D] into buffer(8)
   uint tree_active;     // 0 = linear RoPE pos_base+tok, 1 = tree RoPE pos_base+depth[tok]
   uint depth_packed[2]; // 16 x 4-bit tree depths for tok 0..15
 };
+
+// Glimmer GGUF pairs adjacent projection rows; the rotary kernel pairs the two head halves.
+inline uint univ_qk_lane(uint d, uint D, uint interleaved) {
+  return interleaved ? (d % (D / 2u)) * 2u + d / (D / 2u) : d;
+}
 
 // Fused Q/K RMSNorm + qk_scale_factor + split-half RoPE + BF16/TQ4/q4_gs32_zpf16 KV cache write.
 // Grid: {1, n_q + 2*n_kv, M}, TG: {32, 1, 1}. Supports head_dim in {64, 128, 256}.
@@ -524,7 +533,7 @@ kernel void univ_qk_prep_and_kv_write(
     float vals[8];
     float ss = 0.0f;
     for (uint b = 0u; b < n_blks; ++b) {
-      const float v = bf_ld(qh[b * 32u + lane]);
+      const float v = bf_ld(qh[univ_qk_lane(b * 32u + lane, D, p.interleaved_qk)]);
       vals[b] = v;
       ss = fma(v, v, ss);
     }
@@ -568,7 +577,7 @@ kernel void univ_qk_prep_and_kv_write(
     float vals[8];
     float ss = 0.0f;
     for (uint b = 0u; b < n_blks; ++b) {
-      const float v = bf_ld(kh[b * 32u + lane]);
+      const float v = bf_ld(kh[univ_qk_lane(b * 32u + lane, D, p.interleaved_qk)]);
       vals[b] = v;
       ss = fma(v, v, ss);
     }

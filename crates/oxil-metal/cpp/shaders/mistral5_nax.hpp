@@ -125,12 +125,12 @@ inline void m5_nax_store_out(
 // 1. Direct BF16 Linear NAX (`TM in {8, 64}, TN = 64, BK = 64`, ZERO SRAM copy!)
 // Grid: {ceil(N/64), ceil(T/TM), 1}, TG: {128, 1, 1}.
 // ============================================================================
-template <ushort TM>
+template <ushort TM, typename Scalar, typename Params>
 inline void m5_bf16_gemm_nax_impl(
-    device bfloat* x,
-    device bfloat* w,
+    device Scalar* x,
+    device Scalar* w,
     device uint8_t* y_raw,
-    constant M5LinearParams& p,
+    constant Params& p,
     uint2 tgp) {
   constexpr ushort TN = 64;
   constexpr ushort BK = 64;

@@ -141,7 +141,9 @@ void UnivEngineImpl::run_target_forward(
 
     const std::uint32_t gqa = std::max(1u, num_heads / std::max(1u, num_kv_heads));
     const bool d_ok = (head_dim == 64u || head_dim == 128u);
-    const std::uint32_t attn_mode = !d_ok ? 0u
+    const bool linear_ggml = want_kick && lm_head.ggml_type && !tree_active &&
+        !kick_cfg->sampled_chain && head_dim == 128u && gqa >= 2u;
+    const std::uint32_t attn_mode = linear_ggml ? 1u : !d_ok ? 0u
         : ((!tree_active && m >= 16u && m * gqa >= 64u) ? 3u
             : ((m > 1u && m * gqa >= 8u) ? 2u : ((!tree_active && head_dim == 128u && gqa >= 2u) ? 1u : 0u)));
     const bool compact_last_layer =
@@ -158,7 +160,7 @@ void UnivEngineImpl::run_target_forward(
           if (sp > 1u) max_m_splits = std::max(max_m_splits, sp);
         }
       } else {
-        const std::uint32_t sp = univ_choose_attn_splits(m, num_heads, num_kv_heads, span, attn_mode);
+        const std::uint32_t sp = univ_choose_attn_splits(linear_ggml ? 1u : m, num_heads, num_kv_heads, span, attn_mode);
         std::uint32_t pp = 0u, tp = 0u;
         if (sp > 1u) max_m_splits = std::max(max_m_splits, m * sp);
         else if (compute_l2_multipass(*this, ly, m, pos_base, attn_mode, sp, tree_active, gqa, pp, tp)) {
@@ -189,15 +191,15 @@ void UnivEngineImpl::run_target_forward(
     const BufRef argmax_shared = arena->shared_ref(0u, std::uint64_t(m) * 4ULL);
 
     const bool has_bf16_hw = OxilContext::instance().caps().has_metal32_bfloat;
-    const bool use_nax_pre_base = stream->using_metal4() && oxil_attn_nax_prefill_ok() &&
+    const bool use_nax_pre_base = !linear_ggml && stream->using_metal4() && oxil_attn_nax_prefill_ok() &&
         (head_dim == 128u || head_dim == 256u) && !tree_active && m >= 16u && m * gqa >= 32u;
-    const bool use_nax_dec_base = stream->using_metal4() && oxil_attn_nax_decode_ok() &&
+    const bool use_nax_dec_base = !linear_ggml && stream->using_metal4() && oxil_attn_nax_decode_ok() &&
         (head_dim == 128u || head_dim == 256u) && !use_nax_pre_base && !tree_active && m >= 2u && m * gqa >= 8u;
     const bool use_q_kvh = use_nax_pre_base && num_kv_heads > 1u;
     const BufRef q_kvh_buf = use_q_kvh ? arena->alloc_scratch(std::uint64_t(m) * q_dim * 2ULL) : q_buf;
 
-    const bool use_shared_prescale = !has_bf16_hw && (m > 2u);
-    const bool use_a9_t16 = qgemm_wants_a9_table16(m) && (H % 64u) == 0u && (q_dim % 64u) == 0u && (I % 64u) == 0u;
+    const bool use_shared_prescale = !embed_tokens.ggml_type && !has_bf16_hw && (m > 2u);
+    const bool use_a9_t16 = !embed_tokens.ggml_type && qgemm_wants_a9_table16(m) && (H % 64u) == 0u && (q_dim % 64u) == 0u && (I % 64u) == 0u;
     const std::uint32_t emit_pre_mode = use_a9_t16 ? 2u : (use_shared_prescale ? 1u : 0u);
     const std::uint32_t m_pad = (m + 7u) & ~7u;
     const std::uint32_t dispatch_m = (emit_pre_mode != 0u) ? m_pad : m;
@@ -299,7 +301,7 @@ void UnivEngineImpl::run_target_forward(
         UnivQkPrepParamsHost qp{
             m, num_heads, num_kv_heads, head_dim, pos_base, kv.cap,
             ly.is_sliding ? 1u : 0u, ly.has_rope ? 1u : 0u, neg_log2_step, rms_norm_eps, qk_scale_factor,
-            layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, lkv_mode, 0u, 0u,
+            layer_qk_mode, ly.q_norm.is_f16 ? 1u : 0u, lkv_mode, ly.q_proj.ggml_type ? 1u : 0u, 0u,
             step_q_kvh ? 1u : 0u, tree_active ? 1u : 0u, {depth_packed[0], depth_packed[1]}};
         stream->set_pipeline(psos.qk_prep);
         stream->set_buffer(q_buf, 0); stream->set_buffer(k_buf, 1); stream->set_buffer(v_buf, 2);
@@ -328,7 +330,7 @@ void UnivEngineImpl::run_target_forward(
       const bool fuse_attn_gate = ly.attn_gate_proj.present && (has_bf16_hw || step_m <= 2u) && (step_emit_pre == 0u);
       {
         const std::uint32_t span = ly.is_sliding ? std::min(step_pos + step_m, ly.sliding_window) : (step_pos + step_m);
-        const std::uint32_t splits = univ_choose_attn_splits(step_m, num_heads, num_kv_heads, span, step_attn_mode);
+        const std::uint32_t splits = univ_choose_attn_splits(linear_ggml ? 1u : step_m, num_heads, num_kv_heads, span, step_attn_mode);
         std::uint32_t pass_pages = 0u, total_pages = 0u;
         const bool use_l2_mp = compute_l2_multipass(
             *this, ly, step_m, step_pos, step_attn_mode, splits, tree_active, gqa, pass_pages, total_pages);

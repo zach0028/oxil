@@ -225,7 +225,7 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
         "version": env!("CARGO_PKG_VERSION"),
         "loaded_model": state.model_id,
         "architecture": state.architecture,
-        "model_format": "mlx",
+        "model_format": state.sessions.model().model_format,
         "decode_backend": state.decode_backend,
         "kv_mode": state.kv_mode,
         "dflash_loaded": state.dflash_loaded,

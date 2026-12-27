@@ -133,9 +133,11 @@ pub fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
     ca == cb
 }
 
-/// Normalizes a checkpoint path override: accepts a model directory containing `config.json`
-/// or a direct `*.fitq` file whose parent directory contains `config.json` and no conflicting weights.
+/// Normalizes a checkpoint directory, FITQ container or Muse Glimmer GGUF path.
 pub fn normalize_checkpoint_path(raw: &Path) -> Result<PathBuf, String> {
+    if let Some(file) = crate::gguf_pull::glimmer_path(raw)? {
+        return Ok(file);
+    }
     if raw.is_file() && raw.extension().and_then(|e| e.to_str()) == Some("fitq") {
         let parent = raw
             .parent()
@@ -175,7 +177,7 @@ pub fn normalize_checkpoint_path(raw: &Path) -> Result<PathBuf, String> {
         return Ok(fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf()));
     }
     Err(format!(
-        "model directory {} does not contain config.json or Mistral 5 params.json+tekken.json",
+        "model directory {} does not contain config.json, Mistral 5 params.json+tekken.json or supported GGUF weights",
         raw.display()
     ))
 }
@@ -225,20 +227,9 @@ pub fn resolve_model_dir(cfg: &ServerConfig) -> Result<PathBuf, String> {
         })
 }
 
-/// Resolves an optional `DFlash2` companion draft checkpoint directory compatible with the active model.
-pub fn resolve_dflash_dir(cfg: &ServerConfig) -> Option<PathBuf> {
-    let model = resolve_model_dir(cfg).ok();
-    let matches = |d: &Path| {
-        d.join("config.json").is_file()
-            && model
-                .as_deref()
-                .is_none_or(|m| crate::server::dflash_matches_model(d, m))
-    };
-    if let Some(dir) = &cfg.dflash_dir {
-        return matches(dir).then(|| dir.clone());
-    }
-    list_dflash_checkpoints().into_iter().find(|d| matches(d))
-}
+#[path = "discover_dflash.rs"]
+mod drafts;
+pub use drafts::{is_dflash_dir, list_dflash_checkpoints, resolve_dflash_dir};
 
 /// Checks whether `haystack` contains `needle` at a non-digit boundary so `"16bit"` never
 /// matches `"6bit"`, `"12bit"` never matches `"2bit"`, and `"18bit"` never matches `"8bit"`.
@@ -418,6 +409,12 @@ pub fn list_universal_checkpoints() -> Vec<PathBuf> {
     let mut found = Vec::new();
     for root in checkpoint_roots() {
         collect_checkpoints(&root, 3, &mut found, is_universal_checkpoint);
+        crate::gguf_pull::collect_glimmer_files(
+            &root,
+            3,
+            &mut found,
+            crate::gguf_pull::is_glimmer_file,
+        );
     }
     found.sort();
     dedup_paths(found)
@@ -438,24 +435,6 @@ fn collect_mistral5_checkpoints(dir: &Path, depth: usize, out: &mut Vec<PathBuf>
             }
         }
     }
-}
-
-/// Scans standard checkpoint roots for all `DFlash2` draft checkpoints.
-pub fn list_dflash_checkpoints() -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for root in checkpoint_roots() {
-        collect_checkpoints(&root, 3, &mut found, is_dflash_checkpoint);
-    }
-    found.sort();
-    dedup_paths(found)
-}
-
-/// Returns true if `dir` is a valid `DFlash2` draft checkpoint directory.
-pub fn is_dflash_dir(dir: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(dir.join("config.json")) else {
-        return false;
-    };
-    serde_json::from_str::<serde_json::Value>(&raw).is_ok_and(|val| is_dflash_checkpoint(dir, &val))
 }
 
 fn checkpoint_roots() -> [PathBuf; 2] {

@@ -1,5 +1,5 @@
-//! Barrier 1 bit-exact GPU-vs-CPU parity verification for ALL 16 supported GGML types
-//! (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`,
+//! Barrier 1 bit-exact GPU-vs-CPU parity verification for all supported GGML types
+//! (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`,
 //! `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_S`, `IQ1_M`, `MXFP4`) across:
 //! 1. `oxil_ggml_dequant_to_bf16` (exact BF16 rounding match against `libggml-base`-verified Rust ref)
 //! 2. `oxil_ggml_gemv` (`T = 1`) + `oxil_ggml_gemv_t4` (`T = 4`) + `oxil_ggml_lm_head_argmax`
@@ -20,12 +20,13 @@ use std::error::Error;
 use oxil_metal::mistral5::{ggml_eval_dequant, ggml_eval_linear, ggml_eval_moe};
 use oxil_models::gguf::{GgmlType, dequantize_row};
 
-const ALL_16_TYPES: [GgmlType; 16] = [
+const ALL_TYPES: [GgmlType; 17] = [
     GgmlType::F32,
     GgmlType::F16,
     GgmlType::Bf16,
     GgmlType::Q8_0,
     GgmlType::Q4K,
+    GgmlType::Q5K,
     GgmlType::Q6K,
     GgmlType::Iq4Nl,
     GgmlType::Iq4Xs,
@@ -102,8 +103,8 @@ fn make_ggml_matrix(
                     GgmlType::Q6K | GgmlType::Iq4Xs | GgmlType::Iq4Nl | GgmlType::Q8_0 => {
                         (0x00u8, 0x1Cu8)
                     } // 2^-8
-                    GgmlType::Q4K => (0x00u8, 0x20u8), // 2^-7
-                    _ => (0x00u8, 0x28u8),             // 2^-5
+                    GgmlType::Q4K | GgmlType::Q5K => (0x00u8, 0x20u8),
+                    _ => (0x00u8, 0x28u8),
                 };
                 for b in 0..nb {
                     let blk = &mut row_dst[b * bsz..(b + 1) * bsz];
@@ -115,7 +116,7 @@ fn make_ggml_matrix(
                             blk[208] = sc_lo;
                             blk[209] = sc_hi;
                         }
-                        GgmlType::Q4K => {
+                        GgmlType::Q4K | GgmlType::Q5K => {
                             blk[0] = sc_lo;
                             blk[1] = sc_hi;
                             blk[2] = 0x00;
@@ -161,11 +162,39 @@ fn clamped_relu2(x: f32, clamp_scale: f32) -> f32 {
 }
 
 #[test]
-fn all_16_ggml_types_dequant_to_bf16_match_cpu_0_ulp() -> Result<(), Box<dyn Error>> {
+fn q5_k_high_bits_follow_subblock_order() -> Result<(), Box<dyn Error>> {
+    let mut block = [0u8; 176];
+    block[..4].copy_from_slice(&[0, 0x3c, 0, 0x38]);
+    block[4..8].fill(1);
+    block[8..12].fill(2);
+    block[12..16].fill(0x21);
+    for i in 0..8 {
+        block[16 + i] = 1 << i;
+    }
+    block[48..].fill(0x53);
+    let mut row = [0.0; 256];
+    dequantize_row(GgmlType::Q5K, &block, &mut row)?;
+    for (i, value) in row.into_iter().enumerate() {
+        let low = if i % 64 < 32 { 3.0_f32 } else { 5.0 };
+        let high = if i % 32 == i / 32 { 16.0 } else { 0.0 };
+        assert_eq!(value.to_bits(), (low + high - 1.0).to_bits());
+    }
+    Ok(())
+}
+
+#[test]
+fn all_ggml_types_dequant_to_bf16_match_cpu_0_ulp() -> Result<(), Box<dyn Error>> {
     let rows = 12usize;
     let cols = 512usize;
-    for ty in ALL_16_TYPES {
-        let raw = make_ggml_matrix(ty, rows, cols, 3)?;
+    for ty in ALL_TYPES {
+        let mut raw = make_ggml_matrix(ty, rows, cols, 3)?;
+        if matches!(ty, GgmlType::Q5K | GgmlType::Q4K | GgmlType::Iq4Xs) {
+            // Glimmer projections use FP16 subnormal block scales.
+            raw[..2].copy_from_slice(&0x0100_u16.to_le_bytes());
+            if ty != GgmlType::Iq4Xs {
+                raw[2..4].copy_from_slice(&0x0200_u16.to_le_bytes());
+            }
+        }
         let mut gpu_bf16 = vec![0u16; rows * cols];
         ggml_eval_dequant(ty.as_u32(), rows as u32, cols as u32, &raw, &mut gpu_bf16)?;
 
@@ -193,10 +222,10 @@ fn all_16_ggml_types_dequant_to_bf16_match_cpu_0_ulp() -> Result<(), Box<dyn Err
 }
 
 #[test]
-fn all_16_ggml_types_linear_t1_t4_t32_and_argmax_match_cpu() -> Result<(), Box<dyn Error>> {
+fn all_ggml_types_linear_t1_t4_t32_and_argmax_match_cpu() -> Result<(), Box<dyn Error>> {
     let n = 128usize;
     let k = 512usize;
-    for ty in ALL_16_TYPES {
+    for ty in ALL_TYPES {
         let raw = make_ggml_matrix(ty, n, k, 7)?;
         let rb = ty.row_bytes(k)?;
         let mut w_cpu = vec![0.0f32; n * k];
@@ -288,6 +317,7 @@ fn fused_ggml_gemm_odd_shapes_and_relu2_match_cpu() -> Result<(), Box<dyn Error>
         (GgmlType::Iq3S, 17usize, 96usize, 256usize, false),
         (GgmlType::Iq3S, 33usize, 96usize, 256usize, true),
         (GgmlType::Q4K, 19usize, 100usize, 512usize, true),
+        (GgmlType::Q5K, 19usize, 100usize, 512usize, true),
         (GgmlType::Q8_0, 35usize, 72usize, 256usize, false),
         (GgmlType::Mxfp4, 16usize, 65usize, 256usize, true),
     ];
@@ -355,6 +385,7 @@ fn fused_ggml_gemm_odd_shapes_and_relu2_match_cpu() -> Result<(), Box<dyn Error>
 fn ggml_moe_mixed_types_t1_t4_t16_match_cpu() -> Result<(), Box<dyn Error>> {
     // Test mixed (w1_type, w2_type) pairs matching real NemoChonk GSQ-RCO + MTP-MXFP4 blocks!
     let pairs = [
+        (GgmlType::Q5K, GgmlType::Iq4Xs),
         (GgmlType::Iq2Xxs, GgmlType::Iq1M),
         (GgmlType::Iq3S, GgmlType::Iq2S),
         (GgmlType::Iq3Xxs, GgmlType::Iq2Xs),
@@ -419,7 +450,8 @@ fn ggml_moe_mixed_types_t1_t4_t16_match_cpu() -> Result<(), Box<dyn Error>> {
                 &w1_raw,
                 &w2_raw,
                 &mut gpu_out,
-            )?;
+            )
+            .map_err(|err| format!("{t1:?}/{t2:?} T={t}: {err}"))?;
 
             let mut max_abs = 0.0f32;
             let mut max_ref = 0.0f32;

@@ -1,6 +1,9 @@
 #include "oxil_univ.hpp"
+#include "oxil_ggml.hpp"
+#include "shaders/univ_ggml_embed.hpp"
 #include "oxil_memory_policy.hpp"
 #include "oxil_univ_runtime.hpp"
+#include "oxil_univ_prefill.hpp"
 
 #include "oxil-metal/src/ffi_univ.rs.h"
 #include "shaders/univ_attn.hpp"
@@ -78,6 +81,14 @@ struct UnivAlignedSlabAlloc {
   }
 };
 
+std::uint64_t ggml_bytes(const UnivLinearDesc& d) {
+  const auto stride = oxil_ggml_row_bytes_cpu(d.ggml_type, d.cols);
+  if (!stride || !d.rows || d.cols % 32u || d.rows > UINT64_MAX / stride) {
+    throw std::invalid_argument("oxil-metal univ: unsupported GGML type or matrix dimensions");
+  }
+  return stride * d.rows;
+}
+
 std::vector<std::uint64_t> compute_shard_ref_bytes(const UnivInitDesc& desc) {
   const std::size_t n = desc.shard_paths.size();
   std::vector<std::uint64_t> ref(n, 0ULL);
@@ -88,10 +99,12 @@ std::vector<std::uint64_t> compute_shard_ref_bytes(const UnivInitDesc& desc) {
     const std::uint64_t key = (std::uint64_t(sh) << 48u) | (off & 0xFFFFFFFFFFFFULL);
     if (seen.insert(key).second) ref[sh] += nb;
   };
-  auto add_b = [&](const UnivBufDesc& d, std::uint64_t nb) { if (d.present) add_sl(d.shard, d.off, nb); };
+  auto add_b = [&](const UnivBufDesc& d, std::uint64_t nb) { if (d.present) add_sl(d.shard, d.off, d.is_f32 ? nb * 2u : nb); };
   auto add_l = [&](const UnivLinearDesc& d) {
     if (!d.present) return;
-    if (d.bits == 0u) {
+    if (d.ggml_type) {
+      add_sl(d.w_shard, d.w_off, ggml_bytes(d));
+    } else if (d.bits == 0u) {
       add_sl(d.w_shard, d.w_off, std::uint64_t(d.rows) * std::uint64_t(d.cols) * 2ULL);
     } else {
       const std::uint32_t gs = (d.gs > 0u) ? d.gs : 64u;
@@ -102,27 +115,43 @@ std::vector<std::uint64_t> compute_shard_ref_bytes(const UnivInitDesc& desc) {
   };
   const std::uint64_t hb = std::uint64_t(desc.hidden_size) * 2ULL;
   const std::uint64_t db = std::uint64_t(desc.head_dim) * 2ULL;
-  add_l(desc.embed_tokens); add_b(desc.final_norm, hb); add_l(desc.lm_head);
+  auto matrix = [&](const UnivLinearDesc& d, std::uint64_t rows, std::uint64_t cols) {
+    if (d.present && d.ggml_type && (d.rows != rows || d.cols != cols)) {
+      throw std::invalid_argument("oxil-metal univ: GGML projection shape mismatch");
+    }
+    add_l(d);
+  };
+  const auto h = desc.hidden_size, i = desc.intermediate_size;
+  const auto q = std::uint64_t(desc.num_heads) * desc.head_dim;
+  const auto kv = std::uint64_t(desc.num_kv_heads) * desc.head_dim;
+  matrix(desc.embed_tokens, desc.vocab_size, h);
+  add_b(desc.final_norm, hb);
+  matrix(desc.lm_head, desc.vocab_size, h);
   for (const auto& ld : desc.layers) {
     add_b(ld.input_norm, hb); add_b(ld.post_attn_norm, hb); add_b(ld.pre_ffn_norm, hb);
     add_b(ld.post_ffn_norm, hb); add_b(ld.q_norm, db); add_b(ld.k_norm, db);
-    add_l(ld.q_proj); add_l(ld.k_proj); add_l(ld.v_proj); add_l(ld.o_proj);
-    add_l(ld.attn_gate_proj); add_l(ld.gate_proj); add_l(ld.up_proj); add_l(ld.down_proj);
+    matrix(ld.q_proj, q, h); matrix(ld.k_proj, kv, h); matrix(ld.v_proj, kv, h);
+    matrix(ld.o_proj, h, q); matrix(ld.attn_gate_proj, q, h);
+    matrix(ld.gate_proj, i, h); matrix(ld.up_proj, i, h); matrix(ld.down_proj, h, i);
   }
   if (desc.dflash.enabled) {
     const auto& d = desc.dflash;
     const std::uint64_t dhb = std::uint64_t(d.hidden_size) * 2ULL, ddb = std::uint64_t(d.head_dim) * 2ULL;
-    add_l(d.fc); add_b(d.hidden_norm, dhb); add_b(d.final_norm, dhb);
+    const auto dq = std::uint64_t(d.n_q) * d.head_dim, dk = std::uint64_t(d.n_kv) * d.head_dim;
+    matrix(d.fc, d.hidden_size, d.target_layer_ids.size() * h);
+    add_b(d.hidden_norm, dhb); add_b(d.final_norm, dhb);
     if (d.selector_hidden_proj.present && d.selector_pred_cb.present &&
         d.selector_succ_cb.present && d.selector_rank > 0u && d.selector_top_k == 16u) {
       const std::uint64_t cb_b = std::uint64_t(desc.vocab_size) * std::uint64_t(d.selector_rank) * 2ULL;
-      add_l(d.selector_hidden_proj); add_b(d.selector_pred_cb, cb_b); add_b(d.selector_succ_cb, cb_b);
+      matrix(d.selector_hidden_proj, d.selector_rank, d.hidden_size); add_b(d.selector_pred_cb, cb_b); add_b(d.selector_succ_cb, cb_b);
     }
     const std::uint64_t cv_b = 2ULL * std::uint64_t(d.conv_taps) * dhb;
     for (const auto& l : d.layers) {
       add_b(l.input_norm, dhb); add_b(l.post_attn_norm, dhb); add_b(l.q_norm, ddb); add_b(l.k_norm, ddb);
-      add_l(l.q_proj); add_l(l.k_proj); add_l(l.v_proj); add_l(l.o_proj);
-      add_l(l.gate_proj); add_l(l.up_proj); add_l(l.down_proj);
+      matrix(l.q_proj, dq, d.hidden_size); matrix(l.k_proj, dk, d.hidden_size);
+      matrix(l.v_proj, dk, d.hidden_size); matrix(l.o_proj, d.hidden_size, dq);
+      matrix(l.gate_proj, d.inter_size, d.hidden_size); matrix(l.up_proj, d.inter_size, d.hidden_size);
+      matrix(l.down_proj, d.hidden_size, d.inter_size);
       if (l.attn_conv_base.present && l.attn_conv_proj.present) { add_b(l.attn_conv_base, cv_b); add_l(l.attn_conv_proj); }
       if (l.mlp_conv_base.present && l.mlp_conv_proj.present) { add_b(l.mlp_conv_base, cv_b); add_l(l.mlp_conv_proj); }
     }
@@ -196,7 +225,14 @@ UnivGpuLinear map_linear(
   out.present = d.present;
   if (!d.present) return out;
   out.rows = d.rows; out.cols = d.cols; out.bits = d.bits; out.gs = d.gs; out.is_f16 = d.is_f16;
-  if (d.bits == 0u) {
+  if (d.ggml_type) {
+    if (d.w_shard >= shards.size()) throw std::invalid_argument("oxil-metal univ: invalid GGML shard");
+    out.ggml_type = d.ggml_type;
+    // Affine multi-projection, SwiGLU and narrowed-vocab paths all key on nonzero bits.
+    out.bits = 0u;
+    out.gs = 0u;
+    out.w = slice_shard(shards, slab, dev, d.w_shard, d.w_off, ggml_bytes(d));
+  } else if (d.bits == 0u) {
     out.w = slice_shard(shards, slab, dev, d.w_shard, d.w_off, std::uint64_t(d.rows) * d.cols * 2ULL);
   } else {
     const std::uint64_t wb = std::uint64_t(d.rows) * (std::uint64_t(d.cols) * d.bits / 8ULL);
@@ -214,7 +250,25 @@ UnivGpuNorm map_norm(
   UnivGpuNorm out;
   out.present = d.present; out.is_f16 = d.is_f16;
   if (!d.present) return out;
-  out.buf = slice_shard(shards, slab, dev, d.shard, d.off, std::uint64_t(elems) * 2ULL);
+  if (d.is_f32) {
+    const auto bytes = std::size_t(elems) * sizeof(float);
+    if (!elems || d.shard >= shards.size() || d.off > slab.meta[d.shard].file_len ||
+        bytes > slab.meta[d.shard].file_len - d.off) {
+      throw std::invalid_argument("oxil-metal univ: invalid FP32 norm slice");
+    }
+    auto& shard = shards[d.shard];
+    const auto* src = static_cast<const char*>(shard.mmap_ptr) + d.off;
+    std::vector<__fp16> scale(elems);
+    for (std::size_t i = 0; i < elems; ++i) {
+      float v;
+      std::memcpy(&v, src + i * sizeof(float), sizeof(float));
+      scale[i] = static_cast<__fp16>(v);
+    }
+    out.buf = slab.copy(dev, scale.data(), elems * sizeof(__fp16), shard.straddle_bufs);
+    out.is_f16 = true;
+  } else {
+    out.buf = slice_shard(shards, slab, dev, d.shard, d.off, std::uint64_t(elems) * 2ULL);
+  }
   return out;
 }
 
@@ -223,23 +277,32 @@ void unpack_conv_base_to_f32(
     id<MTLDevice> dev, const UnivBufDesc& d, std::uint32_t taps, std::uint32_t H,
     __strong id<MTLBuffer>& out_s0, __strong id<MTLBuffer>& out_s1) {
   const std::size_t side_elems = std::size_t(taps) * std::size_t(H);
-  const std::size_t total_bytes = 2u * side_elems * 2u;
+  const std::size_t elem_bytes = d.is_f32 ? sizeof(float) : sizeof(std::uint16_t);
+  if (!side_elems || side_elems > SIZE_MAX / (2u * elem_bytes)) {
+    throw std::invalid_argument("oxil-metal univ: invalid conv base dimensions");
+  }
+  const std::size_t total_bytes = 2u * side_elems * elem_bytes;
   if (d.shard >= shards.size()) throw std::runtime_error("oxil-metal univ: invalid conv shard");
   const UnivShardMap& sm = shards[d.shard];
   const std::size_t file_len = (d.shard < slab.meta.size()) ? slab.meta[d.shard].file_len : sm.mmap_len;
   if (!sm.mmap_ptr || d.off > file_len || total_bytes > file_len - d.off) {
     throw std::runtime_error("oxil-metal univ: conv base_kernel slice out of bounds");
   }
-  const auto* raw = reinterpret_cast<const std::uint16_t*>(static_cast<const char*>(sm.mmap_ptr) + d.off);
-  std::vector<float> s0(side_elems), s1(side_elems);
-  auto cvt = [f16 = d.is_f16](std::uint16_t u) -> float {
-    if (!f16) { std::uint32_t bits = std::uint32_t(u) << 16u; float f = 0.0f; std::memcpy(&f, &bits, 4); return f; }
-    const __fp16 h = *reinterpret_cast<const __fp16*>(&u);
-    return static_cast<float>(h);
-  };
-  for (std::size_t i = 0u; i < side_elems; ++i) { s0[i] = cvt(raw[i]); s1[i] = cvt(raw[side_elems + i]); }
-  out_s0 = [dev newBufferWithBytes:s0.data() length:side_elems * sizeof(float) options:MTLResourceStorageModeShared];
-  out_s1 = [dev newBufferWithBytes:s1.data() length:side_elems * sizeof(float) options:MTLResourceStorageModeShared];
+  const auto* src = static_cast<const char*>(sm.mmap_ptr) + d.off;
+  std::vector<float> converted;
+  if (!d.is_f32) {
+    converted.resize(2u * side_elems);
+    for (std::size_t i = 0; i < converted.size(); ++i) {
+      std::uint16_t word;
+      std::memcpy(&word, src + i * sizeof(word), sizeof(word));
+      converted[i] = oxil_half_to_f32_cpu(word, !d.is_f16);
+    }
+    src = reinterpret_cast<const char*>(converted.data());
+  }
+  const auto side_bytes = side_elems * sizeof(float);
+  out_s0 = [dev newBufferWithBytes:src length:side_bytes options:MTLResourceStorageModeShared];
+  out_s1 = [dev newBufferWithBytes:src + side_bytes length:side_bytes options:MTLResourceStorageModeShared];
+  if (!out_s0 || !out_s1) throw std::runtime_error("oxil-metal univ: conv base allocation failed");
   OxilContext::instance().pin_weight_buffer(out_s0);
   OxilContext::instance().pin_weight_buffer(out_s1);
 }
@@ -283,7 +346,10 @@ void compile_univ_psos(UnivEngineImpl& eng) {
     return ctx.get_pipeline(k + tag, s.c_str(), fn, lv);
   };
   const std::string ops_src = build_univ_ops_source(bf16_hw);
-  eng.psos.embed = gp("univ_embed", ops_src, "univ_embed_tokens");
+  const auto gt = eng.embed_tokens.ggml_type;
+  const auto prefix = gt ? build_univ_ggml_embed_prefix(gt, eng.vocab_size) : std::string{};
+  const auto suffix = gt ? "_ggml_" + std::to_string(gt) + "_" + std::to_string(eng.vocab_size) : std::string{};
+  eng.psos.embed = gp("univ_embed" + suffix, prefix + ops_src, "univ_embed_tokens");
   eng.psos.rmsnorm = gp("univ_rmsnorm", ops_src, "univ_rmsnorm_or_res");
   eng.psos.post_res_prenorm = gp("univ_post_res_prenorm_v3", ops_src, "univ_post_res_and_prenorm");
   eng.psos.qk_prep = gp("univ_qk_prep_v3", ops_src, "univ_qk_prep_and_kv_write");
@@ -306,7 +372,7 @@ void compile_univ_psos(UnivEngineImpl& eng) {
 
   if (eng.dflash.enabled) {
     const std::string df_src = build_univ_dflash_source(bf16_hw);
-    eng.psos.df_embed = gp("univ_df_embed", df_src, "oxil_dflash_embed_block");
+    eng.psos.df_embed = gp("univ_df_embed" + suffix, prefix + df_src, "oxil_dflash_embed_block");
     eng.psos.df_rmsnorm = gp("univ_df_rmsnorm", df_src, "oxil_rmsnorm_bf16");
     eng.psos.df_add = gp("univ_df_add", df_src, "oxil_add_bf16");
     eng.psos.df_conv = gp("univ_df_conv", df_src, "oxil_dflash_grouped_conv");
@@ -320,7 +386,7 @@ void compile_univ_psos(UnivEngineImpl& eng) {
     eng.psos.df_gather_taps = gp("univ_df_gather_taps_v1", df_src, "univ_df_gather_taps");
     eng.psos.df_gather_taps_indirect = gp("univ_df_gather_taps_ind_v1", df_src, "univ_df_gather_taps_indirect");
     eng.psos.df_ctx_kv_scatter_indirect = gp("univ_df_ctx_scatter_ind_v1", df_src, "univ_df_ctx_kv_scatter_indirect");
-    eng.psos.df_embed_indirect = gp("univ_df_embed_ind_v1", df_src, "univ_df_embed_indirect");
+    eng.psos.df_embed_indirect = gp("univ_df_embed_ind_v1" + suffix, prefix + df_src, "univ_df_embed_indirect");
     eng.psos.df_qk_prep_indirect = gp("univ_df_qk_prep_ind_v1", df_src, "univ_df_qk_prep_indirect");
     eng.psos.df_ring_attn_mma_indirect = gp("univ_df_ring_attn_mma_ind_v1", df_src, "univ_df_ring_attn_mma_indirect");
     if (eng.dflash.has_selector) {
@@ -488,6 +554,9 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
     slab.min_nocopy_align =
         compute_min_nocopy_align(advise_willneed, total_shard_bytes, ram_cap, eff_ws);
     eng->min_nocopy_align = slab.min_nocopy_align;
+    if (desc.embed_tokens.ggml_type && desc.dflash.enabled && desc.dflash.hidden_size != desc.hidden_size) {
+      throw std::invalid_argument("oxil-metal univ: GGML embedding shape mismatch");
+    }
     eng->embed_tokens = map_linear(eng->shards, slab, dev, desc.embed_tokens);
     eng->final_norm = map_norm(eng->shards, slab, dev, desc.final_norm, desc.hidden_size);
     eng->lm_head = map_linear(eng->shards, slab, dev, desc.lm_head);
@@ -592,7 +661,7 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
       kv_floor_bytes += 2ULL * std::uint64_t(eng->num_kv_heads) * cap_toks * head_b;
     }
     const std::uint64_t extra_transient_bytes = estimate_universal_runtime_residency_bytes(
-        eng->dflash.enabled, df_ring_bytes, kv_floor_bytes);
+        eng->dflash.enabled, df_ring_bytes, kv_floor_bytes) + UnivGgmlPrefill::prepare(*eng);
     OxilMemoryPolicyInput adm_in{};
     adm_in.hw_working_set_bytes = ctx.hw_working_set_bytes();
     adm_in.total_ram_bytes = ram_cap;
@@ -618,6 +687,7 @@ std::uint64_t oxil_metal_univ_create(const UnivInitDesc& desc) {
           double(adm.budget_bytes) / double(1ULL << 30));
     }
     eng->stream = std::make_unique<OxilCommandStream>(eng->prefer_metal4, true);
+    if (eng->ggml_prefill) eng->ggml_prefill->bind(*eng);
 
     eng->arena = std::make_unique<OxilArena>(dev, arena_bytes, 64ULL << 10);
     if (eng->dflash.enabled) {

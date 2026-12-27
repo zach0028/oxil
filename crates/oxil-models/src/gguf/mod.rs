@@ -54,7 +54,7 @@ impl GgufAuditReport {
             .join("; ");
         Err(ModelError::UnsupportedFormat(format!(
             "GGUF checkpoint ({}) contains unsupported GGML tensor types: {details}. \
-             Supported quantized types: Q8_0, Q4_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, \
+             Supported quantized types: Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, \
              IQ2_S, IQ2_XS, IQ2_XXS, IQ1_S, IQ1_M, MXFP4 (plus F32, F16, BF16).",
             self.architecture
         )))
@@ -279,7 +279,10 @@ fn is_gguf_ext(path: &Path) -> bool {
 fn is_companion_gguf(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
         let lower = n.to_ascii_lowercase();
-        lower.starts_with("mmproj") || lower.starts_with("mtp-") || lower.starts_with("mtp_")
+        lower.starts_with("mmproj")
+            || lower.starts_with("mtp-")
+            || lower.starts_with("mtp_")
+            || lower.starts_with("dflash-")
     })
 }
 

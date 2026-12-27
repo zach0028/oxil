@@ -445,6 +445,10 @@ pub(crate) fn dflash_matches_model(
     dflash_dir: &std::path::Path,
     model_dir: &std::path::Path,
 ) -> bool {
+    if crate::gguf_pull::is_glimmer_file(model_dir) {
+        return crate::gguf_pull::is_glimmer_draft(dflash_dir)
+            && crate::gguf_pull::matches_glimmer_base(model_dir);
+    }
     let Ok(df_raw) = fs::read_to_string(dflash_dir.join("config.json")) else {
         return false;
     };
@@ -530,30 +534,33 @@ pub(crate) fn build_server_args(
         ]);
     }
     let is_m5 = is_mistral5_dir(&model_dir);
-    if !is_m5 && !has_cli_flag(extra_args, "--ple-offload") {
+    let glimmer = crate::gguf_pull::is_glimmer_file(&model_dir);
+    if !glimmer && !is_m5 && !has_cli_flag(extra_args, "--ple-offload") {
         args.extend(["--ple-offload".to_owned(), cfg.ple_offload.clone()]);
     }
-    if !is_m5 && !has_cli_flag(extra_args, "--ple-cache-mb") {
+    if !glimmer && !is_m5 && !has_cli_flag(extra_args, "--ple-cache-mb") {
         args.extend(["--ple-cache-mb".to_owned(), cfg.ple_cache_mb.to_string()]);
     }
     if !has_cli_flag(extra_args, "--vision") {
         args.extend(["--vision".to_owned(), cfg.vision.clone()]);
     }
     if !is_m5
-        && cfg.no_dflash
         && !has_cli_flag(extra_args, "--no-dflash")
         && !has_cli_flag(extra_args, "--dflash-dir")
     {
-        args.push("--no-dflash".to_owned());
-    } else if !is_m5
-        && !cfg.no_dflash
-        && !has_cli_flag(extra_args, "--no-dflash")
-        && !has_cli_flag(extra_args, "--dflash-dir")
-        && let Some(ref df) = cfg.dflash_dir
-        && dflash_matches_model(df, &model_dir)
-    {
-        args.push("--dflash-dir".to_owned());
-        args.push(df.to_string_lossy().into_owned());
+        if cfg.no_dflash {
+            args.push("--no-dflash".to_owned());
+        } else if let Some(df) = if glimmer {
+            crate::discover::resolve_dflash_dir(cfg)
+        } else {
+            cfg.dflash_dir
+                .clone()
+                .filter(|df| dflash_matches_model(df, &model_dir))
+        } {
+            args.extend(["--dflash-dir".to_owned(), df.to_string_lossy().into_owned()]);
+        } else if glimmer {
+            args.push("--no-dflash".to_owned());
+        }
     }
     if cfg.no_mtp && !has_cli_flag(extra_args, "--no-mtp") {
         args.push("--no-mtp".to_owned());

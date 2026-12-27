@@ -539,6 +539,21 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
             );
             return CheckRow::ok("Checkpoints", detail);
         }
+        if probe.format == CheckpointFormat::GlimmerGguf {
+            let spec = if cfg.no_dflash {
+                "DFlash disabled"
+            } else if crate::discover::resolve_dflash_dir(cfg).is_some() {
+                "DFlash GGUF paired"
+            } else {
+                "no DFlash GGUF"
+            };
+            return CheckRow::ok(
+                "Checkpoints",
+                format!(
+                    "{total} model(s) (active: {active_name} [Glimmer GGUF]) | Universal Direct Metal 4 · {spec}"
+                ),
+            );
+        }
         if probe.format == CheckpointFormat::UniversalAffine {
             let has_glimmer_df = active_name.to_ascii_lowercase().contains("glimmer")
                 && (cfg.dflash_dir.is_some()
@@ -600,6 +615,7 @@ fn check_checkpoints(cfg: &ServerConfig) -> CheckRow {
             | CheckpointFormat::Mistral5Q3Mixed
             | CheckpointFormat::Mistral5Fitq
             | CheckpointFormat::Mistral5Gguf
+            | CheckpointFormat::GlimmerGguf
             | CheckpointFormat::UniversalAffine => {}
         }
         if probe.has_unquantized_ple {

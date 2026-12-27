@@ -20,6 +20,9 @@ struct M5GpuLinear;
 struct Mistral5PsoTable;
 struct Mistral5EngineImpl;
 
+inline constexpr std::size_t kGgmlTileWBytes = 24ULL << 20;
+inline constexpr std::size_t kGgmlTileYBytes = 16ULL << 20;
+
 /// `M5LinearDesc.format` high bit identifying native GGML tensors (`0x200 | ggml_type`).
 inline constexpr std::uint32_t kM5LinearGgmlFlag = 0x200u;
 /// `M5GpuLinear.format` value for zero-copy GGML dense linears.
@@ -102,6 +105,7 @@ struct M5GgmlTypePsos {
 };
 
 struct M5GgmlPsos {
+  id<MTLComputePipelineState> f16_tile_nax = nil;
   id<MTLComputePipelineState> scatter_cols = nil;
 };
 
@@ -110,6 +114,11 @@ struct M5GgmlPsos {
 const M5GgmlTypePsos& m5_ggml_type_psos(std::uint32_t ggml_type);
 
 void m5_init_ggml_psos(Mistral5PsoTable& tbl);
+bool ggml_fused_gemm_env_disabled();
+
+bool try_univ_ggml_decode(
+    OxilCommandStream& stream, const BufRef& x, const M5GpuLinear& lin,
+    const BufRef& y, std::uint32_t tokens);
 
 M5GpuLinear m5_resolve_ggml_linear(
     Mistral5EngineImpl& eng,

@@ -2,6 +2,8 @@
 //! with optional lossless `DFlash2` (`L <= 16`) speculative decoding, multi-slot `HotSessionPool`,
 //! and `B = 1..32` continuous batching.
 
+pub(crate) mod gguf_tokenizer;
+pub mod glimmer_gguf;
 mod hot_pool;
 mod loader;
 #[allow(dead_code)]
@@ -115,6 +117,8 @@ pub struct UniversalGenOutcome {
 pub struct UniversalModel {
     /// Parsed model configuration.
     pub config: UniversalConfig,
+    /// On-disk format of the target matrices, independent of the drafter.
+    pub model_format: &'static str,
     /// Pure-Rust tokenizer loaded from `tokenizer.json`.
     pub tokenizer: Qwen4Tokenizer,
     /// Direct Metal 4 GPU engine (zero `libmlx`).
@@ -145,6 +149,11 @@ impl UniversalModel {
         let kv_mode_label = engine.kv_mode_name();
         Ok(Self {
             config,
+            model_format: if init_desc.embed_tokens.ggml_type == 0 {
+                "mlx"
+            } else {
+                "gguf"
+            },
             tokenizer,
             engine,
             kv_mode_label,

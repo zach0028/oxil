@@ -280,6 +280,7 @@ enum NextDraft {
 
 struct LoopCtx {
     caps: (usize, usize),
+    linear_verify: bool,
     stoch: bool,
     budget: UnivVerifyBudget,
     costs: UnivStepCosts,
@@ -363,7 +364,7 @@ impl LoopCtx {
             }
         };
         let (anchor, max_depth) = (st.next_tok, (rem - 1).min(MAX_TREE_NODES - 1));
-        if self.stoch && use_ahead {
+        if (self.stoch || self.linear_verify) && use_ahead {
             return Ok((
                 linear_chain_from_lattice(
                     anchor,
@@ -460,7 +461,6 @@ where
     let draft_b = eng.optimal_dflash_block().clamp(2, MAX_TREE_NODES);
     let max_b = eng.dflash_block_size().clamp(2, MAX_TREE_NODES);
     let tree_cap = if blk_env { draft_b } else { max_b };
-    st.effective_block = draft_b;
     if should_yield() {
         return Ok(SoloLoopStop::Yielded);
     }
@@ -469,6 +469,17 @@ where
     let stoch = p.temperature > 1e-5;
     let (fast_greedy, vocab) = (!stoch && !has_pen, cfg.vocab_size);
     let use_ahead = !no_ahead;
+    let linear_verify = fast_greedy
+        && use_ahead
+        && eng.has_ggml_head()
+        && !std::env::var("OXIL_UNIV_GGML_DFLASH").is_ok_and(|v| v == "0");
+    // At eight rows GGML switches from FP32 GEMV to half-precision MMA.
+    let (draft_b, tree_cap) = if linear_verify {
+        (draft_b.min(7), tree_cap.min(7))
+    } else {
+        (draft_b, tree_cap)
+    };
+    st.effective_block = draft_b;
     let need_l = !use_ahead && !fast_greedy;
     if no_ahead {
         static WARNED: OnceLock<()> = OnceLock::new();
@@ -505,6 +516,7 @@ where
 
     let mut ctx = LoopCtx {
         caps: (draft_b, tree_cap),
+        linear_verify,
         stoch,
         budget: UnivVerifyBudget::new(stoch),
         costs: UnivStepCosts::for_context(st.slot_tokens.len()),

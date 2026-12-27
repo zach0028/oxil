@@ -100,6 +100,16 @@ bool test_tree_kv_commit_and_accept(
     std::memcpy(k_l.data() + i * NKV * D, k_in.data() + path[i] * NKV * D, NKV * D * 2u);
     std::memcpy(v_l.data() + i * NKV * D, v_in.data() + path[i] * NKV * D, NKV * D * 2u);
   }
+  // The linear reference uses Glimmer GGUF row order; the tree uses HF split halves.
+  for (auto* projection : {&q_l, &k_l}) {
+    const auto split = *projection;
+    for (std::size_t base = 0; base < split.size(); base += D) {
+      for (std::size_t d = 0; d < D / 2; ++d) {
+        (*projection)[base + 2 * d] = split[base + d];
+        (*projection)[base + 2 * d + 1] = split[base + D / 2 + d];
+      }
+    }
+  }
   id<MTLBuffer> bq_t = mk_sh(dev, q_in.data(), q_in.size() * 2u), bk_i = mk_sh(dev, k_in.data(), k_in.size() * 2u);
   id<MTLBuffer> bv_i = mk_sh(dev, v_in.data(), v_in.size() * 2u), bq_l = mk_sh(dev, q_l.data(), q_l.size() * 2u);
   id<MTLBuffer> bk_l = mk_sh(dev, k_l.data(), k_l.size() * 2u), bv_l = mk_sh(dev, v_l.data(), v_l.size() * 2u);
@@ -115,6 +125,7 @@ bool test_tree_kv_commit_and_accept(
   st.begin();
   auto run_qk = [&](id<MTLBuffer> q, id<MTLBuffer> k, id<MTLBuffer> v, id<MTLBuffer> kc, id<MTLBuffer> vc, std::uint32_t m, bool ta) {
     UnivQkPrepParamsHost qp{m, NQ, NKV, D, Pos, Cap, 0u, 1u, nls, 1e-5f, 1.0f, 1u, 0u, 2u, 0u, 0u, 0u, ta ? 1u : 0u, {ta ? dp[0] : 0u, ta ? dp[1] : 0u}};
+    qp.interleaved_qk = ta ? 0u : 1u;
     st.set_pipeline(pso_qk);
     st.set_buffer(wrap_all(q), 0); st.set_buffer(wrap_all(k), 1); st.set_buffer(wrap_all(v), 2);
     st.set_buffer(wrap_all(q), 3); st.set_buffer(wrap_all(k), 4); st.set_buffer(wrap_all(kc), 5);

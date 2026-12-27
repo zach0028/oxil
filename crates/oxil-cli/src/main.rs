@@ -69,10 +69,10 @@ struct CommonOpts {
     /// Bind port (default: `$OXIL_PORT` or `8080`).
     #[arg(long)]
     port: Option<u16>,
-    /// MLX model directory override (default: `$OXIL_MODEL_DIR` or auto-discovered).
+    /// Model directory or GGUF file override (default: `$OXIL_MODEL_DIR` or auto-discovered).
     #[arg(long)]
     model_dir: Option<PathBuf>,
-    /// Optional `DFlash2` draft checkpoint override (default: `$OXIL_DFLASH_DIR` or auto-discovered).
+    /// Optional `DFlash2` directory or Glimmer draft GGUF file (default: `$OXIL_DFLASH_DIR` or auto-discovered).
     #[arg(long)]
     dflash_dir: Option<PathBuf>,
     /// Disable `DFlash2` auto-discovery.
@@ -349,7 +349,7 @@ enum ModelsAction {
     },
     /// Download a clean preset (`swift-qwen4`, `mistral5-lite`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `mistral5-vision`, `transcribe-nano`, `glimmer-1.5`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`) or `org/repo`.
     #[command(
-        about = "Download a preset (mistral5-lite/q2.5/q3/native, swift-qwen4, glimmer-1.5) or org/repo"
+        about = "Download a preset, org/repo or org/repo:filename.gguf, or link a local Muse Glimmer GGUF"
     )]
     Pull {
         /// Preset (`mistral5-lite`, `mistral5-q2.5`, `mistral5-q3`, `mistral5-native`, `mistral5-vision`, `transcribe-nano`, `swift-qwen4`, `glimmer-1.5`, `qwen4-oq4e`, `qwen4-oq3e`, `qwen4-oq2.5e`, `dflash2`) or `org/repo`.

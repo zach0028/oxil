@@ -222,13 +222,13 @@ fn parse_eos_ids(root: &Value, text: &Value, gen_file: Option<&Value>) -> Vec<u3
 }
 
 impl UniversalConfig {
-    /// Returns `true` when `dir/config.json` identifies a supported Universal Metal 4 model
+    /// Returns `true` when the checkpoint identifies a supported Universal Metal 4 model
     /// (excluding `qwen4` and `dflash` drafters).
     #[must_use]
     pub fn is_universal_dir(dir: &Path) -> bool {
         let cfg_path = dir.join("config.json");
         let Ok(raw) = fs::read_to_string(&cfg_path) else {
-            return false;
+            return super::glimmer_gguf::model_path(dir).is_some();
         };
         let Ok(val) = serde_json::from_str::<Value>(&raw) else {
             return false;
@@ -248,10 +248,15 @@ impl UniversalConfig {
         UnivFamily::from_model_type(mt).is_some()
     }
 
-    /// Loads and validates a Universal Transformer `config.json`.
+    /// Loads Universal Transformer configuration from JSON or embedded GGUF metadata.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn from_dir(dir: &Path) -> Result<Self, ModelError> {
         let cfg_path = dir.join("config.json");
+        if !cfg_path.is_file()
+            && let Some(path) = super::glimmer_gguf::model_path(dir)
+        {
+            return super::glimmer_gguf::load(&path);
+        }
         let raw = fs::read_to_string(&cfg_path).map_err(|source| ModelError::ConfigIo {
             path: cfg_path,
             source,

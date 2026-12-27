@@ -4,6 +4,7 @@
 #include "oxil-metal/src/ffi_univ.rs.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -267,13 +268,19 @@ UnivTreeKickOut oxil_metal_univ_decode_tree_step_and_kick_ahead(
     throw std::runtime_error("oxil-metal univ: decode_tree_step_and_kick_ahead requires 1..=16 matching inputs");
   }
   UnivTreeKickOut out{};
-  if (eng.dflash.enabled && eng.lm_head.bits > 0u) {
+  const char* flag = std::getenv("OXIL_UNIV_GGML_DFLASH");
+  const bool ggml_ahead = eng.lm_head.ggml_type && (!flag || std::strcmp(flag, "0") != 0);
+  if (eng.dflash.enabled && (eng.lm_head.bits > 0u || ggml_ahead)) {
     UnivTreeKickCfg cfg{};
     cfg.remaining_budget = remaining_budget;
     cfg.n_eos = static_cast<std::uint32_t>(std::min<std::size_t>(eos_ids.size(), 4u));
     for (std::uint32_t i = 0u; i < cfg.n_eos; ++i) cfg.eos_ids[i] = eos_ids[i];
     cfg.draft_block_size = draft_block_size; cfg.out = &out;
-    eng.run_target_forward(token_ids.data(), m, true, false, false, nullptr, nullptr, false, parents.data(), &cfg);
+    // The GGML head emits logits, not the shared token IDs consumed by GPU tree acceptance.
+    GpuSampleRowDesc greedy_rows[16]{};
+    UnivSampleCfg greedy{greedy_rows, m};
+    eng.run_target_forward(token_ids.data(), m, true, false, false, nullptr, nullptr, false,
+                           parents.data(), &cfg, ggml_ahead ? &greedy : nullptr);
     return out;
   }
   std::uint32_t am[16] = {}, cidx[16] = {};

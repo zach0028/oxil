@@ -266,6 +266,9 @@ kernel void univ_df_embed_indirect(
   const uint tok_id = (slot == 0u) ? ahead->anchor_id : p.mask_id;
   const bool f16 = (p.is_f16 != 0u);
   device OxilBfT* dst = out + size_t(slot) * size_t(p.H);
+#ifdef UNIV_GGML_VOCAB
+  univ_ggml_embed_row(w, tok_id, p.H, tid, reinterpret_cast<device ushort*>(dst), 1.0f);
+#else
   if (p.bits == 0u) {
     const device ushort* src = reinterpret_cast<const device ushort*>(w) + size_t(tok_id) * size_t(p.H);
     for (uint c = tid; c < p.H; c += 256u) dst[c] = bf_st(bf_or_f16_ld(src[c], f16));
@@ -281,6 +284,7 @@ kernel void univ_df_embed_indirect(
       dst[c] = bf_st(fma(q, bf_or_f16_ld(sr[g], f16), bf_or_f16_ld(br[g], f16)));
     }
   }
+#endif
 }
 
 // Indirect in-place Q/K RMSNorm + split-half RoPE at offset = `ahead.kv_pos`.
