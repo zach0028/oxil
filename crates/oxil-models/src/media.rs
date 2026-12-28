@@ -205,8 +205,8 @@ pub fn smart_resize(
         )));
     }
     let f = factor as f64;
-    let mut h_bar = (((height as f64) / f).round() as usize).max(1) * factor;
-    let mut w_bar = (((width as f64) / f).round() as usize).max(1) * factor;
+    let mut h_bar = (((height as f64) / f).round_ties_even() as usize).max(1) * factor;
+    let mut w_bar = (((width as f64) / f).round_ties_even() as usize).max(1) * factor;
     if h_bar * w_bar > max_pixels {
         let beta = ((height * width) as f64 / (max_pixels as f64)).sqrt();
         h_bar = (((height as f64) / beta / f).floor() as usize).max(1) * factor;
@@ -366,6 +366,9 @@ mod tests {
     #[test]
     fn smart_resize_respects_factor_and_pixel_bounds() -> Result<(), ModelError> {
         assert_eq!(smart_resize(100, 100, 32, 65_536, 1_048_576)?, (256, 256));
+        // Halves round to even, like Python's `round` in the reference.
+        assert_eq!(smart_resize(720, 1280, 32, 65_536, 1_048_576)?, (704, 1280));
+        assert_eq!(smart_resize(400, 400, 32, 65_536, 1_048_576)?, (384, 384));
         let (h, w) = smart_resize(2160, 3840, 32, 65_536, 1_048_576)?;
         assert_eq!(h % 32, 0);
         assert_eq!(w % 32, 0);
