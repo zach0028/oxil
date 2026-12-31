@@ -10,8 +10,8 @@ use crate::weights::{SwitchLinearWeights, WeightStore};
 
 use super::keys::{InklingLayout, NormalizedKeys};
 use super::loader::{
-    clone_linear, concat_linear_rows, infer_quant, load_linear, normalize_conv_weight,
-    normalize_static, slice_linear_rows, take_opt, take_req,
+    concat_linear_rows, infer_quant, load_linear, normalize_conv_weight, normalize_static,
+    slice_linear_rows, take_opt, take_req,
 };
 use super::weights::{
     Inkling2AttentionWeights, Inkling2LayerWeights, Inkling2MessageGateWeights, Inkling2MoeWeights,
@@ -439,25 +439,13 @@ pub(super) fn load_layer(
                 hidden,
                 quant,
             )?;
-            let tail = concat_linear_rows(
-                backend,
-                &[
-                    clone_linear(&r)?,
-                    clone_linear(&gate)?,
-                    clone_linear(&sink)?,
-                ],
-            )?;
-            let fused = concat_linear_rows(
-                backend,
-                &[
-                    clone_linear(&q)?,
-                    clone_linear(&k)?,
-                    clone_linear(&v)?,
-                    r,
-                    gate,
-                    sink,
-                ],
-            )?;
+            // The separate projections are views of the fused rows, not second copies.
+            let fused = concat_linear_rows(backend, &[q, k, v, r, gate, sink])?;
+            let rows = |start, end| slice_linear_rows(backend, &fused, start, end);
+            let q = rows(0, dq)?;
+            let k = rows(dq, dq + dkv)?;
+            let v = rows(dq + dkv, dq + 2 * dkv)?;
+            let tail = rows(dq + 2 * dkv, dq + 2 * dkv + dr + dq + n_heads)?;
             (Some(fused), q, k, v, Some(tail))
         } else if runtime_fused && keys.contains(&format!("{prefix}attn.q_proj.weight")) {
             let qf = load_linear(
@@ -550,18 +538,9 @@ pub(super) fn load_layer(
                 hidden,
                 quant,
             )?;
-            let qf = concat_linear_rows(
-                backend,
-                &[
-                    q,
-                    clone_linear(&r)?,
-                    clone_linear(&gate)?,
-                    clone_linear(&sink)?,
-                ],
-            )?;
+            let qf = concat_linear_rows(backend, &[q, r, gate, sink])?;
             let kf = concat_linear_rows(backend, &[k, kc])?;
             let vf = concat_linear_rows(backend, &[v, vc])?;
-            let _ = (r, gate, sink);
             (None, qf, kf, vf, None)
         };
     let o_proj = load_linear(

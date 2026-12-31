@@ -176,30 +176,6 @@ pub(super) fn slice_linear_rows(
     }
 }
 
-pub(super) fn clone_linear(lin: &LinearWeights) -> Result<LinearWeights, ModelError> {
-    match lin {
-        LinearWeights::Dense(w) => Ok(LinearWeights::Dense(w.clone())),
-        LinearWeights::Quantized {
-            weight,
-            scales,
-            biases,
-            bits,
-            group_size,
-            mode,
-        } => Ok(LinearWeights::Quantized {
-            weight: weight.clone(),
-            scales: scales.clone(),
-            biases: biases.clone(),
-            bits: *bits,
-            group_size: *group_size,
-            mode: mode.clone(),
-        }),
-        _ => Err(ModelError::UnsupportedFormat(
-            "Inkling 2 clone_linear unsupported linear kind".into(),
-        )),
-    }
-}
-
 pub(super) fn concat_linear_rows(
     backend: &MlxBackend,
     parts: &[LinearWeights],
