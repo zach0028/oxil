@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use clap::Parser;
 
 use super::*;
+use crate::args::{Cli, Commands};
 use crate::client::HealthInfo;
 use crate::server::build_server_args;
 use crate::tests::ENV_LOCK;
-use crate::{Cli, Commands};
 
 /// RAII guard restoring modified environment variables and removing a temp config file on drop.
 struct EnvGuard {

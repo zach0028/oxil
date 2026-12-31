@@ -5,7 +5,8 @@
 //! Homebrew prefixes only, so custom-prefix installs resolve the real library
 //! location at launch time and pass it via `DYLD_FALLBACK_LIBRARY_PATH`.
 
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::Command;
 
 /// Returns the path to `libmlx.dylib`, if one can be found on this host:
@@ -38,21 +39,26 @@ pub fn find_libmlx_dylib() -> Option<PathBuf> {
     dylib.is_file().then_some(dylib)
 }
 
-/// Prepends the resolved `libmlx.dylib` directory to `cmd`'s
-/// `DYLD_FALLBACK_LIBRARY_PATH`, which dyld consults only when the binary's
-/// own rpaths fail to resolve libmlx. A no-op when libmlx cannot be located.
-pub fn inject_mlx_library_path(cmd: &mut Command) {
-    let Some(dir) = find_libmlx_dylib().and_then(|p| p.parent().map(Path::to_path_buf)) else {
-        return;
-    };
+/// Returns the `DYLD_FALLBACK_LIBRARY_PATH` assignment for the resolved
+/// `libmlx.dylib` directory, if one can be found on this host.
+pub fn mlx_library_env() -> Option<(String, OsString)> {
+    let dir = find_libmlx_dylib()?.parent()?.to_path_buf();
     let mut paths = vec![dir];
     if let Some(existing) = std::env::var_os("DYLD_FALLBACK_LIBRARY_PATH")
         && !existing.is_empty()
     {
         paths.extend(std::env::split_paths(&existing).filter(|p| !p.as_os_str().is_empty()));
     }
-    if let Ok(joined) = std::env::join_paths(&paths) {
-        cmd.env("DYLD_FALLBACK_LIBRARY_PATH", joined);
+    let joined = std::env::join_paths(&paths).ok()?;
+    Some(("DYLD_FALLBACK_LIBRARY_PATH".to_owned(), joined))
+}
+
+/// Prepends the resolved `libmlx.dylib` directory to `cmd`'s
+/// `DYLD_FALLBACK_LIBRARY_PATH`, which dyld consults only when the binary's
+/// own rpaths fail to resolve libmlx. A no-op when libmlx cannot be located.
+pub fn inject_mlx_library_path(cmd: &mut Command) {
+    if let Some((key, value)) = mlx_library_env() {
+        cmd.env(key, value);
     }
 }
 

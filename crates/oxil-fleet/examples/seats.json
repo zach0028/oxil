@@ -1,0 +1,43 @@
+{
+  "ceiling_gb": 48,
+  "reserve_gb": 16,
+  "over_cap": "evict",
+  "seats": {
+    "glimmer-orch": {
+      "model_dir": "/models/Muse-Glimmer-1.5-30B-orch-sft-merged-v5",
+      "alias": "glimmer-orch",
+      "port": 8000,
+      "ctx": 16384,
+      "kv_tier": "tq4",
+      "idle_timeout": 0,
+      "mem_gb": 15,
+      "engine": "oxil",
+      "flags": []
+    },
+    "qwen-judgment": {
+      "model_dir": "/models/Qwen4-35B-A3B-judge-t22c",
+      "alias": "qwen-judgment",
+      "port": 8909,
+      "ctx": 16384,
+      "kv_tier": "tq4",
+      "idle_timeout": 1800,
+      "mem_gb": 10,
+      "engine": "oxil",
+      "flags": [],
+      "warm_tokens": 60
+    },
+    "qwen-exec": {
+      "model_dir": "/models/Qwen3-8B-4bit",
+      "alias": "qwen-exec",
+      "port": 8910,
+      "ctx": 16384,
+      "kv_tier": "tq4",
+      "idle_timeout": 1800,
+      "mem_gb": 9,
+      "draft_dir": "/models/arbora-qwen3-8b-dflash2-drafter",
+      "engine": "oxil",
+      "flags": [],
+      "warm_tokens": 60
+    }
+  }
+}

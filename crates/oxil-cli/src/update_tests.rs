@@ -13,7 +13,10 @@ use super::{
     cached_newer_version_at, is_newer, load_cache_at, parse_redirect_response, save_cache_at,
     server_version_mismatch, server_version_mismatch_compact, update_check_state,
 };
+use crate::args::{Cli, Commands};
+use crate::args_actions::ModelsAction;
 use crate::client::HealthInfo;
+use crate::dispatch::is_update_notice_eligible;
 use crate::doctor::{MlxProbeResult, is_mlx_older, parse_mlx_check_output};
 use crate::profiles::parse_opt_in_updates_input;
 use crate::server::ServerConfig;
@@ -24,7 +27,6 @@ use crate::upgrade::{
 };
 use crate::user_config::{self, UserConfig};
 use crate::watch;
-use crate::{Cli, Commands, ModelsAction, is_update_notice_eligible};
 
 /// RAII guard restoring modified environment variables even if an assertion panics.
 struct EnvGuard {

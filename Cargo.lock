@@ -729,6 +729,7 @@ version = "0.3.13"
 dependencies = [
  "clap",
  "libc",
+ "oxil-fleet",
  "serde",
  "serde_json",
 ]
@@ -748,6 +749,15 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "oxil-fleet"
+version = "0.3.13"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

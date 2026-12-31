@@ -7,6 +7,7 @@ members = [
     "crates/oxil-models",
     "crates/oxil-engine",
     "crates/oxil-server",
+    "crates/oxil-fleet",
     "crates/oxil-bench",
     "crates/oxil-cli",
 ]
@@ -44,6 +45,7 @@ oxil-backend = { path = "crates/oxil-backend" }
 oxil-kv = { path = "crates/oxil-kv" }
 oxil-models = { path = "crates/oxil-models" }
 oxil-engine = { path = "crates/oxil-engine" }
+oxil-fleet = { path = "crates/oxil-fleet" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

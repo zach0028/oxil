@@ -14,7 +14,8 @@ crates/
 ├── oxil-models    Qwen4, Mistral 5, Universal (Glimmer 1.5 / Qwen3), Cohere ASR, FITQ LDLQ, DFlash2 & MTP
 ├── oxil-engine    Continuous-batching Metal worker (B=1..32), HotSessionPool, Darwin RAM guard, telemetry
 ├── oxil-server    Headless Axum HTTP server (OpenAI /v1/chat/completions + Anthropic /v1/messages)
-├── oxil-cli       Unified `oxil` CLI (`setup`, `models`, `quantize`, `bench --eval --share/--long`, `launch`)
+├── oxil-fleet     Multi-seat fleet supervisor (`oxil fleet`: wake, idle reap, RAM-cap scheduling)
+├── oxil-cli       Unified `oxil` CLI (`setup`, `models`, `quantize`, `bench --eval --share/--long`, `fleet`, `launch`)
 └── oxil-bench     Reproducible parity, KLD, needle recall, FITQ encoder, and roofline benchmark CLI
 ```
 

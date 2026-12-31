@@ -7,13 +7,13 @@ use std::sync::Mutex;
 use clap::Parser;
 
 use crate::agent_kind::AgentKind;
+use crate::args::{Cli, Commands};
 use crate::client::ServerEndpoint;
 use crate::configs::{
     ClineIsolation, disconnect_opencode, opencode_config_path, setup_kilo, setup_opencode,
 };
 use crate::configs_extra::{parse_hermes_model_yaml, read_openclaw_backup_primary};
 use crate::plan::{IsolatedConfig, build_launch_plan};
-use crate::{Cli, Commands};
 
 pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -706,14 +706,14 @@ fn bench_cli_parses_long_and_context_and_rejects_quick_combo() -> Result<(), Str
     let conflict =
         Cli::try_parse_from(["oxil", "bench", "--quick", "--long"]).map_err(|e| e.to_string())?;
     let cfg = crate::server::ServerConfig::from_env(None, None, None, None, false, false);
-    let Err(err) = crate::dispatch(&cfg, conflict.command) else {
+    let Err(err) = crate::dispatch::dispatch(&cfg, conflict.command) else {
         return Err("expected error for --quick + --long".to_owned());
     };
     assert!(err.contains("--quick") && err.contains("--long"));
 
     let conflict_ctx = Cli::try_parse_from(["oxil", "bench", "--quick", "--context", "64k"])
         .map_err(|e| e.to_string())?;
-    let Err(err_ctx) = crate::dispatch(&cfg, conflict_ctx.command) else {
+    let Err(err_ctx) = crate::dispatch::dispatch(&cfg, conflict_ctx.command) else {
         return Err("expected error for --quick + --context".to_owned());
     };
     assert!(err_ctx.contains("--quick") && err_ctx.contains("--context"));
