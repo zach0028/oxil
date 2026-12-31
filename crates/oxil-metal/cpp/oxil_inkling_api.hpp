@@ -43,6 +43,9 @@ struct InklingAttnDesc {
   std::uint32_t d_rel = 0;
   std::uint32_t old_s = 0;
   std::uint32_t new_s = 0;
+  // Allocated rows per K/V head, i.e. the distance between heads. At least old_s / new_s.
+  std::uint32_t old_cap = 0;
+  std::uint32_t new_cap = 0;
   std::uint32_t rel_extent = 0;
   std::uint32_t window = 0;
   std::uint32_t sliding = 0;

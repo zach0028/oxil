@@ -32,7 +32,7 @@ struct InklingPrepParams {
   uint nkv;
   uint head_dim;
   uint d_rel;
-  uint new_s;
+  uint new_cap;
   uint new_row;
   float qk_clip;
   float r_clip;
@@ -42,8 +42,8 @@ struct InklingPrepParams {
 
 struct InklingCopyParams {
   uint nkv;
-  uint old_s;
-  uint new_s;
+  uint old_cap;
+  uint new_cap;
   uint old_drop;
   uint copy_old;
   uint d_vecs;
@@ -64,6 +64,7 @@ struct InklingAttnParams {
   uint head_dim;
   uint d_rel;
   uint s_len;
+  uint kv_cap;
   uint rel_extent;
   uint splits;
   uint gqa;
@@ -150,7 +151,7 @@ kernel void inkling_prepare(
     }
     const float total = simd_sum(ss);
     const float ratio = metal::min(p.qk_clip / (metal::sqrt(total) + 1e-6f), 1.0f);
-    const size_t dst = (size_t(h) * size_t(p.new_s) + size_t(p.new_row)) * size_t(D);
+    const size_t dst = (size_t(h) * size_t(p.new_cap) + size_t(p.new_row)) * size_t(D);
     for (uint i = 0u; i < 4u; ++i) {
       const uint d = lane + i * 32u;
       if (d < D) new_k[dst + d] = ink_bf_st(vals[i] * ratio);
@@ -175,7 +176,7 @@ kernel void inkling_prepare(
     }
     const float total = simd_sum(ss);
     const float inv = metal::rsqrt(total / float(D) + p.eps);
-    const size_t dst = (size_t(h) * size_t(p.new_s) + size_t(p.new_row)) * size_t(D);
+    const size_t dst = (size_t(h) * size_t(p.new_cap) + size_t(p.new_row)) * size_t(D);
     for (uint i = 0u; i < 4u; ++i) {
       const uint d = lane + i * 32u;
       if (d < D) new_v[dst + d] = ink_bf_st(vals[i] * inv);
@@ -196,8 +197,8 @@ kernel void inkling_cache_copy(
   const uint t = idx / p.d_vecs;
   const uint s = t % p.copy_old;
   const uint h = t / p.copy_old;
-  const uint src = ((h * p.old_s + p.old_drop + s) * p.d_vecs) + v;
-  const uint dst = ((h * p.new_s + s) * p.d_vecs) + v;
+  const uint src = ((h * p.old_cap + p.old_drop + s) * p.d_vecs) + v;
+  const uint dst = ((h * p.new_cap + s) * p.d_vecs) + v;
   new_k[dst] = old_k[src];
   new_v[dst] = old_v[src];
 }
@@ -279,7 +280,7 @@ kernel void inkling_attn_fused_head(
         phys = start + j;
         if (phys >= p.s_len) phys -= p.s_len;
       }
-      const size_t kidx = (size_t(kvh) * size_t(p.s_len) + size_t(phys)) * size_t(vecs) + lane;
+      const size_t kidx = (size_t(kvh) * size_t(p.kv_cap) + size_t(phys)) * size_t(vecs) + lane;
       float kv[4];
       ink_unpack4(keys2[kidx], kv);
       float dacc = 0.0f;

@@ -18,6 +18,8 @@ namespace mx = mlx::core;
 
 namespace {
 
+constexpr int kCacheRowStep = 256;  // K/V caches grow by this many rows at a time.
+
 mx::array take_single(std::unique_ptr<MlxArray> arr) {
   if (!arr) {
     throw std::runtime_error("missing op output");
@@ -31,6 +33,23 @@ void require_bf16(const mx::array& a, const char* what) {
   if (a.dtype() != mx::bfloat16) {
     throw std::runtime_error(std::string("inkling direct attention requires BF16 ") + what);
   }
+}
+
+// Rows allocated per K/V head in `[1, n_kv, S, D]`, or 0 if the direct kernels cannot address the
+// layout. Spare rows show up only as a head stride larger than `S * D`.
+int kv_capacity(const mx::array& a) {
+  if (a.ndim() != 4) return 0;
+  const auto& st = a.strides();
+  const std::int64_t dim = a.shape(3);
+  if (a.shape(1) == 1) return a.flags().row_contiguous ? a.shape(2) : 0;
+  if (st[3] != 1 || st[2] != dim || st[1] % dim != 0 || st[1] < a.shape(2) * dim) return 0;
+  return static_cast<int>(st[1] / dim);
+}
+
+// Whether every head's full capacity lies inside the buffer, so spare rows are safe to write.
+bool owns_capacity(const mx::array& a, int cap) {
+  const std::size_t rows = static_cast<std::size_t>(a.shape(1)) * static_cast<std::size_t>(cap);
+  return a.offset() == 0 && a.buffer_size() >= rows * a.shape(3) * a.itemsize();
 }
 
 mx::array call_attn_res(
@@ -365,24 +384,31 @@ std::unique_ptr<MlxArrayList> inkling_runner_call(
       mx::array old_v = values[vi];
       require_bf16(old_k, "old_k");
       require_bf16(old_v, "old_v");
-      if (!old_k.flags().row_contiguous) old_k = mx::contiguous(old_k);
-      if (!old_v.flags().row_contiguous) old_v = mx::contiguous(old_v);
       if (old_k.ndim() != 4 || old_v.ndim() != 4 || old_k.shape(1) != layer.n_kv ||
           old_k.shape(3) != layer.head_dim || old_v.shape() != old_k.shape()) {
         throw std::runtime_error("inkling direct attention: cache shape mismatch");
       }
+      int old_cap = kv_capacity(old_k);
+      if (old_cap == 0 || kv_capacity(old_v) != old_cap) {
+        old_k = mx::contiguous(old_k);
+        old_v = mx::contiguous(old_v);
+        old_cap = 0;
+      }
       const int old_s = old_k.shape(2);
       const int new_s = layer.is_sliding ? std::min(old_s + 1, layer.window) : old_s + 1;
-      // A sliding cache can reuse its backing allocation while it is still
-      // growing or exactly at the window. If an oversized prefill cache must
-      // be compacted, retain the old copy-and-pack path.
+      // While a cache grows, the new row goes into spare capacity. A full window overwrites its
+      // oldest row. Everything else (shared, full or oversized caches) copies into a new buffer.
       const std::size_t reuse_index = static_cast<std::size_t>(vi);
       const bool owns_cache =
           reuse_index < reusable_cache.size() && reusable_cache[reuse_index] != 0u;
       const bool ring_candidate =
           layer.is_sliding && old_s == layer.window && new_s == layer.window &&
           reuse_index < ring_starts.size();
-      const bool reuse_cache = owns_cache && ring_candidate;
+      const bool fits = new_s > old_s && new_s <= old_cap;
+      const bool reuse_cache = owns_cache && old_cap > 0 && (ring_candidate || fits) &&
+          owns_capacity(old_k, old_cap) && owns_capacity(old_v, old_cap);
+      const int grown_cap = (new_s + kCacheRowStep - 1) / kCacheRowStep * kCacheRowStep;
+      const int fresh_cap = layer.is_sliding ? std::min(grown_cap, layer.window) : grown_cap;
       oxil::metal::InklingAttnDesc desc{};
       desc.n_heads = static_cast<std::uint32_t>(layer.n_heads);
       desc.n_kv = static_cast<std::uint32_t>(layer.n_kv);
@@ -390,6 +416,8 @@ std::unique_ptr<MlxArrayList> inkling_runner_call(
       desc.d_rel = static_cast<std::uint32_t>(layer.d_rel);
       desc.old_s = static_cast<std::uint32_t>(old_s);
       desc.new_s = static_cast<std::uint32_t>(new_s);
+      desc.old_cap = static_cast<std::uint32_t>(old_cap > 0 ? old_cap : old_s);
+      desc.new_cap = reuse_cache ? desc.old_cap : static_cast<std::uint32_t>(fresh_cap);
       desc.rel_extent = static_cast<std::uint32_t>(layer.rel_extent);
       desc.window = static_cast<std::uint32_t>(layer.window);
       desc.sliding = layer.is_sliding ? 1u : 0u;

@@ -30,7 +30,7 @@ struct InklingPrepParams {
   std::uint32_t nkv;
   std::uint32_t head_dim;
   std::uint32_t d_rel;
-  std::uint32_t new_s;
+  std::uint32_t new_cap;
   std::uint32_t new_row;
   float qk_clip;
   float r_clip;
@@ -40,8 +40,8 @@ struct InklingPrepParams {
 
 struct InklingCopyParams {
   std::uint32_t nkv;
-  std::uint32_t old_s;
-  std::uint32_t new_s;
+  std::uint32_t old_cap;
+  std::uint32_t new_cap;
   std::uint32_t old_drop;
   std::uint32_t copy_old;
   std::uint32_t d_vecs;
@@ -62,6 +62,7 @@ struct InklingAttnParams {
   std::uint32_t head_dim;
   std::uint32_t d_rel;
   std::uint32_t s_len;
+  std::uint32_t kv_cap;
   std::uint32_t rel_extent;
   std::uint32_t splits;
   std::uint32_t gqa;
@@ -202,7 +203,7 @@ void oxil_metal_inkling_attn_step_external(
   }
   if (d.head_dim != 128u || d.d_rel != 16u || d.n_kv == 0u || d.n_heads == 0u ||
       (d.n_heads % d.n_kv) != 0u || d.n_heads > 64u || d.new_s == 0u || d.old_s == 0u ||
-      d.new_s > d.old_s + 1u ||
+      d.new_s > d.old_s + 1u || d.old_cap < d.old_s || d.new_cap < d.new_s ||
       kBiasScratchOff + static_cast<std::uint64_t>(d.n_heads) * d.rel_extent * 2ULL >
           kSlotWorkspace) {
     throw std::invalid_argument("oxil-metal inkling: unsupported attention geometry");
@@ -237,13 +238,13 @@ void oxil_metal_inkling_attn_step_external(
   } guard{&stream};
 
   id<MTLComputePipelineState> pso_prep = ctx.get_pipeline(
-      "oxil_inkling_prepare_v2", kInklingDirectAttnSource, "inkling_prepare", 31u);
+      "oxil_inkling_prepare_v3", kInklingDirectAttnSource, "inkling_prepare", 31u);
   id<MTLComputePipelineState> pso_copy = ctx.get_pipeline(
-      "oxil_inkling_cache_copy_v2", kInklingDirectAttnSource, "inkling_cache_copy", 31u);
+      "oxil_inkling_cache_copy_v3", kInklingDirectAttnSource, "inkling_cache_copy", 31u);
   id<MTLComputePipelineState> pso_bias = ctx.get_pipeline(
       "oxil_inkling_bias_v4", kInklingDirectAttnSource, "inkling_bias", 31u);
   id<MTLComputePipelineState> pso_fused = ctx.get_pipeline(
-      "oxil_inkling_attn_fused_head_vec_v2", kInklingDirectAttnSource, "inkling_attn_fused_head", 31u);
+      "oxil_inkling_attn_fused_head_vec_v3", kInklingDirectAttnSource, "inkling_attn_fused_head", 31u);
   if (!pso_prep || !pso_copy || !pso_bias || !pso_fused) {
     throw std::runtime_error("oxil-metal inkling: pipeline creation failed");
   }
@@ -286,8 +287,8 @@ void oxil_metal_inkling_attn_step_external(
       (d.old_k_buf != d.new_k_buf || d.old_v_buf != d.new_v_buf)) {
     InklingCopyParams cp{};
     cp.nkv = d.n_kv;
-    cp.old_s = d.old_s;
-    cp.new_s = d.new_s;
+    cp.old_cap = d.old_cap;
+    cp.new_cap = d.new_cap;
     cp.old_drop = old_drop;
     cp.copy_old = copy_old;
     cp.d_vecs = d.head_dim / 8u;
@@ -311,7 +312,7 @@ void oxil_metal_inkling_attn_step_external(
   pp.nkv = d.n_kv;
   pp.head_dim = d.head_dim;
   pp.d_rel = d.d_rel;
-  pp.new_s = d.new_s;
+  pp.new_cap = d.new_cap;
   pp.new_row = new_row;
   pp.qk_clip = d.qk_clip;
   pp.r_clip = d.r_clip;
@@ -359,6 +360,7 @@ void oxil_metal_inkling_attn_step_external(
   ap.head_dim = d.head_dim;
   ap.d_rel = d.d_rel;
   ap.s_len = d.new_s;
+  ap.kv_cap = d.new_cap;
   ap.rel_extent = d.rel_extent;
   ap.splits = splits;
   ap.gqa = d.n_heads / d.n_kv;

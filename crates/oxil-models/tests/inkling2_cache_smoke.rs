@@ -142,3 +142,51 @@ fn full_window_ring_survives_snapshots_and_second_turn() -> Result<(), Box<dyn s
     );
     Ok(())
 }
+
+/// Grows caches across an allocation step with and without a live snapshot (in-place appends vs
+/// copy-on-write), branches two continuations off one snapshot, then appends a second turn.
+#[test]
+#[ignore = "requires the local Inkling 2 Mini checkpoint"]
+fn growing_cache_survives_snapshots_and_second_turn() -> Result<(), Box<dyn std::error::Error>> {
+    const START: usize = 250;
+    const STEPS: usize = 12;
+    let model = Inkling2Model::load(&model_dir())?;
+    let ids: Vec<u32> = (0..START + STEPS + 8).map(token).collect();
+    let (prompt, rest) = ids.split_at(START);
+    let (decoded, turn2) = rest.split_at(STEPS);
+
+    let mut owned = model.new_cache()?;
+    let _ = model.forward_hidden_ids(prompt, &mut owned)?;
+    let mut shared = model.new_cache()?;
+    let _ = model.forward_hidden_ids(prompt, &mut shared)?;
+    for (step, id) in decoded.iter().enumerate() {
+        let expected = model.last_token_logits(&[*id], &mut owned)?;
+        let snapshot = shared.snapshot();
+        // A different token first: its rows must not leak into the restored branch.
+        let _ = model.last_token_logits(&[token(step + 40_000)], &mut shared)?;
+        shared.restore(&snapshot);
+        let replay = model.last_token_logits(&[*id], &mut shared)?;
+        let drift = max_diff(&expected, &replay);
+        assert!(drift <= 1e-5, "step {step}: snapshot drift {drift}");
+    }
+    assert!(owned.visits.iter().all(|v| {
+        v.keys
+            .as_ref()
+            .is_some_and(|k| k.shape()[2] == START + STEPS)
+    }));
+
+    // Prefill has to read a cache that still has spare rows.
+    let second = model.last_token_logits(turn2, &mut owned)?;
+    let mut split = model.new_cache()?;
+    let _ = model.forward_hidden_ids(&ids[..START + STEPS], &mut split)?;
+    let split_logits = model.last_token_logits(turn2, &mut split)?;
+    let mut fresh = model.new_cache()?;
+    let expected = model.last_token_logits(&ids, &mut fresh)?;
+    let baseline = max_diff(&expected, &split_logits);
+    let drift = max_diff(&expected, &second);
+    assert!(
+        drift <= baseline * 1.5 + 1e-3,
+        "second-turn drift {drift}, chunking baseline {baseline}"
+    );
+    Ok(())
+}
