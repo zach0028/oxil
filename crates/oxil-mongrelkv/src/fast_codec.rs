@@ -12,10 +12,16 @@ use mongrelkv::{
     MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_MTP, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV,
     MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV, MKKV_HEADER_BYTES, MKKV_MAGIC,
     MKKV_QUANT_MIXED_V2, MKKV_V1_LAYER_DESC_BYTES, MKKV_V2_LAYER_DESC_BYTES, MKKV_VERSION_V1,
-    MKKV_VERSION_V2, MkkvPage, MongrelKvScope, PartialRopeDeltaTable, Qwen4Header, Qwen4KvType,
-    Qwen4LayerRow, RopeStyle, bf16_is_non_finite, bf16_to_f32, checked_byte_len, constant_time_eq,
-    detect_hybrid_family, f16_is_non_finite, f16_to_f32, f32_to_bf16, f32_to_f16, sha256_bytes,
+    MKKV_VERSION_V2, MemoryPageManifest, MkkvPage, MongrelKvScope, PartialRopeDeltaTable,
+    Qwen4Header, Qwen4KvType, Qwen4LayerRow, RopeStyle, bf16_is_non_finite, bf16_to_f32,
+    checked_byte_len, constant_time_eq, detect_hybrid_family, f16_is_non_finite, f16_to_f32,
+    f32_to_bf16, f32_to_f16, sha256_bytes,
 };
+
+/// Canonical wire scope ID for architecture-agnostic global-only MKKV pages (`"generic_global"`).
+pub(crate) const MKKV_SCOPE_ID_GENERIC_GLOBAL: u8 = 8;
+/// Maximum layer count permitted for `scope_id = 8` (`"generic_global"`).
+const MKKV_GENERIC_GLOBAL_MAX_LAYERS: usize = 64;
 
 use crate::OxilMongrelKvError;
 use crate::hydrate::HydrationDType;
@@ -296,7 +302,8 @@ pub(crate) struct ParsedMkkvLayerView<'a> {
 /// Zero-copy validated structural view of an `MKKV` v1/v2 binary page.
 #[derive(Debug)]
 pub(crate) struct ParsedMkkvView<'a> {
-    pub(crate) scope: MongrelKvScope,
+    pub(crate) scope: Option<MongrelKvScope>,
+    pub(crate) scope_id: u8,
     pub(crate) quant: KvQuantKind,
     pub(crate) group_size: u16,
     pub(crate) n_tokens: u32,
@@ -332,7 +339,13 @@ impl<'a> ParsedMkkvView<'a> {
             ));
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        let scope = MongrelKvScope::from_wire_id(bytes[6])?;
+        let scope_id = bytes[6];
+        let is_generic_global = scope_id == MKKV_SCOPE_ID_GENERIC_GLOBAL;
+        let scope = if is_generic_global {
+            None
+        } else {
+            Some(MongrelKvScope::from_wire_id(scope_id)?)
+        };
         let quant_byte = bytes[7];
         let group_size = u16::from_le_bytes([bytes[8], bytes[9]]);
         let n_kv_heads = u16::from_le_bytes([bytes[10], bytes[11]]);
@@ -344,21 +357,36 @@ impl<'a> ParsedMkkvView<'a> {
                 "unsupported non-zero MKKV flags 0x{flags:04x}"
             )));
         }
-        let expected_layers = scope.layer_ids();
         if n_tokens == 0 || n_kv_heads == 0 {
             return Err(OxilMongrelKvError::Validation(
                 "MKKV n_tokens and n_kv_heads must be >= 1".into(),
             ));
         }
-        if n_layers != expected_layers.len() {
-            return Err(OxilMongrelKvError::Validation(format!(
-                "MKKV header n_layers ({n_layers}) != expected {} for scope {}",
-                expected_layers.len(),
-                scope.as_str()
-            )));
+        if is_generic_global {
+            if strict_bolt_geometry {
+                return Err(OxilMongrelKvError::Validation(
+                    "MKKV scope_id 8 ('generic_global') is incompatible with strict Bolt geometry"
+                        .into(),
+                ));
+            }
+            if n_layers == 0 || n_layers > MKKV_GENERIC_GLOBAL_MAX_LAYERS {
+                return Err(OxilMongrelKvError::Validation(format!(
+                    "MKKV generic_global n_layers ({n_layers}) must be in 1..={MKKV_GENERIC_GLOBAL_MAX_LAYERS}"
+                )));
+            }
+        } else {
+            let s = scope.expect("legacy scope checked above");
+            let expected_layers = s.layer_ids();
+            if n_layers != expected_layers.len() {
+                return Err(OxilMongrelKvError::Validation(format!(
+                    "MKKV header n_layers ({n_layers}) != expected {} for scope {}",
+                    expected_layers.len(),
+                    s.as_str()
+                )));
+            }
         }
         let geom = BoltKvGeometry::bolt_e4b();
-        if strict_bolt_geometry && usize::from(n_kv_heads) != geom.local_nkv {
+        if !is_generic_global && strict_bolt_geometry && usize::from(n_kv_heads) != geom.local_nkv {
             return Err(OxilMongrelKvError::Validation(format!(
                 "MKKV n_kv_heads ({n_kv_heads}) does not match Bolt E4B ({})",
                 geom.local_nkv
@@ -417,15 +445,15 @@ impl<'a> ParsedMkkvView<'a> {
                         quant.group_size()
                     )));
                 }
-                for &exp_id in expected_layers {
+                let mut prev_lid: Option<u16> = None;
+                for idx in 0..n_layers {
                     let d = take_slice(&mut pos, MKKV_V1_LAYER_DESC_BYTES, "v1 layer descriptor")?;
                     let layer_id = u16::from_le_bytes([d[0], d[1]]);
                     let head_dim = u16::from_le_bytes([d[2], d[3]]);
                     let is_global_byte = d[4];
-                    if layer_id != exp_id {
+                    if head_dim == 0 {
                         return Err(OxilMongrelKvError::Validation(format!(
-                            "MKKV layer id ({layer_id}) does not match expected {exp_id} for scope {}",
-                            scope.as_str()
+                            "MKKV layer {layer_id} head_dim must be >= 1"
                         )));
                     }
                     if is_global_byte > 1 {
@@ -433,20 +461,46 @@ impl<'a> ParsedMkkvView<'a> {
                             "MKKV invalid is_global byte {is_global_byte}"
                         )));
                     }
-                    let exp_global = MongrelKvScope::is_global_layer(exp_id);
-                    if (is_global_byte == 1) != exp_global {
-                        return Err(OxilMongrelKvError::Validation(format!(
-                            "MKKV layer {exp_id} is_global={} does not match expected {exp_global}",
-                            is_global_byte == 1
-                        )));
-                    }
+                    let exp_global = if is_generic_global {
+                        if let Some(prev) = prev_lid
+                            && layer_id <= prev
+                        {
+                            return Err(OxilMongrelKvError::Validation(format!(
+                                "MKKV generic_global layer[{idx}] id ({layer_id}) must be strictly ascending after {prev}"
+                            )));
+                        }
+                        prev_lid = Some(layer_id);
+                        if is_global_byte != 1 {
+                            return Err(OxilMongrelKvError::Validation(format!(
+                                "MKKV v1 generic_global layer {layer_id} requires is_global=1"
+                            )));
+                        }
+                        true
+                    } else {
+                        let s = scope.expect("legacy scope checked above");
+                        let exp_id = s.layer_ids()[idx];
+                        if layer_id != exp_id {
+                            return Err(OxilMongrelKvError::Validation(format!(
+                                "MKKV layer id ({layer_id}) does not match expected {exp_id} for scope {}",
+                                s.as_str()
+                            )));
+                        }
+                        let g = MongrelKvScope::is_global_layer(exp_id);
+                        if (is_global_byte == 1) != g {
+                            return Err(OxilMongrelKvError::Validation(format!(
+                                "MKKV layer {exp_id} is_global={} does not match expected {g}",
+                                is_global_byte == 1
+                            )));
+                        }
+                        g
+                    };
                     if d[5] != 0 {
                         return Err(OxilMongrelKvError::Validation(format!(
                             "MKKV non-zero reserved descriptor byte 0x{:02x}",
                             d[5]
                         )));
                     }
-                    if strict_bolt_geometry {
+                    if !is_generic_global && strict_bolt_geometry {
                         let exp_hd = if exp_global {
                             u16::try_from(geom.global_head_dim).unwrap_or(0)
                         } else {
@@ -454,7 +508,7 @@ impl<'a> ParsedMkkvView<'a> {
                         };
                         if head_dim != exp_hd {
                             return Err(OxilMongrelKvError::Validation(format!(
-                                "MKKV layer {exp_id} head_dim ({head_dim}) != expected {exp_hd}"
+                                "MKKV layer {layer_id} head_dim ({head_dim}) != expected {exp_hd}"
                             )));
                         }
                     }
@@ -470,7 +524,7 @@ impl<'a> ParsedMkkvView<'a> {
                         || v_scale_len != exp_scale_len
                     {
                         return Err(OxilMongrelKvError::Validation(format!(
-                            "MKKV layer {exp_id} descriptor lengths ({k_len}/{v_len}/{k_scale_len}/{v_scale_len}) != expected ({exp_data_len}/{exp_data_len}/{exp_scale_len}/{exp_scale_len})"
+                            "MKKV layer {layer_id} descriptor lengths ({k_len}/{v_len}/{k_scale_len}/{v_scale_len}) != expected ({exp_data_len}/{exp_data_len}/{exp_scale_len}/{exp_scale_len})"
                         )));
                     }
                     check_expanded(head_dim)?;
@@ -497,6 +551,7 @@ impl<'a> ParsedMkkvView<'a> {
                 }
                 Ok(Self {
                     scope,
+                    scope_id,
                     quant,
                     group_size,
                     n_tokens,
@@ -516,16 +571,37 @@ impl<'a> ParsedMkkvView<'a> {
                         "MKKV v2 header group_size ({group_size}) must be 0"
                     )));
                 }
-                for &exp_id in expected_layers {
+                let mut prev_lid: Option<u16> = None;
+                for idx in 0..n_layers {
                     let d = take_slice(&mut pos, MKKV_V2_LAYER_DESC_BYTES, "v2 layer descriptor")?;
                     let layer_id = u16::from_le_bytes([d[0], d[1]]);
                     let head_dim = u16::from_le_bytes([d[2], d[3]]);
-                    if layer_id != exp_id {
+                    if head_dim == 0 {
                         return Err(OxilMongrelKvError::Validation(format!(
-                            "MKKV v2 layer id ({layer_id}) does not match expected {exp_id} for scope {}",
-                            scope.as_str()
+                            "MKKV v2 layer {layer_id} head_dim must be >= 1"
                         )));
                     }
+                    let exp_global = if is_generic_global {
+                        if let Some(prev) = prev_lid
+                            && layer_id <= prev
+                        {
+                            return Err(OxilMongrelKvError::Validation(format!(
+                                "MKKV v2 generic_global layer[{idx}] id ({layer_id}) must be strictly ascending after {prev}"
+                            )));
+                        }
+                        prev_lid = Some(layer_id);
+                        true
+                    } else {
+                        let s = scope.expect("legacy scope checked above");
+                        let exp_id = s.layer_ids()[idx];
+                        if layer_id != exp_id {
+                            return Err(OxilMongrelKvError::Validation(format!(
+                                "MKKV v2 layer id ({layer_id}) does not match expected {exp_id} for scope {}",
+                                s.as_str()
+                            )));
+                        }
+                        MongrelKvScope::is_global_layer(exp_id)
+                    };
                     let lq = KvQuantKind::from_v2_u8(d[4]).ok_or_else(|| {
                         OxilMongrelKvError::Validation(format!(
                             "MKKV v2 layer {layer_id} invalid layer_quant_id {} (expected 1=bf16, 2=int8_g32, 3=int4_g32)",
@@ -546,8 +622,7 @@ impl<'a> ParsedMkkvView<'a> {
                             d[6], d[7]
                         )));
                     }
-                    let exp_global = MongrelKvScope::is_global_layer(exp_id);
-                    if strict_bolt_geometry {
+                    if !is_generic_global && strict_bolt_geometry {
                         let exp_hd = if exp_global {
                             u16::try_from(geom.global_head_dim).unwrap_or(0)
                         } else {
@@ -555,7 +630,7 @@ impl<'a> ParsedMkkvView<'a> {
                         };
                         if head_dim != exp_hd {
                             return Err(OxilMongrelKvError::Validation(format!(
-                                "MKKV v2 layer {exp_id} head_dim ({head_dim}) != expected {exp_hd}"
+                                "MKKV v2 layer {layer_id} head_dim ({head_dim}) != expected {exp_hd}"
                             )));
                         }
                     }
@@ -571,7 +646,7 @@ impl<'a> ParsedMkkvView<'a> {
                         || v_scale_len != exp_scale_len
                     {
                         return Err(OxilMongrelKvError::Validation(format!(
-                            "MKKV v2 layer {exp_id} descriptor lengths ({k_len}/{v_len}/{k_scale_len}/{v_scale_len}) != expected ({exp_data_len}/{exp_data_len}/{exp_scale_len}/{exp_scale_len})"
+                            "MKKV v2 layer {layer_id} descriptor lengths ({k_len}/{v_len}/{k_scale_len}/{v_scale_len}) != expected ({exp_data_len}/{exp_data_len}/{exp_scale_len}/{exp_scale_len})"
                         )));
                     }
                     check_expanded(head_dim)?;
@@ -598,6 +673,7 @@ impl<'a> ParsedMkkvView<'a> {
                 }
                 Ok(Self {
                     scope,
+                    scope_id,
                     quant: KvQuantKind::Bf16,
                     group_size: 0,
                     n_tokens,
@@ -613,16 +689,54 @@ impl<'a> ParsedMkkvView<'a> {
     }
 
     /// Lightweight metadata-only `MkkvPage` (zero payload copies) for canonical `verify_page_security`.
-    pub(crate) const fn metadata_page(&self) -> MkkvPage {
-        MkkvPage {
-            scope: self.scope,
+    /// Returns `None` for `scope_id = 8` (`"generic_global"`), whose manifest fields are verified
+    /// by [`Self::verify_manifest_for_generic_global`].
+    pub(crate) fn metadata_page(&self) -> Option<MkkvPage> {
+        self.scope.map(|scope| MkkvPage {
+            scope,
             quant: self.quant,
             group_size: self.group_size,
             n_tokens: self.n_tokens,
             n_kv_heads: self.n_kv_heads,
             is_mixed_v2: self.is_mixed_v2,
             layers: Vec::new(),
+        })
+    }
+
+    /// Enforces manifest `layer_set` and `quantization` binding for `scope_id = 8` (`"generic_global"`).
+    pub(crate) fn verify_manifest_for_generic_global(
+        &self,
+        manifest: Option<&MemoryPageManifest>,
+    ) -> Result<(), OxilMongrelKvError> {
+        if self.scope.is_some() {
+            return Ok(());
         }
+        let Some(m) = manifest else {
+            return Ok(());
+        };
+        if !m.layer_set.is_empty() {
+            let expected: Vec<u16> = self.layers.iter().map(|l| l.layer_id).collect();
+            if m.layer_set != expected {
+                return Err(OxilMongrelKvError::Security(format!(
+                    "manifest layer_set {:?} does not match generic_global MKKV layers {:?}",
+                    m.layer_set, expected
+                )));
+            }
+        }
+        if !m.quantization.is_empty() {
+            let exp_q = if self.is_mixed_v2 {
+                "mixed_v2"
+            } else {
+                self.quant.as_str()
+            };
+            if m.quantization != exp_q {
+                return Err(OxilMongrelKvError::Security(format!(
+                    "manifest quantization '{}' does not match MKKV '{}'",
+                    m.quantization, exp_q
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Single-pass parallel numeric validation over all layers (used by `page_store` PUT validation).

@@ -3299,3 +3299,229 @@ fn parallel_large_mhsp_and_chsp_direct_dtype_bit_exact_and_fail_closed()
 
     Ok(())
 }
+
+#[test]
+fn gemma4_30l_60l_e2b_generic_global_scope8_and_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    fn build_scope8_bf16(
+        ver: u16,
+        nkv: u16,
+        ntok: u32,
+        lids: &[u16],
+        hd: u16,
+        v1_is_glob: u8,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MKKV");
+        out.extend_from_slice(&ver.to_le_bytes());
+        out.push(8u8);
+        out.push(if ver == 1 { 0u8 } else { 0xFFu8 });
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&nkv.to_le_bytes());
+        out.extend_from_slice(&ntok.to_le_bytes());
+        out.extend_from_slice(&(lids.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        let dlen = ntok * u32::from(nkv) * u32::from(hd) * 2;
+        for &lid in lids {
+            out.extend_from_slice(&lid.to_le_bytes());
+            out.extend_from_slice(&hd.to_le_bytes());
+            if ver == 1 {
+                out.push(v1_is_glob);
+                out.push(0u8);
+            } else {
+                out.push(1u8);
+                out.push(0u8);
+                out.push(0u8);
+                out.push(0u8);
+            }
+            out.extend_from_slice(&dlen.to_le_bytes());
+            out.extend_from_slice(&dlen.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            for _ in 0..(dlen) {
+                out.extend_from_slice(&0x3F80u16.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn make_gemma4_target(
+        family: &str,
+        num_layers: u16,
+        global_lids: &[u16],
+        global_kv_heads: u16,
+    ) -> UniversalTargetGeometry {
+        let layer_kinds = (0..num_layers)
+            .map(|lid| {
+                if global_lids.contains(&lid) {
+                    oxil_mongrelkv::LayerAttentionKind::Global
+                } else {
+                    oxil_mongrelkv::LayerAttentionKind::SlidingWindow { window: 512 }
+                }
+            })
+            .collect();
+        UniversalTargetGeometry {
+            family: family.to_owned(),
+            num_layers,
+            num_kv_heads: global_kv_heads,
+            global_head_dim: 512,
+            local_head_dim: 256,
+            global_rope_dim: 128,
+            global_rope_base: 1_000_000.0,
+            rope_style: RopeStyle::Gemma4Proportional,
+            layer_kinds,
+            has_k_norm_after_rope: false,
+            max_context_tokens: 131_072,
+        }
+    }
+
+    let tmp = TempDirGuard::new("gemma4_scope8")?;
+    let cfg = MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+
+    // 1. Gemma 4 30L (global [5,11,17,23,29], 2 KV heads) v2 + non-zero RoPE pos_offset
+    let g30 = make_gemma4_target("gemma4_26b_a4b", 30, &[5, 11, 17, 23, 29], 2);
+    let wire30 = build_scope8_bf16(2, 2, 4, &[5, 11, 17, 23, 29], 512, 1);
+    fs::write(tmp.path().join("g30.mkkv"), &wire30)?;
+    let spec30 = MongrelKvPageSpec::Object(oxil_mongrelkv::MongrelKvPageObject {
+        path: "g30.mkkv".to_owned(),
+        pos_offset: Some(16),
+        ..Default::default()
+    });
+    let HydratedPrefixPlan::SparseMkkv(plan30) = load_and_hydrate_pages(
+        &cfg,
+        &OxilTargetArchitecture::Universal(g30.clone()),
+        &[spec30],
+        None,
+    )?
+    else {
+        return Err("expected SparseMkkv for 30L".into());
+    };
+    assert_eq!(plan30.scope, None);
+    assert_eq!(plan30.scope_id, 8);
+    assert_eq!(plan30.layers.len(), 5);
+    assert_eq!(plan30.unpopulated_swa_layers.len(), 25);
+    let mut pool30 = SparseKvCpuPool::new(&g30);
+    pool30.inject_sparse(&plan30)?;
+    let mut partial30 = plan30.clone();
+    partial30.layers.pop();
+    let mut pool30_partial = SparseKvCpuPool::new(&g30);
+    assert!(pool30_partial.inject_sparse(&partial30).is_err());
+
+    // 2. Gemma 4 60L (global [5,11,...,59], 4 KV heads) v1
+    let lids60 = [5, 11, 17, 23, 29, 35, 41, 47, 53, 59];
+    let g60 = make_gemma4_target("gemma4_31b", 60, &lids60, 4);
+    let wire60 = build_scope8_bf16(1, 4, 2, &lids60, 512, 1);
+    fs::write(tmp.path().join("g60.mkkv"), &wire60)?;
+    let HydratedPrefixPlan::SparseMkkv(plan60) = load_and_hydrate_pages(
+        &cfg,
+        &OxilTargetArchitecture::Universal(g60.clone()),
+        &[MongrelKvPageSpec::from_path("g60.mkkv")],
+        None,
+    )?
+    else {
+        return Err("expected SparseMkkv for 60L".into());
+    };
+    assert_eq!(plan60.scope_id, 8);
+    assert_eq!(plan60.layers.len(), 10);
+
+    // 3. Gemma 4 E2B ([4,9,14], 1 KV head) v2
+    let ge2b = make_gemma4_target("gemma4_e2b", 15, &[4, 9, 14], 1);
+    let wire_e2b = build_scope8_bf16(2, 1, 3, &[4, 9, 14], 512, 1);
+    fs::write(tmp.path().join("ge2b.mkkv"), &wire_e2b)?;
+    let HydratedPrefixPlan::SparseMkkv(plan_e2b) = load_and_hydrate_pages(
+        &cfg,
+        &OxilTargetArchitecture::Universal(ge2b),
+        &[MongrelKvPageSpec::from_path("ge2b.mkkv")],
+        None,
+    )?
+    else {
+        return Err("expected SparseMkkv for E2B".into());
+    };
+    assert_eq!(plan_e2b.scope_id, 8);
+    assert_eq!(plan_e2b.layers.len(), 3);
+
+    // 4. 24L fa_5_11_17_23 page MUST fail closed on 30L and 60L Gemma 4!
+    let mut layers24 = Vec::new();
+    for lid in [5u16, 11, 17, 23] {
+        let data = vec![0x80u8, 0x3Fu8].repeat(2 * 2 * 512);
+        layers24.push(MkkvLayer {
+            layer_id: lid,
+            head_dim: 512,
+            is_global: true,
+            quant: None,
+            k_data: data.clone(),
+            v_data: data,
+            k_scales_f16: Vec::new(),
+            v_scales_f16: Vec::new(),
+        });
+    }
+    let page24 = MkkvPage {
+        scope: MongrelKvScope::Fa5To23GlobalOnly,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens: 2,
+        n_kv_heads: 2,
+        is_mixed_v2: false,
+        layers: layers24,
+    };
+    let wire24 = mongrelkv::encode_mkkv_v1_with_options(&page24, false)?;
+    fs::write(tmp.path().join("p24.mkkv"), &wire24)?;
+    assert!(
+        load_and_hydrate_pages(
+            &cfg,
+            &OxilTargetArchitecture::Universal(g30.clone()),
+            &[MongrelKvPageSpec::from_path("p24.mkkv")],
+            None,
+        )
+        .is_err(),
+        "24L page must fail closed on 30L Gemma 4"
+    );
+    assert!(
+        load_and_hydrate_pages(
+            &cfg,
+            &OxilTargetArchitecture::Universal(g60),
+            &[MongrelKvPageSpec::from_path("p24.mkkv")],
+            None,
+        )
+        .is_err(),
+        "24L page must fail closed on 60L Gemma 4"
+    );
+
+    // 5. strict_bolt_geometry=true rejects scope_id=8; negative wire forms fail closed
+    let mut strict_cfg = cfg.clone();
+    strict_cfg.strict_bolt_geometry = true;
+    assert!(
+        load_and_hydrate_pages(
+            &strict_cfg,
+            &OxilTargetArchitecture::Universal(g30.clone()),
+            &[MongrelKvPageSpec::from_path("g30.mkkv")],
+            None,
+        )
+        .is_err(),
+        "strict_bolt_geometry must reject scope_id=8"
+    );
+    for (name, bad) in [
+        ("nonasc.mkkv", build_scope8_bf16(2, 2, 1, &[11, 5], 64, 1)),
+        ("dup.mkkv", build_scope8_bf16(2, 2, 1, &[5, 5], 64, 1)),
+        ("v1loc.mkkv", build_scope8_bf16(1, 2, 1, &[5, 11], 64, 0)),
+        ("empty.mkkv", build_scope8_bf16(2, 2, 1, &[], 64, 1)),
+        (
+            "too_many.mkkv",
+            build_scope8_bf16(2, 1, 1, &(0u16..65).collect::<Vec<_>>(), 32, 1),
+        ),
+    ] {
+        fs::write(tmp.path().join(name), &bad)?;
+        assert!(
+            load_and_hydrate_pages(
+                &cfg,
+                &OxilTargetArchitecture::Universal(g30.clone()),
+                &[MongrelKvPageSpec::from_path(name)],
+                None,
+            )
+            .is_err(),
+            "negative scope_id=8 case {name} must fail closed"
+        );
+    }
+
+    Ok(())
+}

@@ -52,6 +52,7 @@ pub(crate) fn hydrate_mkkv_pages(
     let mut cursor: u32 = 0;
     let mut total_tokens: u32 = 0;
     let mut expected_scope: Option<MongrelKvScope> = None;
+    let mut expected_scope_id: Option<u8> = None;
     let mut expected_nkv: Option<u16> = None;
     let mut expected_layer_ids: Option<Vec<u16>> = None;
     let mut unpopulated_swa_layers: Vec<u16> = Vec::new();
@@ -73,11 +74,12 @@ pub(crate) fn hydrate_mkkv_pages(
         verify_page_security_once(
             bundle,
             policy,
-            Some(&meta_page),
+            meta_page.as_ref(),
             None,
             request_system_prompt_sha256,
             spec.expected_base_fingerprint(),
         )?;
+        view.verify_manifest_for_generic_global(bundle.manifest.as_ref())?;
 
         let pos_off = match (idx, spec.pos_offset()) {
             (0, Some(explicit)) => explicit,
@@ -119,8 +121,8 @@ pub(crate) fn hydrate_mkkv_pages(
 
         let mut sorted_ids: Vec<u16> = view.layers.iter().map(|l| l.layer_id).collect();
         sorted_ids.sort_unstable();
-        if let Some(prev_scope) = expected_scope {
-            if prev_scope != view.scope
+        if let Some(prev_scope_id) = expected_scope_id {
+            if prev_scope_id != view.scope_id
                 || expected_nkv != Some(view.n_kv_heads)
                 || expected_layer_ids.as_deref() != Some(sorted_ids.as_slice())
             {
@@ -130,7 +132,8 @@ pub(crate) fn hydrate_mkkv_pages(
                 ));
             }
         } else {
-            expected_scope = Some(view.scope);
+            expected_scope = view.scope;
+            expected_scope_id = Some(view.scope_id);
             expected_nkv = Some(view.n_kv_heads);
             expected_layer_ids = Some(sorted_ids);
             unpopulated_swa_layers = swa_missing;
@@ -177,8 +180,9 @@ pub(crate) fn hydrate_mkkv_pages(
         });
     }
 
-    let scope = expected_scope
+    let scope_id = expected_scope_id
         .ok_or_else(|| OxilMongrelKvError::InvalidRequest("no MKKV pages decoded".into()))?;
+    let scope = expected_scope;
     let n_kv_heads = expected_nkv.unwrap_or(0);
     let n_kv = usize::from(n_kv_heads);
     let total_t = total_tokens as usize;
@@ -418,6 +422,7 @@ pub(crate) fn hydrate_mkkv_pages(
 
     Ok(HydratedPrefixPlan::SparseMkkv(SparseMkkvHydration {
         scope,
+        scope_id,
         n_kv_heads,
         start_pos: first_start,
         total_tokens,

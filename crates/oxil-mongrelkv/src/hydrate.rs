@@ -81,8 +81,10 @@ pub struct SparseMkkvLayerHydration {
 /// Complete hydrated plan for one or more sparse `MKKV` v1/v2 pages targeting a `Universal` model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SparseMkkvHydration {
-    /// Canonical `MKKV` scope shared across all composed pages.
-    pub scope: MongrelKvScope,
+    /// Canonical `MKKV` legacy scope (`0..=7`), or `None` for `scope_id = 8` (`"generic_global"`).
+    pub scope: Option<MongrelKvScope>,
+    /// Raw canonical wire scope ID (`0..=7` legacy, `8 = generic_global`).
+    pub scope_id: u8,
     /// Number of KV heads per layer.
     pub n_kv_heads: u16,
     /// Starting token position of the first page (`0` for standard prefix injection).

@@ -92,12 +92,12 @@ impl UniversalTargetGeometry {
             .iter()
             .map(|l| (l.layer_id, l.head_dim, l.is_global))
             .collect();
-        self.validate_mkkv_meta(page.scope, page.n_kv_heads, &layers, delta_pos)
+        self.validate_mkkv_meta(Some(page.scope), page.n_kv_heads, &layers, delta_pos)
     }
 
     pub(crate) fn validate_mkkv_meta(
         &self,
-        scope: MongrelKvScope,
+        scope: Option<MongrelKvScope>,
         n_kv_heads: u16,
         layers: &[(u16, u16, bool)],
         delta_pos: i128,
@@ -179,7 +179,10 @@ impl UniversalTargetGeometry {
                 self.family
             )));
         }
-        if covered_swa != 0 && covered_swa != expected_swa && scope != MongrelKvScope::FaPlus22 {
+        if covered_swa != 0
+            && covered_swa != expected_swa
+            && scope != Some(MongrelKvScope::FaPlus22)
+        {
             return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
                 "MKKV page covers {covered_swa}/{expected_swa} SWA layers for target '{}' (must be 0%, 100%, or fa_plus_22)",
                 self.family

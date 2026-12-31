@@ -67,8 +67,16 @@ impl SparseKvCpuPool {
     /// empty (`populated_tokens == 0`, empty buffers).
     pub fn inject_sparse(&mut self, plan: &SparseMkkvHydration) -> Result<(), OxilMongrelKvError> {
         let mut staged: Vec<(usize, Vec<f32>, Vec<f32>)> = Vec::with_capacity(plan.layers.len());
+        let mut seen = std::collections::BTreeSet::new();
+        let mut covered_global = 0usize;
         for layer in &plan.layers {
             let idx = usize::from(layer.layer_id);
+            if !seen.insert(idx) {
+                return Err(OxilMongrelKvError::Validation(format!(
+                    "duplicate layer_id {} in SparseMkkvHydration plan",
+                    layer.layer_id
+                )));
+            }
             let Some(slot) = self.layers.get(idx) else {
                 return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
                     "layer_id {} exceeds pool layer count {}",
@@ -81,6 +89,9 @@ impl SparseKvCpuPool {
                     "layer {} is_global={} does not match pool slot is_global={}",
                     layer.layer_id, layer.is_global, slot.is_global
                 )));
+            }
+            if layer.is_global {
+                covered_global += 1;
             }
             if layer.kv_dtype != HydrationDType::F32 {
                 return Err(OxilMongrelKvError::Validation(format!(
@@ -97,6 +108,12 @@ impl SparseKvCpuPool {
                 )));
             }
             staged.push((idx, layer.k_h_t_d.clone(), layer.v_h_t_d.clone()));
+        }
+        let expected_global = self.layers.iter().filter(|l| l.is_global).count();
+        if covered_global != expected_global {
+            return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
+                "SparseMkkvHydration plan covers {covered_global}/{expected_global} global layers (complete global coverage required)"
+            )));
         }
         // Phase 2: commit atomically; untouched SWA layers remain strictly zero-length.
         for (idx, k, v) in staged {
