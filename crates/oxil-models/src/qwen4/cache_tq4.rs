@@ -9,7 +9,7 @@ use crate::qwen4::cache::AttentionLayerCache;
 const TQ4_ALLOC_STEP: usize = 256;
 
 /// Live KV cache precision mode for `Qwen4-35B-A3B` softmax attention layers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum KvQuantMode {
     /// Full-precision BF16 preallocated KV buffers (`16 bits/dim`).
     #[default]

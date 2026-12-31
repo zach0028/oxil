@@ -8,7 +8,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use mongrelkv::{MAX_HYBRID_PAGE_BYTES, MAX_MKKV_BLOB_BYTES, PageFormat, sha256_hex};
+use mongrelkv::{MAX_HYBRID_PAGE_BYTES, MAX_MKKV_BLOB_BYTES, PageFormat, crc32_ieee, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -116,6 +116,7 @@ impl MongrelKvProps {
 struct StoredPage {
     blob: Arc<[u8]>,
     sha256: String,
+    crc32: u32,
     explicit: bool,
 }
 
@@ -124,6 +125,7 @@ struct StoreInner {
     entries: HashMap<(String, String), StoredPage>,
     order: VecDeque<(String, String)>,
     total_bytes: usize,
+    generation: u64,
 }
 
 /// Thread-safe, bounded, tenant-scoped in-memory MongrelKV page cache.
@@ -182,6 +184,15 @@ impl MongrelKvPageStore {
             .total_bytes
     }
 
+    /// Monotonically increasing mutation counter incremented on every put or delete.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
+
     /// Validates `blob` against wire format + `target` geometry and stores it under
     /// `(tenant_id, handle)` as an immutable `Arc<[u8]>` so subsequent `get()` lookups are O(1)
     /// zero-copy under the store lock.
@@ -212,6 +223,7 @@ impl MongrelKvPageStore {
         let (fmt_label, n_tokens, n_layers) =
             validate_blob_for_cache(&blob, target, strict_bolt_geometry)?;
         let sha = sha256_hex(&blob);
+        let crc = crc32_ieee(&blob);
         let explicit_handle = match requested_handle {
             Some(h) if !h.trim().is_empty() => Some(normalize_label(h, "page_handle", false)?),
             _ => None,
@@ -266,11 +278,13 @@ impl MongrelKvPageStore {
             StoredPage {
                 blob,
                 sha256: sha.clone(),
+                crc32: crc,
                 explicit,
             },
         );
         guard.order.push_back(key);
         guard.total_bytes = guard.total_bytes.saturating_add(byte_len);
+        guard.generation = guard.generation.saturating_add(1);
         drop(guard);
 
         Ok(CachedPageSummary {
@@ -285,29 +299,45 @@ impl MongrelKvPageStore {
     }
 
     /// Retrieves a zero-copy `Arc<[u8]>` handle to the cached `(blob, sha256)` strictly scoped
-    /// to `(tenant_id, handle)` in O(1) under the lock.
+    /// to `(tenant_id, handle)` and promotes the entry to MRU (true LRU).
     pub fn get(
         &self,
         tenant_id: &str,
         handle: &str,
     ) -> Result<(Arc<[u8]>, String), OxilMongrelKvError> {
+        let (blob, sha, _) = self.get_with_digests(tenant_id, handle)?;
+        Ok((blob, sha))
+    }
+
+    /// Retrieves `(blob, sha256, crc32)` scoped to `(tenant_id, handle)` and promotes it to MRU.
+    pub(crate) fn get_with_digests(
+        &self,
+        tenant_id: &str,
+        handle: &str,
+    ) -> Result<(Arc<[u8]>, String, u32), OxilMongrelKvError> {
         let tenant = normalize_label(tenant_id, "tenant_id", true)?;
         let clean_handle = normalize_label(handle, "page_handle", false)?;
         let key = (tenant, clean_handle);
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
+        let hit = guard
             .entries
             .get(&key)
-            .map(|entry| (Arc::clone(&entry.blob), entry.sha256.clone()))
-            .ok_or_else(|| {
-                OxilMongrelKvError::InvalidRequest(format!(
-                    "MongrelKV page handle '{}' not found in tenant scope",
-                    key.1
-                ))
-            })
+            .map(|entry| (Arc::clone(&entry.blob), entry.sha256.clone(), entry.crc32));
+        if let Some(found) = hit {
+            if let Some(pos) = guard.order.iter().position(|k| k == &key) {
+                guard.order.remove(pos);
+            }
+            guard.order.push_back(key);
+            Ok(found)
+        } else {
+            Err(OxilMongrelKvError::InvalidRequest(format!(
+                "MongrelKV page handle '{}' not found in tenant scope",
+                key.1
+            )))
+        }
     }
 
     /// Evicts `(tenant_id, handle)` from the page cache, returning `true` if removed.
@@ -322,6 +352,7 @@ impl MongrelKvPageStore {
         if let Some(removed) = guard.entries.remove(&key) {
             guard.total_bytes = guard.total_bytes.saturating_sub(removed.blob.len());
             guard.order.retain(|k| k != &key);
+            guard.generation = guard.generation.saturating_add(1);
             Ok(true)
         } else {
             Ok(false)

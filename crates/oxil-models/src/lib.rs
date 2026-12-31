@@ -85,10 +85,12 @@ pub use pretokenize::Utf8StreamDecoder;
 pub use qwen4::{
     AttentionLayerCache, BATCH_SPEC_MIN_ACCEPT_EMA, BatchDecodeOut, BatchLogitsMode,
     BatchSpecLaneBudgetInput, COMPACT_VISION_IDLE_TURNS, ChunkedPrefillDone, ChunkedPrefillDriver,
+    DEFAULT_HYDRATED_QWEN4_CACHE_BYTES, DEFAULT_HYDRATED_QWEN4_CACHE_ENTRIES,
     DEFAULT_PLE_ROW_CACHE_BYTES, DFlash2DraftModel, DFlashBatchLaneRequest, DFlashConfig,
     DFlashKvRing, DFlashKvSnap, DFlashTapMode, DIRECT_BATCH_MAX_STREAMS, GdnLayerCache, HotMtpSnap,
-    HotMtpState, HotSessionSnapshot, HypicPrefillReport, HypicRecordStats, KvQuantMode, LayerCache,
-    LayerTrace, LogitOracleMetrics, MropePositions, MtpDecodeStats, MtpDraftModel, MtpSampleConfig,
+    HotMtpState, HotSessionSnapshot, HydratedQwen4CacheKey, HydratedQwen4CacheLru,
+    HypicPrefillReport, HypicRecordStats, KvQuantMode, LayerCache, LayerTrace, LogitOracleMetrics,
+    MropePositions, MtpDecodeStats, MtpDraftModel, MtpSampleConfig,
     PLE_AUTO_MMAP_HIGH_PRECISION_RAM_BYTES, PLE_AUTO_MMAP_THRESHOLD_BYTES, PleOffloadMode,
     QWEN4_BATCH_SPEC_MAX_ROWS, Qwen4BatchCommitLaneInput, Qwen4BatchCommitResult,
     Qwen4BatchDraftBlock, Qwen4BatchSpecLaneInput, Qwen4BatchSpecVerifyState, Qwen4Cache,
@@ -99,7 +101,8 @@ pub use qwen4::{
     decode_adaptive_dflash_l1_streaming, decode_adaptive_dflash_l1_streaming_yieldable,
     decode_adaptive_dual_streaming, decode_adaptive_dual_streaming_yieldable,
     hydrate_qwen4_cache_from_mhsp, is_qwen4_gguf, is_qwen4_gguf_arch, plan_qwen4_batch_spec_lens,
-    prefill_qwen4_from_mhsp, qwen4_target_geometry, scrub_qwen4_cache,
+    prefill_qwen4_from_mhsp, prefill_qwen4_from_mhsp_cached, qwen4_target_geometry,
+    scrub_qwen4_cache,
 };
 pub use row_cache::{QuantizedRowCache, RowCacheKey, RowCacheStats};
 pub use token_cache::TurnTokenCache;

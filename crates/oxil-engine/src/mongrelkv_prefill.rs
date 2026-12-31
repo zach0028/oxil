@@ -7,10 +7,11 @@ use crate::hot_prefill::PrefillRun;
 use crate::runtime::WorkerRuntime;
 use crate::types::EngineError;
 
-/// Hydrates an isolated `Qwen4Cache` from `plan` and prefills `flat_tokens` without touching
-/// `rt.hot_pool` or `rt.store` (guaranteeing zero prefix-cache pollution or aliasing).
+/// Hydrates an isolated `Qwen4Cache` from `plan` (reusing `rt.mongrelkv_cache` with CoW isolation
+/// when resident) and prefills `flat_tokens` without touching `rt.hot_pool` or `rt.store`
+/// (guaranteeing zero prefix-cache pollution or aliasing).
 pub(crate) fn run_mongrelkv_prefill(
-    rt: &WorkerRuntime,
+    rt: &mut WorkerRuntime,
     plan: &HydratedPrefixPlan,
     flat_tokens: &[TokenId],
     max_tokens: usize,
@@ -29,11 +30,13 @@ pub(crate) fn run_mongrelkv_prefill(
             limit: rt.max_context_tokens,
         });
     }
-    let prefill = oxil_models::prefill_qwen4_from_mhsp(
+    let prefill = oxil_models::prefill_qwen4_from_mhsp_cached(
         &rt.backend,
         &rt.model,
         mhsp,
         rt.kv_mode,
+        &rt.cache_namespace,
+        &mut rt.mongrelkv_cache,
         flat_tokens,
         max_tokens,
     )?;

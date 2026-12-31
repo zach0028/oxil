@@ -102,7 +102,9 @@ pub use hot_mtp::{HotMtpSnap, HotMtpState};
 pub use hot_snap::HotSessionSnapshot;
 pub use hypic::{HypicPrefillReport, HypicRecordStats};
 pub use mongrelkv::{
-    hydrate_qwen4_cache_from_mhsp, prefill_qwen4_from_mhsp, qwen4_target_geometry,
+    DEFAULT_HYDRATED_QWEN4_CACHE_BYTES, DEFAULT_HYDRATED_QWEN4_CACHE_ENTRIES,
+    HydratedQwen4CacheKey, HydratedQwen4CacheLru, hydrate_qwen4_cache_from_mhsp,
+    prefill_qwen4_from_mhsp, prefill_qwen4_from_mhsp_cached, qwen4_target_geometry,
     scrub_qwen4_cache,
 };
 pub use mrope::{

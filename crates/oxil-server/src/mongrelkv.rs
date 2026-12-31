@@ -61,6 +61,10 @@ pub struct MongrelKvCliArgs {
     /// Enforce strict Bolt E4B layer/head-dim geometry when decoding `MKKV` pages.
     #[arg(long, default_value_t = false)]
     pub mongrel_kv_strict_bolt_geometry: bool,
+    /// Opt-in immutable snapshot path cache (default `false` = TOCTOU-safe re-read + hash on
+    /// every disk request). Enable only when `--enable-mongrel-kv-dir` holds immutable files.
+    #[arg(long, default_value_t = false)]
+    pub mongrel_kv_immutable_page_cache: bool,
 }
 
 impl MongrelKvCliArgs {
@@ -76,6 +80,7 @@ impl MongrelKvCliArgs {
             || self.mongrel_kv_require_system_prompt_sha256
             || self.mongrel_kv_require_base_fingerprint
             || self.mongrel_kv_strict_bolt_geometry
+            || self.mongrel_kv_immutable_page_cache
     }
 
     /// Fails closed when `--adapter` LoRA weight merging is combined with MongrelKV flags.
@@ -112,7 +117,8 @@ impl MongrelKvCliArgs {
             || self.mongrel_kv_require_checksum
             || self.mongrel_kv_require_system_prompt_sha256
             || self.mongrel_kv_require_base_fingerprint
-            || self.mongrel_kv_strict_bolt_geometry;
+            || self.mongrel_kv_strict_bolt_geometry
+            || self.mongrel_kv_immutable_page_cache;
         if self.enable_mongrel_kv_dir.is_empty() {
             if any_policy {
                 return Err(
@@ -137,6 +143,7 @@ impl MongrelKvCliArgs {
         cfg.require_system_prompt_sha256 = self.mongrel_kv_require_system_prompt_sha256;
         cfg.require_base_fingerprint = self.mongrel_kv_require_base_fingerprint;
         cfg.strict_bolt_geometry = self.mongrel_kv_strict_bolt_geometry;
+        cfg.immutable_page_cache = self.mongrel_kv_immutable_page_cache;
         if let Some(ref env_var) = self.mongrel_kv_hmac_key_env {
             let key = std::env::var(env_var).map_err(|_| {
                 format!("MongrelKV HMAC key environment variable '{env_var}' is not set")

@@ -11,8 +11,8 @@ use std::time::Instant;
 use oxil_backend::{ComputeBackend, MlxBackend};
 use oxil_kv::{DriftGuardConfig, HypicStore, PlannerConfig};
 use oxil_models::{
-    DFlash2DraftModel, DFlashTapMode, DIRECT_BATCH_MAX_STREAMS, KvQuantMode, MediaConfig,
-    ModelConfig, MtpDraftModel, Qwen4LoadOptions, Qwen4MoeModel, Qwen4Tokenizer,
+    DFlash2DraftModel, DFlashTapMode, DIRECT_BATCH_MAX_STREAMS, HydratedQwen4CacheLru, KvQuantMode,
+    MediaConfig, ModelConfig, MtpDraftModel, Qwen4LoadOptions, Qwen4MoeModel, Qwen4Tokenizer,
     ResolvedPleBacking, ResolvedVisionMode, TurnTokenCache, VisionConfig,
 };
 
@@ -43,6 +43,7 @@ pub(crate) struct WorkerRuntime {
     pub(crate) dflash: Option<DFlash2DraftModel>,
     pub(crate) store: HypicStore,
     pub(crate) hot_pool: HotSessionPool,
+    pub(crate) mongrelkv_cache: HydratedQwen4CacheLru,
     pub(crate) media_cache: MediaCache,
     pub(crate) media_cfg: MediaConfig,
     pub(crate) telemetry: TelemetrySink,
@@ -295,6 +296,7 @@ pub(crate) fn init_runtime(
             cfg.hot_pool_max_slots,
             cfg.hot_pool_max_checkpoints,
         ),
+        mongrelkv_cache: HydratedQwen4CacheLru::new(),
         media_cache: MediaCache::new(shared.cached_visual_keys),
         media_cfg: MediaConfig {
             allow_local_paths: cfg.allow_local_media,

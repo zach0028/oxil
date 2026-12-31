@@ -16,6 +16,7 @@
 
 pub mod arch;
 mod arch_hybrid;
+mod cache;
 mod fast_codec;
 pub mod http;
 pub mod hydrate;
@@ -34,6 +35,7 @@ pub use arch::{
     CascadeTargetGeometry, LayerAttentionKind, OxilTargetArchitecture, Qwen4LayerKind,
     Qwen4TargetGeometry, UniversalTargetGeometry,
 };
+pub use cache::MongrelKvCacheStats;
 pub use http::{
     mongrel_kv_error_response, resolve_anthropic_mongrel_kv, resolve_openai_mongrel_kv,
 };

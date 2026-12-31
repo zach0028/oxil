@@ -1,4 +1,7 @@
-//! Qwen4 `MHSP` v1/v2 hybrid recurrent-state hydration and zero-scrubbing for [`Qwen4Cache`].
+//! Qwen4 `MHSP` v1/v2 hybrid recurrent-state hydration, bounded MLX hydrated-cache LRU,
+//! startup op warmup, and zero-scrubbing for [`Qwen4Cache`].
+
+use std::collections::{HashMap, VecDeque};
 
 use oxil_backend::{ComputeBackend, MlxBackend, RawDType, Tensor, TensorShape, TokenId};
 use oxil_mongrelkv::{
@@ -9,10 +12,182 @@ use oxil_mongrelkv::{
 use crate::ModelError;
 use crate::config::{LayerKind, Qwen4MoeTextConfig};
 use crate::qwen4::Qwen4MoeModel;
-use crate::qwen4::cache::{LayerCache, Qwen4Cache};
+use crate::qwen4::cache::{AttentionLayerCache, GdnLayerCache, LayerCache, Qwen4Cache};
 use crate::qwen4::cache_tq4::KvQuantMode;
 use crate::qwen4::hypic_ops::empty_report;
 use crate::qwen4::serving::ServingPrefillOutput;
+
+/// Default maximum hydrated MLX [`Qwen4Cache`] templates retained in [`HydratedQwen4CacheLru`].
+pub const DEFAULT_HYDRATED_QWEN4_CACHE_ENTRIES: usize = 4;
+/// Default device byte ceiling for [`HydratedQwen4CacheLru`] (`512 MiB`).
+pub const DEFAULT_HYDRATED_QWEN4_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Isolation key for [`HydratedQwen4CacheLru`] binding tenant, page digest, prompt/base
+/// provenance (`isolation_salt`), weight checkpoint namespace, activation dtype, KV mode, and
+/// prefix length (`n_pos`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HydratedQwen4CacheKey {
+    /// Cryptographic `mongrelkv:<sha256>` isolation salt from the verified plan.
+    pub isolation_salt: String,
+    /// Checkpoint-digest-qualified weight namespace (`<model_id>@w:<blake3>`).
+    pub cache_namespace: String,
+    /// Activation precision (`true` = `F16`, `false` = `BF16`).
+    pub act_is_f16: bool,
+    /// Live KV cache quantization mode.
+    pub kv_mode: KvQuantMode,
+    /// Hydrated prefix token length.
+    pub n_pos: u32,
+}
+
+/// Bounded true-LRU device cache holding immutable, materialized [`Qwen4Cache`] templates
+/// hydrated from verified `MHSP` pages so repeated requests skip 63+ MB host-to-MLX uploads.
+///
+/// Returned clones share immutable backing `mx::array` buffers via MLX reference counting
+/// (refcount >= 2) and automatically CoW-detach on first write inside MLX `slice_update` or
+/// Direct Metal `ensure_mutable_metal_buf_batch`, guaranteeing zero cross-request mutation.
+pub struct HydratedQwen4CacheLru {
+    max_entries: usize,
+    max_bytes: u64,
+    total_bytes: u64,
+    entries: HashMap<HydratedQwen4CacheKey, (Qwen4Cache, u64)>,
+    order: VecDeque<HydratedQwen4CacheKey>,
+}
+
+impl Default for HydratedQwen4CacheLru {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HydratedQwen4CacheLru {
+    /// Creates a bounded hydrated MLX cache with default limits (`4` entries, `512 MiB`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_limits(
+            DEFAULT_HYDRATED_QWEN4_CACHE_ENTRIES,
+            DEFAULT_HYDRATED_QWEN4_CACHE_BYTES,
+        )
+    }
+
+    /// Creates a bounded hydrated MLX cache with explicit entry and device byte ceilings.
+    #[must_use]
+    pub fn with_limits(max_entries: usize, max_bytes: u64) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            total_bytes: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Returns the number of currently cached hydrated templates.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no hydrated templates are cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns total device bytes accounted across all cached hydrated templates.
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Looks up `key`, promotes it to MRU on hit, and returns a CoW-isolated clone of the
+    /// materialized [`Qwen4Cache`] template.
+    pub fn get_cloned(&mut self, key: &HydratedQwen4CacheKey) -> Option<Qwen4Cache> {
+        let cloned = self
+            .entries
+            .get(key)
+            .map(|(cache, _)| clone_qwen4_cache(cache))?;
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        Some(cloned)
+    }
+
+    /// Caches a materialized, immutable [`Qwen4Cache`] template under `key`, evicting oldest
+    /// LRU entries as needed to stay within `(max_entries, max_bytes)`.
+    pub fn insert(&mut self, key: HydratedQwen4CacheKey, cache: &Qwen4Cache) {
+        let nbytes = cache
+            .kv_nbytes()
+            .saturating_add(cache.indexer_nbytes())
+            .saturating_add(cache.gdn_nbytes());
+        if self.max_entries == 0 || self.max_bytes == 0 || nbytes > self.max_bytes {
+            return;
+        }
+        if let Some((_, prev_bytes)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev_bytes);
+            self.order.retain(|k| k != &key);
+        }
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(nbytes) > self.max_bytes
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, evicted_bytes)) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+            }
+        }
+        self.entries
+            .insert(key.clone(), (clone_qwen4_cache(cache), nbytes));
+        self.order.push_back(key);
+        self.total_bytes = self.total_bytes.saturating_add(nbytes);
+    }
+
+    /// Drops every cached hydrated template (used under memory pressure reclamation), returning
+    /// the number of entries released.
+    pub fn clear(&mut self) -> usize {
+        let dropped = self.entries.len();
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+        dropped
+    }
+}
+
+fn clone_qwen4_cache(src: &Qwen4Cache) -> Qwen4Cache {
+    let layers = src
+        .layers
+        .iter()
+        .map(|slot| match slot {
+            LayerCache::Gdn(g) => LayerCache::Gdn(GdnLayerCache {
+                conv_state: g.conv_state.clone(),
+                recurrent_state: g.recurrent_state.clone(),
+                ple_conv_state: g.ple_conv_state.clone(),
+                ple_token_history: g.ple_token_history.clone(),
+            }),
+            LayerCache::Attention(a) => LayerCache::Attention(AttentionLayerCache {
+                kv_mode: a.kv_mode,
+                keys: a.keys.clone(),
+                values: a.values.clone(),
+                k_tq4: a.k_tq4.clone(),
+                v_tq4: a.v_tq4.clone(),
+                raw_index_tail: a.raw_index_tail.clone(),
+                raw_index_tail_len: a.raw_index_tail_len,
+                pooled_index_keys: a.pooled_index_keys.clone(),
+                quest_bounds: a.quest_bounds.clone(),
+                offset: a.offset,
+                mrope_position_delta: a.mrope_position_delta,
+                raw_index_len: a.raw_index_len,
+                pooled_blocks: a.pooled_blocks,
+                quest_pages: a.quest_pages,
+                qsa_quest_pages_override: a.qsa_quest_pages_override,
+                probe_quest_recall: a.probe_quest_recall,
+                last_quest_recall: a.last_quest_recall,
+            }),
+        })
+        .collect();
+    Qwen4Cache { layers }
+}
 
 /// Builds a canonical [`Qwen4TargetGeometry`] from an OXIL [`Qwen4MoeTextConfig`].
 #[must_use]
@@ -119,12 +294,9 @@ pub fn hydrate_qwen4_cache_from_mhsp(
             slot.conv_state = Some(conv_t);
         }
         if let Some(rec) = g.recurrent_state.as_deref() {
-            if rec.iter().any(|v| !v.is_finite()) {
-                return Err(ModelError::InvalidShape(format!(
-                    "MHSP GDN layer {} recurrent_state contains non-finite values",
-                    g.layer_id
-                )));
-            }
+            // Finiteness and canonical Int8Group32 invariants are already enforced in parallel
+            // by `oxil_mongrelkv::decode_recurrent_state_checked` before reaching MLX upload;
+            // skip the redundant 63 MB single-threaded host rescan here.
             let shape = TensorShape::new(vec![
                 1,
                 plan.gdn_nv as usize,
@@ -305,14 +477,76 @@ pub fn prefill_qwen4_from_mhsp(
     suffix_tokens: &[TokenId],
     max_tokens: usize,
 ) -> Result<ServingPrefillOutput, ModelError> {
+    prefill_qwen4_from_mhsp_inner(
+        backend,
+        model,
+        plan,
+        kv_mode,
+        None,
+        suffix_tokens,
+        max_tokens,
+    )
+}
+
+/// Same as [`prefill_qwen4_from_mhsp`], backed by a bounded [`HydratedQwen4CacheLru`] so repeated
+/// requests for the same verified `MHSP` page skip 63+ MB host-to-MLX uploads while preserving
+/// strict per-request CoW isolation.
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_qwen4_from_mhsp_cached(
+    backend: &MlxBackend,
+    model: &Qwen4MoeModel,
+    plan: &Qwen4MhspHydration,
+    kv_mode: KvQuantMode,
+    cache_namespace: &str,
+    hydrated_lru: &mut HydratedQwen4CacheLru,
+    suffix_tokens: &[TokenId],
+    max_tokens: usize,
+) -> Result<ServingPrefillOutput, ModelError> {
+    prefill_qwen4_from_mhsp_inner(
+        backend,
+        model,
+        plan,
+        kv_mode,
+        Some((cache_namespace, hydrated_lru)),
+        suffix_tokens,
+        max_tokens,
+    )
+}
+
+fn prefill_qwen4_from_mhsp_inner(
+    backend: &MlxBackend,
+    model: &Qwen4MoeModel,
+    plan: &Qwen4MhspHydration,
+    kv_mode: KvQuantMode,
+    lru_ctx: Option<(&str, &mut HydratedQwen4CacheLru)>,
+    suffix_tokens: &[TokenId],
+    max_tokens: usize,
+) -> Result<ServingPrefillOutput, ModelError> {
     if suffix_tokens.is_empty() {
         return Err(ModelError::InvalidShape(
             "MongrelKV suffix_tokens must not be empty".into(),
         ));
     }
     let act_is_f16 = model.act_is_f16(backend);
-    let mut cache =
-        hydrate_qwen4_cache_from_mhsp(backend, &model.config, plan, kv_mode, act_is_f16)?;
+    let mut cache = if let Some((ns, lru)) = lru_ctx {
+        let key = HydratedQwen4CacheKey {
+            isolation_salt: plan.isolation.salt.clone(),
+            cache_namespace: ns.to_owned(),
+            act_is_f16,
+            kv_mode,
+            n_pos: plan.n_pos,
+        };
+        if let Some(hit) = lru.get_cloned(&key) {
+            hit
+        } else {
+            let fresh =
+                hydrate_qwen4_cache_from_mhsp(backend, &model.config, plan, kv_mode, act_is_f16)?;
+            lru.insert(key, &fresh);
+            fresh
+        }
+    } else {
+        hydrate_qwen4_cache_from_mhsp(backend, &model.config, plan, kv_mode, act_is_f16)?
+    };
     let reserve_total = (plan.n_pos as usize)
         .saturating_add(suffix_tokens.len())
         .saturating_add(max_tokens.min(4_096));
@@ -354,6 +588,83 @@ impl Qwen4MoeModel {
     #[must_use]
     pub fn mongrelkv_geometry(&self) -> Qwen4TargetGeometry {
         qwen4_target_geometry(&self.config)
+    }
+
+    /// Startup warmup hook pre-compiling MLX/Metal operations exercised during MongrelKV `MHSP`
+    /// hydration and CoW-isolated cache reserve (`tensor_from_raw_bytes`, `tensor_from_f32`,
+    /// `slice_update_inplace`, `slice`, batched CoW detach, and sparse QSA PSOs) on tiny synthetic
+    /// shapes so Request 0 avoids cold MLX/Metal JIT latency.
+    pub fn warmup_mongrelkv_ops(
+        &self,
+        backend: &MlxBackend,
+        kv_mode: KvQuantMode,
+    ) -> Result<(), ModelError> {
+        if kv_mode != KvQuantMode::Bf16 {
+            return Ok(());
+        }
+        let act_is_f16 = self.act_is_f16(backend);
+        let raw_dtype = if act_is_f16 {
+            RawDType::F16
+        } else {
+            RawDType::Bf16
+        };
+        let n_kv = self.config.num_key_value_heads.max(1);
+        let hd = self.config.head_dim.max(1);
+        let idx_hd = self.config.indexer_head_dim.max(1);
+        let stride = self.config.indexer_compress_ratio.max(1);
+        let tiny_t = stride.min(4);
+
+        let kv_bytes = vec![
+            0_u8;
+            n_kv.saturating_mul(tiny_t)
+                .saturating_mul(hd)
+                .saturating_mul(2)
+        ];
+        let kv_shape = TensorShape::new(vec![1, n_kv, tiny_t, hd]);
+        let k_t = backend.tensor_from_raw_bytes(&kv_bytes, &kv_shape, raw_dtype)?;
+        let v_t = backend.tensor_from_raw_bytes(&kv_bytes, &kv_shape, raw_dtype)?;
+
+        let mut attn = AttentionLayerCache {
+            kv_mode: KvQuantMode::Bf16,
+            ..AttentionLayerCache::default()
+        };
+        let _ = attn.append_kv(backend, &k_t, &v_t)?;
+        let pooled_bytes = vec![0_u8; idx_hd.saturating_mul(2)];
+        let p_t = backend.tensor_from_raw_bytes(
+            &pooled_bytes,
+            &TensorShape::new(vec![1, 1, 1, idx_hd]),
+            raw_dtype,
+        )?;
+        let _ = attn.append_pooled_index_keys(backend, &p_t)?;
+
+        let gdn_tiny =
+            backend.tensor_from_f32(&[0.0_f32; 16], &TensorShape::new(vec![1, 1, 4, 4]))?;
+        let mut ev = backend.eval_batch();
+        if let Some(k) = attn.keys.as_ref() {
+            ev.push(k);
+        }
+        if let Some(v) = attn.values.as_ref() {
+            ev.push(v);
+        }
+        if let Some(p) = attn.pooled_index_keys.as_ref() {
+            ev.push(p);
+        }
+        ev.push(&gdn_tiny);
+        ev.eval()?;
+
+        // Exercise CoW-detached grow path used on hydrated cache template hits.
+        let mut cloned_k = attn.keys.clone();
+        let mut cloned_v = attn.values.clone();
+        if let (Some(ck), Some(cv)) = (cloned_k.as_mut(), cloned_v.as_mut()) {
+            let _ = backend.ensure_mutable_metal_buf_batch(&mut [ck, cv])?;
+        }
+        oxil_backend::oxil_metal::qwen4_warmup_sparse(act_is_f16);
+        drop(cloned_k);
+        drop(cloned_v);
+        drop(attn);
+        drop(gdn_tiny);
+        backend.clear_cache();
+        Ok(())
     }
 }
 

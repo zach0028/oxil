@@ -233,12 +233,14 @@ pub(crate) fn reclaim_memory(
         return finish_reclaim(rt, hard, stats);
     }
 
-    // Step 1: evict RAM-tier HYPIC chunks (retaining SSD matcher index when tiered).
+    // Step 1: evict RAM-tier HYPIC chunks (retaining SSD matcher index when tiered) and any
+    // cached hydrated MongrelKV MLX templates.
     let hypic_before = rt.store.total_bytes();
     let dropped_hypic = rt.store.evict_ram_for_pressure();
-    stats.hypic_entries_dropped += dropped_hypic;
+    let dropped_mk = rt.mongrelkv_cache.clear();
+    stats.hypic_entries_dropped += dropped_hypic + dropped_mk;
     stats.hypic_ram_freed_bytes = hypic_before.saturating_sub(rt.store.total_bytes());
-    if dropped_hypic > 0 || stats.hypic_ram_freed_bytes > 0 {
+    if dropped_hypic > 0 || dropped_mk > 0 || stats.hypic_ram_freed_bytes > 0 {
         rt.backend.clear_cache();
     }
     if is_footprint_ok(rt) {

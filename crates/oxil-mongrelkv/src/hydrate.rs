@@ -7,9 +7,13 @@ use mongrelkv::{
 
 use crate::OxilMongrelKvError;
 use crate::arch::OxilTargetArchitecture;
+use crate::cache::{
+    CachedHydratedEntry, DigestCacheKey, ImmutablePathKey, ImmutablePathSpecKey,
+    estimate_plan_bytes, materialize_verified_cached_plan, target_architecture_signature,
+};
 use crate::fast_codec::f32_to_act_bytes_checked_fast;
 use crate::hydrate_hybrid::{hydrate_chsp_page, hydrate_mhsp_page};
-use crate::hydrate_io::load_file_bundle;
+use crate::hydrate_io::{LoadedFileBundle, load_file_bundle};
 use crate::hydrate_mkkv::hydrate_mkkv_pages;
 use crate::policy::MongrelKvServerConfig;
 use crate::request::MongrelKvPageSpec;
@@ -316,16 +320,54 @@ pub fn load_and_hydrate_pages_with_dtype(
             config.max_pages_per_request
         )));
     }
+    let target_signature = target_architecture_signature(target);
+    let policy_static_digest = config.policy_static_digest();
+    let all_file_backed = specs.iter().all(|s| s.page_handle().is_none());
+
+    // Opt-in immutable path cache (`immutable_page_cache = true`, default `false`).
+    // Still enforces every per-request security constraint and live manifest validity window.
+    let immutable_key = if config.immutable_page_cache && all_file_backed {
+        let key = ImmutablePathKey {
+            tenant_id: specs[0].tenant_id().to_owned(),
+            allowed_dirs_digest: config.allowed_dirs_digest(),
+            generation: config.hydration_caches().immutable_generation(),
+            specs: specs
+                .iter()
+                .map(|s| ImmutablePathSpecKey {
+                    path: s.path().to_owned(),
+                    manifest_path: s.manifest_path().map(str::to_owned),
+                    raw_path: s.raw_path().map(str::to_owned),
+                    pos_offset: s.pos_offset(),
+                })
+                .collect(),
+            target_signature: target_signature.clone(),
+            target_dtype,
+            strict_bolt_geometry: config.strict_bolt_geometry,
+            policy_static_digest: policy_static_digest.clone(),
+        };
+        if let Some(cached) = config.hydration_caches().get_immutable_path(&key) {
+            return materialize_verified_cached_plan(
+                config,
+                specs,
+                cached,
+                request_system_prompt_sha256,
+            );
+        }
+        Some(key)
+    } else {
+        None
+    };
+
     let first = load_file_bundle(config, &specs[0])?;
     let format = PageFormat::detect(&first.blob)?;
-    match format {
+    let bundles = match format {
         PageFormat::Mkkv => {
-            let OxilTargetArchitecture::Universal(univ) = target else {
+            if !matches!(target, OxilTargetArchitecture::Universal(_)) {
                 return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
                     "MKKV pages are unsupported on '{}' target (only Universal hybrid/attention models support MKKV)",
                     target.label()
                 )));
-            };
+            }
             let mut bundles = Vec::with_capacity(specs.len());
             bundles.push(first);
             for spec in &specs[1..] {
@@ -339,50 +381,103 @@ pub fn load_and_hydrate_pages_with_dtype(
                 }
                 bundles.push(b);
             }
-            hydrate_mkkv_pages(
-                config,
-                univ,
-                specs,
-                &bundles,
-                request_system_prompt_sha256,
-                target_dtype,
-            )
+            bundles
         }
         PageFormat::Mhsp => {
-            let OxilTargetArchitecture::Qwen4Moe(q4) = target else {
+            if !matches!(target, OxilTargetArchitecture::Qwen4Moe(_)) {
                 return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
                     "MHSP Qwen4 hybrid-state pages are unsupported on '{}' target",
                     target.label()
                 )));
-            };
+            }
             validate_single_hybrid_spec(specs, "MHSP")?;
-            hydrate_mhsp_page(
-                config,
-                q4,
-                &specs[0],
-                &first,
-                request_system_prompt_sha256,
-                target_dtype,
-            )
+            vec![first]
         }
         PageFormat::Chsp => {
-            let OxilTargetArchitecture::Cascade3(c3) = target else {
+            if !matches!(target, OxilTargetArchitecture::Cascade3(_)) {
                 return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
                     "CHSP Cascade 3 Mamba-2 hybrid-state pages are unsupported on '{}' target",
                     target.label()
                 )));
-            };
+            }
             validate_single_hybrid_spec(specs, "CHSP")?;
-            hydrate_chsp_page(
-                config,
-                c3,
-                &specs[0],
-                &first,
-                request_system_prompt_sha256,
-                target_dtype,
-            )
+            vec![first]
         }
+    };
+
+    // TOCTOU-safe digest cache lookup over freshly read + hashed bytes.
+    let digest_key = DigestCacheKey {
+        format,
+        bundles: bundles.iter().map(LoadedFileBundle::digest_key).collect(),
+        target_signature,
+        target_dtype,
+        strict_bolt_geometry: config.strict_bolt_geometry,
+        pos_offsets: specs.iter().map(MongrelKvPageSpec::pos_offset).collect(),
+        policy_static_digest,
+    };
+    if let Some(cached) = config.hydration_caches().get_by_digest(&digest_key) {
+        let verified =
+            materialize_verified_cached_plan(config, specs, cached, request_system_prompt_sha256)?;
+        if let Some(imm_key) = immutable_key {
+            config
+                .hydration_caches()
+                .insert_immutable_path(imm_key, digest_key);
+        }
+        return Ok(verified);
     }
+
+    let plan = match (format, target) {
+        (PageFormat::Mkkv, OxilTargetArchitecture::Universal(univ)) => hydrate_mkkv_pages(
+            config,
+            univ,
+            specs,
+            &bundles,
+            request_system_prompt_sha256,
+            target_dtype,
+        )?,
+        (PageFormat::Mhsp, OxilTargetArchitecture::Qwen4Moe(q4)) => hydrate_mhsp_page(
+            config,
+            q4,
+            &specs[0],
+            &bundles[0],
+            request_system_prompt_sha256,
+            target_dtype,
+        )?,
+        (PageFormat::Chsp, OxilTargetArchitecture::Cascade3(c3)) => hydrate_chsp_page(
+            config,
+            c3,
+            &specs[0],
+            &bundles[0],
+            request_system_prompt_sha256,
+            target_dtype,
+        )?,
+        _ => {
+            return Err(OxilMongrelKvError::UnsupportedArchitecture(format!(
+                "{} pages are unsupported on '{}' target",
+                format.as_str(),
+                target.label()
+            )));
+        }
+    };
+
+    let entry = CachedHydratedEntry {
+        bytes: estimate_plan_bytes(&plan),
+        page_digests: bundles
+            .iter()
+            .map(|b| (b.sha256().to_owned(), b.crc32()))
+            .collect(),
+        manifests: bundles.iter().map(|b| b.manifest.clone()).collect(),
+        plan: plan.clone(),
+    };
+    config
+        .hydration_caches()
+        .insert_digest(digest_key.clone(), entry);
+    if let Some(imm_key) = immutable_key {
+        config
+            .hydration_caches()
+            .insert_immutable_path(imm_key, digest_key);
+    }
+    Ok(plan)
 }
 
 fn validate_single_hybrid_spec(

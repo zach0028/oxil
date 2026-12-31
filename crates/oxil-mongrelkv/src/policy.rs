@@ -8,10 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mongrelkv::{
     BASE_FINGERPRINT_FILENAME, BaseFingerprint, PageSecurityPolicy, constant_time_eq,
-    read_base_fingerprint_file,
+    read_base_fingerprint_file, sha256_hex,
 };
 
 use crate::OxilMongrelKvError;
+use crate::cache::{HydrationCaches, MongrelKvCacheStats};
 use crate::page_store::MongrelKvPageStore;
 use crate::request::MongrelKvPageSpec;
 
@@ -69,8 +70,14 @@ pub struct MongrelKvServerConfig {
     pub max_pages_per_request: usize,
     /// Upper bound on cumulative tokens across composed pages.
     pub max_total_tokens: usize,
+    /// Opt-in immutable snapshot path cache (`false` by default = TOCTOU-safe re-read + hash on
+    /// every disk request). Enable only when allowlisted directories contain immutable /
+    /// content-addressed pages, or call [`Self::invalidate_immutable_page_cache`] on rotation.
+    pub immutable_page_cache: bool,
     /// Bounded tenant-scoped in-memory page cache for `/v1/mongrelkv/pages`.
     page_store: Arc<MongrelKvPageStore>,
+    /// Bounded true-LRU digest cache (always TOCTOU-safe) and opt-in immutable path cache.
+    hydration_caches: Arc<HydrationCaches>,
 }
 
 impl fmt::Debug for MongrelKvServerConfig {
@@ -123,7 +130,9 @@ impl fmt::Debug for MongrelKvServerConfig {
             .field("enforce_validity_window", &self.enforce_validity_window)
             .field("max_pages_per_request", &self.max_pages_per_request)
             .field("max_total_tokens", &self.max_total_tokens)
+            .field("immutable_page_cache", &self.immutable_page_cache)
             .field("cached_pages", &self.page_store.len())
+            .field("cache_stats", &self.hydration_caches.stats())
             .finish()
     }
 }
@@ -180,7 +189,9 @@ impl MongrelKvServerConfig {
             enforce_validity_window: true,
             max_pages_per_request: DEFAULT_MAX_PAGES_PER_REQUEST,
             max_total_tokens: DEFAULT_MAX_TOTAL_TOKENS,
+            immutable_page_cache: false,
             page_store: Arc::new(MongrelKvPageStore::new()),
+            hydration_caches: Arc::new(HydrationCaches::default()),
         })
     }
 
@@ -188,6 +199,98 @@ impl MongrelKvServerConfig {
     #[must_use]
     pub fn page_store(&self) -> &MongrelKvPageStore {
         &self.page_store
+    }
+
+    /// Atomically bumps the immutable path cache generation and clears all cached path entries.
+    pub fn invalidate_immutable_page_cache(&self) {
+        self.hydration_caches.invalidate_immutable_paths();
+    }
+
+    /// Clears all entries in the TOCTOU-safe digest-keyed hydrated plan cache.
+    pub fn invalidate_digest_cache(&self) {
+        self.hydration_caches.invalidate_digest_cache();
+    }
+
+    /// Returns live hit/miss counters and occupancy for digest and immutable path caches.
+    #[must_use]
+    pub fn cache_stats(&self) -> MongrelKvCacheStats {
+        self.hydration_caches.stats()
+    }
+
+    pub(crate) fn hydration_caches(&self) -> &HydrationCaches {
+        &self.hydration_caches
+    }
+
+    pub(crate) fn allowed_dirs_digest(&self) -> String {
+        let mut buf = Vec::new();
+        for dir in &self.allowed_dirs {
+            buf.extend_from_slice(dir.to_string_lossy().as_bytes());
+            buf.push(0);
+        }
+        sha256_hex(&buf)
+    }
+
+    /// Deterministic SHA-256 over all static server-level policy knobs (including a digest of the
+    /// optional HMAC key) so cloned configs with altered policy never share stale cache entries.
+    pub(crate) fn policy_static_digest(&self) -> String {
+        let mut buf = Vec::with_capacity(256);
+        let push_opt_str = |b: &mut Vec<u8>, s: Option<&str>| match s {
+            Some(v) => {
+                b.push(1);
+                b.extend_from_slice(v.trim().to_ascii_lowercase().as_bytes());
+                b.push(0);
+            }
+            None => b.push(0),
+        };
+        push_opt_str(&mut buf, self.expected_base_fingerprint.as_deref());
+        buf.push(match self.expected_is_oscar_rv_folded {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        });
+        push_opt_str(&mut buf, self.expected_system_prompt_sha256.as_deref());
+        push_opt_str(&mut buf, self.expected_model_fingerprint.as_deref());
+        push_opt_str(&mut buf, self.expected_tokenizer_fingerprint.as_deref());
+        push_opt_str(&mut buf, self.expected_adapter_fingerprint.as_deref());
+        match self.manifest_hmac_key.as_deref() {
+            Some(k) => {
+                buf.push(1);
+                buf.extend_from_slice(sha256_hex(k).as_bytes());
+                buf.push(0);
+            }
+            None => buf.push(0),
+        }
+        for flag in [
+            self.require_manifest,
+            self.require_checksum,
+            self.require_system_prompt_sha256,
+            self.require_base_fingerprint,
+            self.strict_bolt_geometry,
+            self.require_complete_hybrid_contract,
+            self.enforce_validity_window,
+        ] {
+            buf.push(u8::from(flag));
+        }
+        match self.expected_principal_scope {
+            Some((t, p)) => {
+                buf.push(1);
+                buf.extend_from_slice(&t.to_le_bytes());
+                buf.extend_from_slice(&p.to_le_bytes());
+            }
+            None => buf.push(0),
+        }
+        for opt_u64 in [self.min_policy_generation, self.min_transaction_generation] {
+            match opt_u64 {
+                Some(v) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                None => buf.push(0),
+            }
+        }
+        buf.extend_from_slice(&(self.max_pages_per_request as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.max_total_tokens as u64).to_le_bytes());
+        sha256_hex(&buf)
     }
 
     /// Returns the canonical allowlisted directories.

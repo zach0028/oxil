@@ -374,8 +374,7 @@ impl<'a> ParsedMkkvView<'a> {
                     "MKKV generic_global n_layers ({n_layers}) must be in 1..={MKKV_GENERIC_GLOBAL_MAX_LAYERS}"
                 )));
             }
-        } else {
-            let s = scope.expect("legacy scope checked above");
+        } else if let Some(s) = scope {
             let expected_layers = s.layer_ids();
             if n_layers != expected_layers.len() {
                 return Err(OxilMongrelKvError::Validation(format!(
@@ -476,8 +475,7 @@ impl<'a> ParsedMkkvView<'a> {
                             )));
                         }
                         true
-                    } else {
-                        let s = scope.expect("legacy scope checked above");
+                    } else if let Some(s) = scope {
                         let exp_id = s.layer_ids()[idx];
                         if layer_id != exp_id {
                             return Err(OxilMongrelKvError::Validation(format!(
@@ -493,6 +491,10 @@ impl<'a> ParsedMkkvView<'a> {
                             )));
                         }
                         g
+                    } else {
+                        return Err(OxilMongrelKvError::Validation(
+                            "missing legacy scope for non-generic MKKV layer".into(),
+                        ));
                     };
                     if d[5] != 0 {
                         return Err(OxilMongrelKvError::Validation(format!(
@@ -591,8 +593,7 @@ impl<'a> ParsedMkkvView<'a> {
                         }
                         prev_lid = Some(layer_id);
                         true
-                    } else {
-                        let s = scope.expect("legacy scope checked above");
+                    } else if let Some(s) = scope {
                         let exp_id = s.layer_ids()[idx];
                         if layer_id != exp_id {
                             return Err(OxilMongrelKvError::Validation(format!(
@@ -601,6 +602,10 @@ impl<'a> ParsedMkkvView<'a> {
                             )));
                         }
                         MongrelKvScope::is_global_layer(exp_id)
+                    } else {
+                        return Err(OxilMongrelKvError::Validation(
+                            "missing legacy scope for non-generic MKKV v2 layer".into(),
+                        ));
                     };
                     let lq = KvQuantKind::from_v2_u8(d[4]).ok_or_else(|| {
                         OxilMongrelKvError::Validation(format!(
@@ -729,7 +734,11 @@ impl<'a> ParsedMkkvView<'a> {
             } else {
                 self.quant.as_str()
             };
-            if m.quantization != exp_q {
+            let quant_matches = m.quantization == exp_q
+                || (m.quantization == "none"
+                    && !self.is_mixed_v2
+                    && self.quant == KvQuantKind::Bf16);
+            if !quant_matches {
                 return Err(OxilMongrelKvError::Security(format!(
                     "manifest quantization '{}' does not match MKKV '{}'",
                     m.quantization, exp_q

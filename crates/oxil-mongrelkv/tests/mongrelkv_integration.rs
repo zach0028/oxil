@@ -3319,7 +3319,7 @@ fn gemma4_30l_60l_e2b_generic_global_scope8_and_fail_closed()
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&nkv.to_le_bytes());
         out.extend_from_slice(&ntok.to_le_bytes());
-        out.extend_from_slice(&(lids.len() as u16).to_le_bytes());
+        out.extend_from_slice(&u16::try_from(lids.len()).unwrap_or(0).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         let dlen = ntok * u32::from(nkv) * u32::from(hd) * 2;
         for &lid in lids {
@@ -3443,7 +3443,7 @@ fn gemma4_30l_60l_e2b_generic_global_scope8_and_fail_closed()
     // 4. 24L fa_5_11_17_23 page MUST fail closed on 30L and 60L Gemma 4!
     let mut layers24 = Vec::new();
     for lid in [5u16, 11, 17, 23] {
-        let data = vec![0x80u8, 0x3Fu8].repeat(2 * 2 * 512);
+        let data = [0x80u8, 0x3Fu8].repeat(2 * 2 * 512);
         layers24.push(MkkvLayer {
             layer_id: lid,
             head_dim: 512,
@@ -3523,5 +3523,210 @@ fn gemma4_30l_60l_e2b_generic_global_scope8_and_fail_closed()
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn page_store_true_lru_promotes_on_get_and_bumps_generation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let conf_dir = conformance_dir();
+    let blob = fs::read(conf_dir.join("positive/mkkv_v1_bf16.mkkv"))?;
+    let store = oxil_mongrelkv::MongrelKvPageStore::with_limits(2, 64 * 1024 * 1024);
+    assert_eq!(store.generation(), 0);
+
+    store.put_validated("t1", Some("a"), blob.as_slice(), None, false)?;
+    store.put_validated("t1", Some("b"), blob.as_slice(), None, false)?;
+    assert_eq!(store.generation(), 2);
+
+    // Touch "a" via get(): under true LRU, "a" moves to MRU so "b" is now LRU!
+    let _ = store.get("t1", "a")?;
+    // Inserting "c" must evict "b", NOT "a".
+    store.put_validated("t1", Some("c"), blob.as_slice(), None, false)?;
+    assert_eq!(store.len(), 2);
+    assert!(
+        store.get("t1", "a").is_ok(),
+        "touched MRU entry 'a' must survive"
+    );
+    assert!(
+        store.get("t1", "c").is_ok(),
+        "new entry 'c' must be present"
+    );
+    assert!(
+        store.get("t1", "b").is_err(),
+        "untouched LRU entry 'b' must be evicted"
+    );
+
+    assert!(store.delete("t1", "a")?);
+    assert_eq!(store.generation(), 4);
+    Ok(())
+}
+
+#[test]
+fn toctou_digest_cache_and_opt_in_immutable_path_cache_enforce_security()
+-> Result<(), Box<dyn std::error::Error>> {
+    let conf_dir = conformance_dir();
+    let tmp = TempDirGuard::new("wave2_cache")?;
+    let page_a = fs::read(conf_dir.join("positive/mkkv_v1_bf16.mkkv"))?;
+    let page_b = fs::read(conf_dir.join("positive/mkkv_v1_int8_g32.mkkv"))?;
+    let target = OxilTargetArchitecture::Universal(UniversalTargetGeometry::bolt_e4b_default());
+
+    let page_path = tmp.path().join("mutable.mkkv");
+    fs::write(&page_path, &page_a)?;
+
+    // 1. Default (`immutable_page_cache = false`): TOCTOU-safe digest cache reuses hydration on
+    // identical bytes, and detects in-place file overwrites immediately.
+    let mut cfg = MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+    assert!(!cfg.immutable_page_cache);
+
+    let spec_t1 = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        path: "mutable.mkkv".to_owned(),
+        tenant_id: Some("tenant-a".to_owned()),
+        ..MongrelKvPageObject::default()
+    });
+    let plan1 = load_and_hydrate_pages(&cfg, &target, std::slice::from_ref(&spec_t1), None)?;
+    assert_eq!(cfg.cache_stats().digest_misses, 1);
+    assert_eq!(cfg.cache_stats().digest_hits, 0);
+    assert_eq!(cfg.cache_stats().immutable_path_hits, 0);
+
+    // Second request with same bytes hits digest cache, and different tenant gets distinct salt.
+    let spec_t2 = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        path: "mutable.mkkv".to_owned(),
+        tenant_id: Some("tenant-b".to_owned()),
+        ..MongrelKvPageObject::default()
+    });
+    let plan2 = load_and_hydrate_pages(&cfg, &target, &[spec_t2], None)?;
+    assert_eq!(cfg.cache_stats().digest_hits, 1);
+    assert_ne!(plan1.isolation().salt, plan2.isolation().salt);
+
+    // Per-request CRC32/SHA-256 pins are still enforced on digest cache hits.
+    let bad_pin = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        path: "mutable.mkkv".to_owned(),
+        expected_crc32: Some(0xDEAD_BEEF),
+        ..MongrelKvPageObject::default()
+    });
+    assert!(load_and_hydrate_pages(&cfg, &target, &[bad_pin], None).is_err());
+
+    // Overwrite file in-place: default mode MUST re-read & miss digest cache (TOCTOU-safe).
+    fs::write(&page_path, &page_b)?;
+    let _plan_b = load_and_hydrate_pages(&cfg, &target, std::slice::from_ref(&spec_t1), None)?;
+    assert_eq!(cfg.cache_stats().digest_misses, 2);
+
+    // Overwrite with corrupt bytes: default mode MUST fail closed.
+    fs::write(&page_path, b"NOT_A_VALID_PAGE")?;
+    assert!(load_and_hydrate_pages(&cfg, &target, std::slice::from_ref(&spec_t1), None).is_err());
+
+    // 2. Opt-in `immutable_page_cache = true`: warm path hits without touching disk, still
+    // enforces per-request constraints, and `invalidate_immutable_page_cache()` clears cleanly.
+    fs::write(&page_path, &page_a)?;
+    cfg.immutable_page_cache = true;
+    let _ = load_and_hydrate_pages(&cfg, &target, std::slice::from_ref(&spec_t1), None)?;
+    let hits_before = cfg.cache_stats().immutable_path_hits;
+
+    // Remove underlying file: immutable path cache serves without disk I/O.
+    fs::remove_file(&page_path)?;
+    let _ = load_and_hydrate_pages(&cfg, &target, std::slice::from_ref(&spec_t1), None)?;
+    assert_eq!(cfg.cache_stats().immutable_path_hits, hits_before + 1);
+
+    // Wrong expected_sha256 STILL fails closed on immutable path cache hit.
+    let bad_sha = MongrelKvPageSpec::Object(MongrelKvPageObject {
+        path: "mutable.mkkv".to_owned(),
+        tenant_id: Some("tenant-a".to_owned()),
+        expected_sha256: Some("0".repeat(64)),
+        ..MongrelKvPageObject::default()
+    });
+    assert!(load_and_hydrate_pages(&cfg, &target, &[bad_sha], None).is_err());
+
+    // Explicit invalidation forces reload from disk (which now fails since file was removed).
+    cfg.invalidate_immutable_page_cache();
+    assert!(load_and_hydrate_pages(&cfg, &target, std::slice::from_ref(&spec_t1), None).is_err());
+    Ok(())
+}
+
+#[test]
+fn scope8_bf16_accepts_none_manifest_quant_alias_via_single_dirfd_bundle()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDirGuard::new("scope8_none_alias")?;
+    let mut g30_kinds = Vec::with_capacity(30);
+    for l in 0..30 {
+        if (l + 1) % 6 == 0 {
+            g30_kinds.push(LayerAttentionKind::Global);
+        } else {
+            g30_kinds.push(LayerAttentionKind::SlidingWindow { window: 1024 });
+        }
+    }
+    let g30 = UniversalTargetGeometry {
+        family: "gemma4".to_owned(),
+        num_layers: 30,
+        num_kv_heads: 2,
+        global_head_dim: 64,
+        local_head_dim: 64,
+        global_rope_dim: 64,
+        global_rope_base: 1_000_000.0,
+        rope_style: RopeStyle::Gemma4Proportional,
+        layer_kinds: g30_kinds,
+        has_k_norm_after_rope: false,
+        max_context_tokens: 4096,
+    };
+
+    // Build a valid scope_id=8 v1 BF16 page for 30L Gemma 4 global layers [5, 11, 17, 23, 29].
+    let lids = [5u16, 11, 17, 23, 29];
+    let n_tokens = 2u32;
+    let n_kv = 2u16;
+    let hd = 64u16;
+    let dlen = n_tokens * u32::from(n_kv) * u32::from(hd) * 2;
+    let mut wire = Vec::new();
+    wire.extend_from_slice(b"MKKV");
+    wire.extend_from_slice(&1u16.to_le_bytes());
+    wire.push(8u8); // generic_global
+    wire.push(0u8); // bf16
+    wire.extend_from_slice(&0u16.to_le_bytes());
+    wire.extend_from_slice(&n_kv.to_le_bytes());
+    wire.extend_from_slice(&n_tokens.to_le_bytes());
+    wire.extend_from_slice(&u16::try_from(lids.len()).unwrap_or(0).to_le_bytes());
+    wire.extend_from_slice(&0u16.to_le_bytes());
+    let plane = [0x80u8, 0x3Fu8].repeat(usize::from(n_kv) * (n_tokens as usize) * usize::from(hd));
+    for &lid in &lids {
+        wire.extend_from_slice(&lid.to_le_bytes());
+        wire.extend_from_slice(&hd.to_le_bytes());
+        wire.push(1u8);
+        wire.push(0u8);
+        wire.extend_from_slice(&dlen.to_le_bytes());
+        wire.extend_from_slice(&dlen.to_le_bytes());
+        wire.extend_from_slice(&0u32.to_le_bytes());
+        wire.extend_from_slice(&0u32.to_le_bytes());
+        wire.extend_from_slice(&plane);
+        wire.extend_from_slice(&plane);
+    }
+
+    fs::write(tmp.path().join("g30_none.mkkv"), &wire)?;
+    let golden_raw = fs::read(conformance_dir().join("security/golden_manifest.json"))?;
+    let mut manifest: MemoryPageManifest = serde_json::from_slice(&golden_raw)?;
+    manifest.quantization = "none".to_owned();
+    manifest.layer_set = vec![5, 11, 17, 23, 29];
+    manifest.content_hash.clear();
+    manifest.checksum.clear();
+    manifest.manifest_hmac_hex = None;
+    manifest.valid_from_ts = 0;
+    manifest.valid_to_ts = 0;
+    manifest.system_prompt_sha256 = None;
+    manifest.base_fingerprint = None;
+    fs::write(
+        tmp.path().join("g30_none.manifest.json"),
+        serde_json::to_vec(&manifest)?,
+    )?;
+
+    let mut cfg = MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+    cfg.require_manifest = true;
+    let plan = load_and_hydrate_pages(
+        &cfg,
+        &OxilTargetArchitecture::Universal(g30),
+        &[MongrelKvPageSpec::from_path("g30_none.mkkv")],
+        None,
+    )?;
+    let HydratedPrefixPlan::SparseMkkv(m) = plan else {
+        return Err("expected SparseMkkv".into());
+    };
+    assert_eq!(m.scope_id, 8);
+    assert_eq!(m.layers.len(), 5);
     Ok(())
 }

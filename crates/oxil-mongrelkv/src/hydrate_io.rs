@@ -1,16 +1,16 @@
-//! Confined bounded page, manifest, and `.raw` sidecar I/O helpers.
+//! Single-`dirfd` confined bounded page, manifest, and `.raw` sidecar I/O helpers.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use mongrelkv::{
     HybridEnvelope, MAX_HYBRID_PAGE_BYTES, MAX_MANIFEST_BYTES, MAX_MKKV_BLOB_BYTES,
     MemoryPageManifest, MkkvPage, PageSecurityPolicy, crc32_ieee, parse_manifest_json,
-    read_bounded_regular_file, resolve_confined_path, sha256_hex, verify_page_security,
+    read_confined_file, read_confined_page_bundle, sha256_hex, verify_page_security,
 };
 
 use crate::OxilMongrelKvError;
+use crate::cache::DigestBundleKey;
 use crate::policy::{MongrelKvServerConfig, eq_hex_ct};
 use crate::request::MongrelKvPageSpec;
 
@@ -34,8 +34,11 @@ impl std::ops::Deref for PageBlob {
 pub(crate) struct LoadedFileBundle {
     pub(crate) blob: PageBlob,
     blob_sha256: OnceLock<String>,
+    blob_crc32: OnceLock<u32>,
     pub(crate) manifest: Option<MemoryPageManifest>,
+    manifest_sha256: Option<String>,
     pub(crate) raw_sidecar: Option<Vec<u8>>,
+    raw_sha256: Option<String>,
 }
 
 impl LoadedFileBundle {
@@ -46,48 +49,116 @@ impl LoadedFileBundle {
             .get_or_init(|| sha256_hex(&self.blob))
             .as_str()
     }
+
+    /// Returns the canonical IEEE-802.3 CRC32 of `self.blob`, computing it at most once.
+    pub(crate) fn crc32(&self) -> u32 {
+        *self.blob_crc32.get_or_init(|| crc32_ieee(&self.blob))
+    }
+
+    /// Builds a cryptographic digest key covering blob + manifest + raw sidecar contents.
+    pub(crate) fn digest_key(&self) -> DigestBundleKey {
+        DigestBundleKey {
+            blob_sha256: self.sha256().to_owned(),
+            blob_crc32: self.crc32(),
+            manifest_sha256: self.manifest_sha256.clone(),
+            raw_sha256: self.raw_sha256.clone(),
+        }
+    }
 }
 
+/// Loads the page blob and sibling/explicit `.manifest.json` + `.raw` sidecars via single-`dirfd`
+/// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` confinement (`mongrelkv::read_confined_page_bundle`).
 pub(crate) fn load_file_bundle(
     config: &MongrelKvServerConfig,
     spec: &MongrelKvPageSpec,
 ) -> Result<LoadedFileBundle, OxilMongrelKvError> {
     if let Some(handle) = spec.page_handle() {
-        let (blob, sha) = config.page_store().get(spec.tenant_id(), handle)?;
-        let cell = OnceLock::new();
-        let _ = cell.set(sha);
+        let (blob, sha, crc) = config
+            .page_store()
+            .get_with_digests(spec.tenant_id(), handle)?;
+        let sha_cell = OnceLock::new();
+        let _ = sha_cell.set(sha);
+        let crc_cell = OnceLock::new();
+        let _ = crc_cell.set(crc);
         return Ok(LoadedFileBundle {
             blob: PageBlob::Shared(blob),
-            blob_sha256: cell,
+            blob_sha256: sha_cell,
+            blob_crc32: crc_cell,
             manifest: None,
+            manifest_sha256: None,
             raw_sidecar: None,
+            raw_sha256: None,
         });
     }
-    let page_path = resolve_confined_path(Path::new(spec.path()), config.allowed_dirs())?;
-    let max_blob = MAX_MKKV_BLOB_BYTES.max(MAX_HYBRID_PAGE_BYTES);
-    let blob = PageBlob::Owned(read_bounded_regular_file(&page_path, max_blob)?);
 
-    let manifest_path = resolve_optional_manifest_path(config, spec, &page_path)?;
-    let manifest = match manifest_path {
-        Some(mp) => {
-            let m_bytes = read_bounded_regular_file(&mp, MAX_MANIFEST_BYTES)?;
+    let max_blob = MAX_MKKV_BLOB_BYTES.max(MAX_HYBRID_PAGE_BYTES);
+    let page_path = Path::new(spec.path());
+
+    let (page_bytes, manifest_bytes_opt, raw_bytes_opt) =
+        match (spec.manifest_path(), spec.raw_path()) {
+            (None, None) => {
+                // Single pinned parent `dirfd` reads page + sibling `.manifest.json` + `.raw` atomically.
+                let confined =
+                    read_confined_page_bundle(page_path, config.allowed_dirs(), max_blob)?;
+                (
+                    confined.page_bytes,
+                    confined.manifest_json,
+                    confined.raw_bytes,
+                )
+            }
+            (Some(explicit_m), Some(explicit_r)) => {
+                let p = read_confined_file(page_path, config.allowed_dirs(), max_blob)?;
+                let m = read_confined_file(
+                    Path::new(explicit_m),
+                    config.allowed_dirs(),
+                    MAX_MANIFEST_BYTES,
+                )?;
+                let r = read_confined_file(Path::new(explicit_r), config.allowed_dirs(), max_blob)?;
+                (p, Some(m), Some(r))
+            }
+            (Some(explicit_m), None) => {
+                let confined =
+                    read_confined_page_bundle(page_path, config.allowed_dirs(), max_blob)?;
+                let m = read_confined_file(
+                    Path::new(explicit_m),
+                    config.allowed_dirs(),
+                    MAX_MANIFEST_BYTES,
+                )?;
+                (confined.page_bytes, Some(m), confined.raw_bytes)
+            }
+            (None, Some(explicit_r)) => {
+                let confined =
+                    read_confined_page_bundle(page_path, config.allowed_dirs(), max_blob)?;
+                let r = read_confined_file(Path::new(explicit_r), config.allowed_dirs(), max_blob)?;
+                (confined.page_bytes, confined.manifest_json, Some(r))
+            }
+        };
+
+    let (manifest, manifest_sha256) = match manifest_bytes_opt {
+        Some(m_bytes) => {
+            let m_sha = sha256_hex(&m_bytes);
             let parsed = parse_manifest_json(&m_bytes)?;
-            Some(parsed)
+            (Some(parsed), Some(m_sha))
         }
-        None => None,
+        None => (None, None),
     };
 
-    let raw_sidecar = resolve_optional_raw_sidecar(config, spec, &page_path, manifest.as_ref())?;
+    let raw_sha256 = raw_bytes_opt.as_deref().map(sha256_hex);
+
     Ok(LoadedFileBundle {
-        blob,
+        blob: PageBlob::Owned(page_bytes),
         blob_sha256: OnceLock::new(),
+        blob_crc32: OnceLock::new(),
         manifest,
-        raw_sidecar,
+        manifest_sha256,
+        raw_sidecar: raw_bytes_opt,
+        raw_sha256,
     })
 }
 
-/// Runs canonical [`verify_page_security`] while reusing `bundle.sha256()` so the raw page
-/// bytes are hashed at most once across security verification and cache-salt derivation.
+/// Runs canonical [`verify_page_security`] while reusing `bundle.sha256()` and `bundle.crc32()`
+/// so the raw page bytes are hashed and checksummed at most once across verification, caching,
+/// and cache-salt derivation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_page_security_once(
     bundle: &LoadedFileBundle,
@@ -98,7 +169,7 @@ pub(crate) fn verify_page_security_once(
     request_base_fingerprint: Option<&str>,
 ) -> Result<(), OxilMongrelKvError> {
     if let Some(exp_crc) = policy.expected_crc32.take() {
-        let actual_crc = crc32_ieee(&bundle.blob);
+        let actual_crc = bundle.crc32();
         if actual_crc != exp_crc {
             return Err(OxilMongrelKvError::Security(format!(
                 "page CRC32 mismatch: actual 0x{actual_crc:08x} != expected 0x{exp_crc:08x}"
@@ -123,53 +194,6 @@ pub(crate) fn verify_page_security_once(
         request_base_fingerprint,
     )?;
     Ok(())
-}
-
-fn resolve_optional_manifest_path(
-    config: &MongrelKvServerConfig,
-    spec: &MongrelKvPageSpec,
-    canonical_page_path: &Path,
-) -> Result<Option<PathBuf>, OxilMongrelKvError> {
-    if let Some(explicit) = spec.manifest_path() {
-        return Ok(Some(resolve_confined_path(
-            Path::new(explicit),
-            config.allowed_dirs(),
-        )?));
-    }
-    let mut candidates = Vec::with_capacity(2);
-    let mut appended = canonical_page_path.as_os_str().to_os_string();
-    appended.push(".manifest.json");
-    candidates.push(PathBuf::from(appended));
-    candidates.push(canonical_page_path.with_extension("manifest.json"));
-    for cand in candidates {
-        if fs::symlink_metadata(&cand).is_ok() {
-            return Ok(Some(resolve_confined_path(&cand, config.allowed_dirs())?));
-        }
-    }
-    Ok(None)
-}
-
-fn resolve_optional_raw_sidecar(
-    config: &MongrelKvServerConfig,
-    spec: &MongrelKvPageSpec,
-    canonical_page_path: &Path,
-    manifest: Option<&MemoryPageManifest>,
-) -> Result<Option<Vec<u8>>, OxilMongrelKvError> {
-    let max_raw = MAX_MKKV_BLOB_BYTES.max(MAX_HYBRID_PAGE_BYTES);
-    if let Some(explicit) = spec.raw_path() {
-        let p = resolve_confined_path(Path::new(explicit), config.allowed_dirs())?;
-        return Ok(Some(read_bounded_regular_file(&p, max_raw)?));
-    }
-    let needs_raw = manifest.is_some_and(|m| !m.content_hash.is_empty() || !m.checksum.is_empty());
-    if !needs_raw {
-        return Ok(None);
-    }
-    let cand = canonical_page_path.with_extension("raw");
-    if fs::symlink_metadata(&cand).is_ok() {
-        let p = resolve_confined_path(&cand, config.allowed_dirs())?;
-        return Ok(Some(read_bounded_regular_file(&p, max_raw)?));
-    }
-    Ok(None)
 }
 
 pub(crate) fn check_request_sys_expectation(
