@@ -1,6 +1,7 @@
 //! Multimodal (`image` + `video`) embedding splice and 3D `M-RoPE` chunked prefill for `Qwen4`.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TensorShape, TokenId};
 
@@ -216,7 +217,11 @@ impl Qwen4MoeModel {
         let mrope_section = self.config.rope_parameters.mrope_section;
         let rope_theta = self.config.rope_parameters.rope_theta;
 
+        let ws_bytes = backend.recommended_working_set_bytes().as_bytes();
+        let tight_ws = ws_bytes > 0 && ws_bytes < 20 * 1024 * 1024 * 1024;
         let step_cap = self.live_prefill_step_tokens(backend);
+        let prefill_start = Instant::now();
+        let mut last_log = prefill_start;
         let mut offset = 0usize;
         let mut last_chunk_hidden: Option<Tensor> = None;
         while offset < tokens.len() {
@@ -268,7 +273,17 @@ impl Qwen4MoeModel {
                 if let Some((_, ms)) = mtp_ctx.as_ref() {
                     ms.materialize(backend)?;
                 }
-                backend.clear_cache();
+                crate::qwen4::hypic_ops::clear_mlx_cache_if_ram_tight(backend, tight_ws);
+                if tokens.len() >= 8_192 && last_log.elapsed() >= Duration::from_secs(5) {
+                    let secs = prefill_start.elapsed().as_secs_f64().max(1e-6);
+                    #[allow(clippy::cast_precision_loss)]
+                    let tok_s = end as f64 / secs;
+                    eprintln!(
+                        "[oxil] Qwen4 multimodal prefill progress: {end}/{} tokens (step_cap={step_cap}, {tok_s:.1} tok/s)",
+                        tokens.len(),
+                    );
+                    last_log = Instant::now();
+                }
             }
             last_chunk_hidden = Some(h);
             offset = end;

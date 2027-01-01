@@ -26,6 +26,7 @@ mod sse;
 mod univ_batch;
 mod univ_batch_spec;
 mod univ_routes;
+mod validate;
 
 pub use inkling_routes::{
     InklingAppState, build_inkling_router, is_inkling2_dir, serve_inkling, serve_inkling_checked,

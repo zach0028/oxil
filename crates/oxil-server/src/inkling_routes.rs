@@ -333,11 +333,7 @@ async fn inkling_chat_completions(
     State(state): State<Arc<InklingAppState>>,
     CompatJson(mut req): CompatJson<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
-    if req.messages.is_empty() {
-        return Err(ApiError(EngineError::InvalidRequest(
-            "`messages` must contain at least one message".into(),
-        )));
-    }
+    crate::validate::validate_openai_request(&req, state.info.max_context_tokens)?;
     reject_inkling_capabilities(
         &state.info.model_id,
         req.speculative.as_ref(),
@@ -427,11 +423,7 @@ async fn inkling_anthropic_messages(
     State(state): State<Arc<InklingAppState>>,
     CompatJson(mut req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
-    if req.messages.is_empty() {
-        return Err(ApiError(EngineError::InvalidRequest(
-            "`messages` must contain at least one message".into(),
-        )));
-    }
+    crate::validate::validate_anthropic_request(&req, state.info.max_context_tokens)?;
     reject_inkling_capabilities(
         &state.info.model_id,
         req.speculative.as_ref(),

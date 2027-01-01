@@ -15,6 +15,7 @@ fn supervisor() -> Supervisor {
         draft_dir: None,
         engine: Engine::Oxil,
         flags: Vec::new(),
+        think: None,
         warm_tokens: 0,
     };
     Supervisor {

@@ -257,4 +257,10 @@ fn rejects_managed_ceiling_and_draft_flags() {
     assert!(FleetConfig::parse(&ceiling_flag).is_err());
     let draft_flag = FULL.replace("\"flags\": [\"--no-mtp\"]", "\"flags\": [\"--no-dflash\"]");
     assert!(FleetConfig::parse(&draft_flag).is_err());
+
+    let conflict_think = FULL.replace(
+        "\"flags\": [\"--no-mtp\"]",
+        "\"think\": false, \"flags\": [\"--default-reasoning\", \"high\"]",
+    );
+    assert!(FleetConfig::parse(&conflict_think).is_err());
 }

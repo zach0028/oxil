@@ -537,11 +537,7 @@ pub(crate) async fn m5_chat_handler(
     State(state): State<Arc<Mistral5AppState>>,
     CompatJson(req): CompatJson<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
-    if req.messages.is_empty() {
-        return Err(ApiError(oxil_engine::EngineError::InvalidRequest(
-            "`messages` must contain at least one message".into(),
-        )));
-    }
+    crate::validate::validate_openai_request(&req, state.model.config.max_position_embeddings)?;
     let messages = convert_messages(&req.messages)?;
     let (tools, constraint) = resolve_openai_constraint(
         req.tools.clone(),

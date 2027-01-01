@@ -30,11 +30,11 @@ pub(crate) async fn chat_completions_handler(
     State(state): State<Arc<AppState>>,
     CompatJson(mut req): CompatJson<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
-    if req.messages.is_empty() {
-        return Err(ApiError(EngineError::InvalidRequest(
-            "`messages` must contain at least one message".into(),
-        )));
-    }
+    let max_ctx = state
+        .engine
+        .as_ref()
+        .map_or(0, |e| e.model_info().max_context_tokens);
+    crate::validate::validate_openai_request(&req, max_ctx)?;
     let messages = convert_messages(&req.messages)?;
     let messages =
         enrich_messages_async(messages, AudioEnrichOptions::qwen4(state.allow_local_media)).await?;
@@ -191,6 +191,10 @@ pub(crate) fn convert_messages(msgs: &[OpenAiMessage]) -> Result<Vec<ChatMessage
                     } else if let Some(tx) = p.text.as_deref() {
                         text_acc.push_str(tx);
                         structured.push(ContentPart::Text(tx.to_owned()));
+                    } else {
+                        return Err(ApiError(EngineError::InvalidRequest(
+                            "unsupported or malformed content part in `messages[].content`".into(),
+                        )));
                     }
                 }
                 if has_media {

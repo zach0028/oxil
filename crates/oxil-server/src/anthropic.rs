@@ -29,11 +29,11 @@ pub(crate) async fn messages_handler(
     State(state): State<Arc<AppState>>,
     CompatJson(req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
-    if req.messages.is_empty() {
-        return Err(ApiError(EngineError::InvalidRequest(
-            "`messages` must contain at least one message".into(),
-        )));
-    }
+    let max_ctx = state
+        .engine
+        .as_ref()
+        .map_or(0, |e| e.model_info().max_context_tokens);
+    crate::validate::validate_anthropic_request(&req, max_ctx)?;
     let (all_tools, constraint) = resolve_anthropic_constraint(
         req.tools,
         req.tool_choice.as_ref(),

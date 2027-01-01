@@ -124,6 +124,8 @@ void test_simulated_mac_matrix() {
   // (~11 GiB avail RAM) keeps lossless BF16 KV; sliding-window or tight RAM stays quantized.
   assert(compute_small_dense_bf16_ok(false, 2355ULL * kMiB, 11ULL * kGiB));
   assert(compute_small_dense_bf16_ok(false, 4900ULL * kMiB, 11ULL * kGiB));
+  assert(compute_small_dense_bf16_ok(false, 4900ULL * kMiB, 7ULL * kGiB));
+  assert(compute_small_dense_bf16_ok(false, 8800ULL * kMiB, 16ULL * kGiB));
   assert(!compute_small_dense_bf16_ok(false, 4900ULL * kMiB, 6ULL * kGiB));
   assert(!compute_small_dense_bf16_ok(true, 2355ULL * kMiB, 11ULL * kGiB));
   assert(!compute_small_dense_bf16_ok(false, 10ULL * kGiB, 48ULL * kGiB));

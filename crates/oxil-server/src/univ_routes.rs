@@ -326,11 +326,7 @@ pub(crate) async fn univ_chat_completions(
         },
     )
     .map_err(ApiError)?;
-    if req.messages.is_empty() {
-        return Err(ApiError(EngineError::InvalidRequest(
-            "`messages` must contain at least one message".into(),
-        )));
-    }
+    crate::validate::validate_openai_request(&req, state.max_context_tokens)?;
     let messages = convert_messages(&req.messages)?;
     reject_unsupported_visual_media(&messages, &state.model_id, &state.architecture)?;
     let messages = enrich_messages_async(
@@ -632,6 +628,7 @@ async fn univ_anthropic_messages(
         },
     )
     .map_err(ApiError)?;
+    crate::validate::validate_anthropic_request(&req, state.max_context_tokens)?;
     let (all_tools, _constraint) = resolve_anthropic_constraint(
         std::mem::take(&mut req.tools),
         req.tool_choice.as_ref(),

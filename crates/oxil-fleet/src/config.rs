@@ -100,6 +100,9 @@ pub struct SeatConfig {
     /// Extra engine-specific flags appended verbatim to `oxil-server`.
     #[serde(default)]
     pub flags: Vec<String>,
+    /// Optional thinking toggle (`true` -> `--default-reasoning high`, `false` -> `--default-reasoning off`).
+    #[serde(default)]
+    pub think: Option<bool>,
     /// Optional warmup completion length in tokens; `0` disables warmup.
     #[serde(default)]
     pub warm_tokens: u32,
@@ -270,6 +273,11 @@ impl FleetConfig {
             if MANAGED_FLAGS.contains(&name) {
                 return Err(config_error(format!(
                     "seat {id}: flags must not override managed flag {name}"
+                )));
+            }
+            if seat.think.is_some() && name == "--default-reasoning" {
+                return Err(config_error(format!(
+                    "seat {id}: flags must not override --default-reasoning when think is set"
                 )));
             }
         }

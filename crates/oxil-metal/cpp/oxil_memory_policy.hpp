@@ -154,17 +154,18 @@ inline bool should_use_dedicated_slab_buffer(std::size_t aligned_bytes) noexcept
   return aligned_bytes >= kUnivDedicatedSlabThresholdBytes;
 }
 
-// Default lossless BF16 KV eligibility for small all-full-attention dense models (e.g. Qwen3-4B/8B).
-// Keeps lossless BF16 KV on 16 GB Macs (`4 GiB` free headroom above weights) so 4B/8B models do not
-// drop to quantized `q4_asym` KV and lose eval accuracy while using < 1 GiB KV total.
+// Default lossless BF16 KV eligibility for small/medium all-full-attention dense models (e.g. Qwen3-4B/8B).
+// Keeps lossless BF16 KV on 16 GB Macs and multi-seat `oxil-fleet` hosts (`2 GiB` free headroom
+// above weights, up to `9 GiB` weights) so 36-layer dense models do not drop to unrotated `q4_asym`
+// KV and lose long-prompt `enable_thinking=false` adherence (Issue #115) while using ~1 GiB KV total.
 inline bool compute_small_dense_bf16_ok(
     bool has_sliding,
     std::uint64_t total_shard_bytes,
     std::uint64_t ram_cap) noexcept {
   return !has_sliding &&
       (total_shard_bytes >= (256ULL << 20)) &&
-      (total_shard_bytes <= (8ULL << 30)) &&
-      (ram_cap >= total_shard_bytes + (4ULL << 30));
+      (total_shard_bytes <= (9ULL << 30)) &&
+      (ram_cap >= total_shard_bytes + (2ULL << 30));
 }
 
 // Estimates transient GPU residency buffers attached alongside weights & primary arena on Universal

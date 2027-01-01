@@ -321,11 +321,7 @@ pub(crate) async fn m5_anthropic_messages_handler(
     State(state): State<Arc<Mistral5AppState>>,
     CompatJson(req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
-    if req.messages.is_empty() {
-        return Err(ApiError(EngineError::InvalidRequest(
-            "`messages` must contain at least one message".into(),
-        )));
-    }
+    crate::validate::validate_anthropic_request(&req, state.model.config.max_position_embeddings)?;
     let (all_tools, constraint) = resolve_anthropic_constraint(
         req.tools,
         req.tool_choice.as_ref(),

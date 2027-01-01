@@ -52,6 +52,10 @@ pub fn build_server_args(seat: &SeatConfig, port: u16) -> Vec<String> {
     } else {
         args.push("--no-dflash".to_owned());
     }
+    if let Some(think) = seat.think {
+        args.push("--default-reasoning".to_owned());
+        args.push(if think { "high" } else { "off" }.to_owned());
+    }
     args.extend(seat.flags.iter().cloned());
     args
 }

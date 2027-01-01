@@ -528,8 +528,27 @@ pub struct OpenAiFunctionCallIn {
 pub enum OpenAiContent {
     /// Plain text content.
     Text(String),
-    /// Content parts array (text parts concatenated).
-    Parts(Vec<OpenAiContentPart>),
+    /// Content parts array (each entry must be a JSON object, never a nested array/primitive).
+    Parts(#[serde(deserialize_with = "deserialize_object_parts")] Vec<OpenAiContentPart>),
+}
+
+fn deserialize_object_parts<'de, D>(deserializer: D) -> Result<Vec<OpenAiContentPart>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let items = Vec::<Value>::deserialize(deserializer)?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !item.is_object() {
+            return Err(serde::de::Error::custom(
+                "each entry in `messages[].content` array must be a JSON object",
+            ));
+        }
+        let part: OpenAiContentPart =
+            serde_json::from_value(item).map_err(serde::de::Error::custom)?;
+        out.push(part);
+    }
+    Ok(out)
 }
 
 /// Single entry inside an `OpenAI` content-parts array (`text`, `image_url`, `video_url`, `input_audio`, `audio_url`, `image`, `video`, `audio`).
