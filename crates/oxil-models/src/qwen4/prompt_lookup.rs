@@ -290,6 +290,82 @@ impl SuffixLookup {
         Some(out)
     }
 
+    /// Current longest repeated suffix match length ending at the latest token (`0` if `< 3`).
+    #[must_use]
+    pub(crate) const fn match_len(&self) -> usize {
+        self.match_len
+    }
+
+    /// Read-only peek of any suffix continuation (`match_len >= 3`, up to `max_len` tokens) as
+    /// raw `u32` token IDs, without mutating cooldown or attempt counters.
+    #[must_use]
+    pub(crate) fn peek_u32(&self, max_len: usize) -> Option<(usize, Vec<u32>)> {
+        if max_len == 0 || self.match_len < MIN_MATCH {
+            return None;
+        }
+        let begin = self.match_end + 1;
+        if begin >= self.tokens.len() {
+            return None;
+        }
+        let take = (self.tokens.len() - begin).min(max_len);
+        Some((self.match_len, self.tokens[begin..begin + take].to_vec()))
+    }
+
+    /// Read-only automaton walk over a speculative `prefix` (e.g. MTP drafts) starting from the
+    /// current suffix state without mutating the automaton. Returns `(matched_len, continuation)`
+    /// when the extended suffix matches a prior occurrence with `>= MIN_MATCH` tokens.
+    #[must_use]
+    pub(crate) fn walk_continuation(
+        &self,
+        prefix: &[u32],
+        max_ext: usize,
+    ) -> Option<(usize, Vec<u32>)> {
+        if prefix.is_empty() || max_ext == 0 || self.tokens.is_empty() {
+            return None;
+        }
+        let mut st = self.last;
+        let mut cur_len = self.states[st as usize].len;
+        for &tok in prefix {
+            while st != NONE && self.find_edge(st, tok) == NONE {
+                st = self.states[st as usize].link;
+                cur_len = if st == NONE {
+                    0
+                } else {
+                    self.states[st as usize].len
+                };
+            }
+            if st == NONE {
+                st = 0;
+                cur_len = 0;
+            } else {
+                let ei = self.find_edge(st, tok);
+                st = self.edges[ei as usize].to;
+                cur_len = cur_len.saturating_add(1);
+            }
+        }
+        let matched = (cur_len as usize).min(MAX_MATCH);
+        if matched < MIN_MATCH {
+            return None;
+        }
+        let end = self.states[st as usize].recent_end as usize;
+        let begin = end.saturating_add(1);
+        if begin >= self.tokens.len() {
+            return None;
+        }
+        // Paranoia guard: ensure the matched suffix ending at `end` actually ends with `prefix`
+        // (up to `matched` tokens).
+        let check = prefix.len().min(matched);
+        if end + 1 < check {
+            return None;
+        }
+        let tail_start = end + 1 - check;
+        if self.tokens[tail_start..=end] != prefix[prefix.len() - check..] {
+            return None;
+        }
+        let take = (self.tokens.len() - begin).min(max_ext);
+        Some((matched, self.tokens[begin..begin + take].to_vec()))
+    }
+
     /// Read-only peek of any suffix continuation (`match_len >= 3`, up to `max_len` tokens) for
     /// merging into the unified adaptive speculative tree alongside `DFlash2`, without mutating
     /// standalone bypass cooldown or attempt counters.

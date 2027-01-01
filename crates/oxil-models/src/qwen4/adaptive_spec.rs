@@ -6,6 +6,7 @@ use std::time::Instant;
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
 
 use crate::ModelError;
+use crate::boost::evict::EvictController;
 use crate::qwen4::Qwen4MoeModel;
 use crate::qwen4::adaptive_policy::{
     ActiveDrafter, AdaptivePolicy, DeferredSync, MAX_DEFERRED_DFLASH_TOKENS,
@@ -141,6 +142,15 @@ where
 
     let direct_l16 = model.supports_direct_l16(backend, target_cache);
     let use_adaptive_tree = direct_l16 && spec_tree_enabled();
+    let mut evict = EvictController::new(
+        model.hyprex_active(),
+        model.config().num_experts,
+        model.config().num_experts_per_tok,
+    );
+    if evict.is_active() {
+        let st = model.hyprex_stats();
+        evict.seed_baseline(st.hits, st.misses);
+    }
     let mut spec_budget = VerifyBudget::new(is_stochastic);
     let mut step_costs = StepCosts::for_context(target_cache.offset());
     let mut cur_tok = first_token;
@@ -256,16 +266,21 @@ where
 
         if policy.active == ActiveDrafter::DFlash {
             let max_props = num_props.min(remaining - 1);
-            let lookup_max = if direct_l16 {
+            let evict_nodes = evict.cap_tree_nodes(16, false).max(2);
+            let evict_base = evict.cap_drafts(max_props, false).max(1);
+            let raw_lookup_max = if direct_l16 {
                 15usize.min(remaining - 1)
             } else {
                 max_props
             };
+            let lookup_max = evict
+                .cap_drafts(raw_lookup_max, lookup.match_len() >= 12)
+                .max(1.min(raw_lookup_max));
             let mut td = Instant::now();
             let lookup_props = if is_stochastic {
-                lookup.try_propose_stochastic_bounded(max_props, lookup_max)
+                lookup.try_propose_stochastic_bounded(evict_base.min(lookup_max), lookup_max)
             } else {
-                lookup.try_propose_greedy_bounded(max_props, lookup_max)
+                lookup.try_propose_greedy_bounded(evict_base.min(lookup_max), lookup_max)
             };
             let (draft_path, used_lookup, draft_tokens): (_, bool, Vec<TokenId>) =
                 if let Some(props) = lookup_props {
@@ -332,7 +347,7 @@ where
                         .dynamic_k
                         .min(num_props)
                         .max(2.min(num_props))
-                        .min(max_props);
+                        .min(evict_base);
                     let toks = path.tokens[..dyn_k].to_vec();
                     (Some(path), false, toks)
                 };
@@ -343,7 +358,7 @@ where
                 && !used_lookup
                 && let Some(path) = draft_path.as_ref()
             {
-                let sam_peek = lookup.peek_continuation(15usize.min(remaining - 1));
+                let sam_peek = lookup.peek_continuation((evict_nodes - 1).min(remaining - 1));
                 let sam_arg = sam_peek.as_ref().map(|(m, v)| (*m, v.as_slice()));
                 Some(build_adaptive_spec_tree(
                     cur_tok,
@@ -352,8 +367,8 @@ where
                     &spec_budget,
                     &step_costs,
                     temp,
-                    16,
-                    15usize.min(remaining - 1),
+                    evict_nodes,
+                    (evict_nodes - 1).min(remaining - 1),
                     prng.as_mut(),
                 ))
             } else {
@@ -414,6 +429,10 @@ where
             step_costs.observe_verify(verified.verified_len, verify_step_secs * 1e3);
             if !verified.edge_obs.is_empty() {
                 spec_budget.observe_step(&verified.edge_obs);
+            }
+            if evict.is_active() {
+                let st = model.hyprex_stats();
+                evict.observe_hyprex(st.hits, st.misses);
             }
             if used_lookup {
                 if is_stochastic {

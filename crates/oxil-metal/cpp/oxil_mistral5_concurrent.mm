@@ -589,7 +589,7 @@ M5DraftOut oxil_metal_m5_commit_spec_and_mtp_draft(
     m5_ensure_exact_scratch(*eng, t_sync, slot.mtp_kv_pos + k + d_clamped, L);
     const auto t0 = std::chrono::steady_clock::now();
 
-    std::uint32_t sync_toks[8];
+    std::uint32_t sync_toks[kM5MaxSpecLen + 4u];
     for (std::uint32_t i = 0u; i < rem; ++i) sync_toks[i] = accepted_tokens[start_i + i];
     sync_toks[rem] = first_token;
     m5_fill_cpu_embeds_conc(

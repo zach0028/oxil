@@ -50,6 +50,52 @@ struct M5MoeParamsHost {
 
 }  // namespace
 
+void m5_ensure_spec_output_buffers(
+    Mistral5EngineImpl& eng, std::uint32_t T_lm, bool need_logits_buf) {
+  id<MTLDevice> dev = OxilContext::instance().device();
+  const std::size_t argmax_blocks =
+      std::max<std::size_t>(4096u, (std::size_t(eng.vocab_size) + 1023u) / 1024u);
+  const std::size_t need_av = std::size_t(T_lm) * argmax_blocks * sizeof(float);
+  const std::size_t need_ai = std::size_t(T_lm) * argmax_blocks * sizeof(std::uint32_t);
+  if (!eng.argmax_v_buf || eng.argmax_v_buf.length < need_av ||
+      !eng.argmax_i_buf || eng.argmax_i_buf.length < need_ai) {
+    id<MTLBuffer> av_nb = [dev newBufferWithLength:need_av options:MTLResourceStorageModeShared];
+    id<MTLBuffer> ai_nb = [dev newBufferWithLength:need_ai options:MTLResourceStorageModeShared];
+    if (!av_nb || !ai_nb) {
+      throw std::runtime_error("oxil-metal m5: deep-spec argmax scratch alloc failed");
+    }
+    eng.argmax_v_buf = av_nb;
+    eng.argmax_i_buf = ai_nb;
+#if OXIL_HAS_METAL32_SDK
+    eng.engine_res_dirty = true;
+#endif
+  }
+  const std::size_t need_ao = std::size_t(T_lm) * sizeof(std::uint32_t);
+  if (!eng.argmax_out_buf || eng.argmax_out_buf.length < need_ao) {
+    id<MTLBuffer> ao_nb = [dev newBufferWithLength:need_ao options:MTLResourceStorageModeShared];
+    if (!ao_nb) {
+      throw std::runtime_error("oxil-metal m5: deep-spec argmax_out alloc failed");
+    }
+    eng.argmax_out_buf = ao_nb;
+#if OXIL_HAS_METAL32_SDK
+    eng.engine_res_dirty = true;
+#endif
+  }
+  if (need_logits_buf || T_lm > 4u) {
+    const std::size_t need_lg = std::size_t(T_lm) * eng.vocab_size * sizeof(float);
+    if (!eng.logits_buf || eng.logits_buf.length < need_lg) {
+      id<MTLBuffer> lg_nb = [dev newBufferWithLength:need_lg options:MTLResourceStorageModeShared];
+      if (!lg_nb) {
+        throw std::runtime_error("oxil-metal m5: deep-spec logits_buf alloc failed");
+      }
+      eng.logits_buf = lg_nb;
+#if OXIL_HAS_METAL32_SDK
+      eng.engine_res_dirty = true;
+#endif
+    }
+  }
+}
+
 void m5_ensure_sample_arena(Mistral5EngineImpl& eng, std::uint32_t num_rows) {
   const std::uint32_t cap_rows = std::max<std::uint32_t>(num_rows, 4u);
   const std::uint64_t need_priv = gpu_sampling_scratch_bytes(cap_rows, eng.vocab_size);
@@ -112,8 +158,8 @@ M5StepOut m5_forward_core(
     if (T == 0u || T > 2048u) {
       throw std::runtime_error("oxil-metal m5: forward token chunk must be in 1..=2048");
     }
-    if (save_spec_snapshots && T > 4u) {
-      throw std::runtime_error("oxil-metal m5: save_spec_snapshots requires T <= 4");
+    if (save_spec_snapshots && T > kM5MaxSpecLen) {
+      throw std::runtime_error("oxil-metal m5: save_spec_snapshots requires T <= 15");
     }
 
     auto& slot = eng->active_slot();
@@ -175,13 +221,17 @@ M5StepOut m5_forward_core(
     };
     const auto& psos = mistral5_psos();
     id<MTLBuffer> sc = eng->scratch_buf;
-    const bool score_all = (T <= 4u) && (save_spec_snapshots || copy_all_logits);
+    const bool score_all = (T <= kM5MaxSpecLen) && (save_spec_snapshots || copy_all_logits);
     const std::uint32_t T_lm = score_all ? T : 1u;
     const bool gpu_sample = (sample_rows != nullptr && sample_out != nullptr && !skip_lm_head);
     if (gpu_sample) m5_ensure_sample_arena(*eng, T_lm);
 
     const bool need_logits_buf =
-        gpu_sample || ((copy_last_logits || copy_all_logits) && !out_logits.empty());
+        gpu_sample || ((copy_last_logits || copy_all_logits) && !out_logits.empty()) ||
+        (score_all && T_lm > 4u);
+    if (T_lm > 4u && !skip_lm_head) {
+      m5_ensure_spec_output_buffers(*eng, T_lm, need_logits_buf);
+    }
     // Sampled MTP verify (`copy_all_logits && save_spec_snapshots`) consumes `out_logits` directly
     // on CPU and never reads `argmax_tokens` -> skip redundant 4.2 MB argmax scan + 2 barriers!
     const bool skip_argmax =
@@ -395,7 +445,7 @@ M5StepOut m5_forward_core(
         if (!skip_lm_head) {
           const std::size_t lm_x_off =
               score_all ? L.final_h : (L.final_h + std::size_t(T - 1u) * eng->dim * 2u);
-          if (!need_logits_buf) {
+          if (!need_logits_buf && T_lm <= 4u) {
             m5_encode_lm_head_argmax(
                 s, psos, sc, lm_x_off, eng->lm_head,
                 eng->argmax_v_buf, eng->argmax_i_buf, eng->argmax_out_buf, 0u,

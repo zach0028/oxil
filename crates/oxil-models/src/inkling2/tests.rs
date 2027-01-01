@@ -607,6 +607,7 @@ fn small_non_looped_gqa6_decode_runner_matches_eager() -> Result<(), crate::Mode
     let _ = ref_model.last_token_logits(&prompt, &mut ref_cache)?;
 
     // Run 4 decode steps (exercising GQA 6:1 Direct Metal, 9 attn_res blocks > 7, and conv[3] shift).
+    let mut seq_argmax = Vec::new();
     for step_tok in [5_u32, 13, 21, 31] {
         let fast_logits = fast_model.last_token_logits(&[step_tok], &mut fast_cache)?;
         let ref_logits = ref_model.last_token_logits(&[step_tok], &mut ref_cache)?;
@@ -620,7 +621,48 @@ fn small_non_looped_gqa6_decode_runner_matches_eager() -> Result<(), crate::Mode
             fast_logits.iter().all(|v| v.is_finite()) && max_diff < 0.05,
             "Small GQA6 non-looped decode parity diverged: max_diff={max_diff}"
         );
+        let best = fast_logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(i, _)| u32::try_from(i).unwrap_or(0));
+        seq_argmax.push(best);
     }
+
+    // Verify Inkling 2 SAM speculative snapshot()/restore() + partial replay matches L=1 bit-exact!
+    let mut sam_cache = fast_model.new_cache()?;
+    let _ = fast_model.last_token_logits(&prompt, &mut sam_cache)?;
+    let snap = sam_cache.snapshot();
+    // Speculate [5, 13, 21, 9] (where last token mismatches 31), rollback & replay [5, 13, 21],
+    // then advance 31 at L=1 -> must match sequential `fast_cache` logits bit-for-bit!
+    let spec_logits = fast_model.forward_ids(&[5_u32, 13, 21, 9], &mut sam_cache)?;
+    let spec_ids = fast_model.backend().argmax_tokens(&spec_logits)?;
+    assert_eq!(spec_ids.len(), 4);
+    assert_eq!(
+        u32::try_from(spec_ids[0]).unwrap_or(u32::MAX),
+        seq_argmax[0]
+    );
+    assert_eq!(
+        u32::try_from(spec_ids[1]).unwrap_or(u32::MAX),
+        seq_argmax[1]
+    );
+    assert_eq!(
+        u32::try_from(spec_ids[2]).unwrap_or(u32::MAX),
+        seq_argmax[2]
+    );
+    sam_cache.restore(&snap);
+    let replay_h = fast_model.forward_hidden_ids(&[5_u32, 13, 21], &mut sam_cache)?;
+    fast_model.backend().eval(&replay_h)?;
+    let post_replay = fast_model.last_token_logits(&[31_u32], &mut sam_cache)?;
+    let best_post = post_replay
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map_or(0, |(i, _)| u32::try_from(i).unwrap_or(0));
+    assert_eq!(
+        best_post, seq_argmax[3],
+        "Inkling SAM snapshot/restore + partial replay drifted from L=1"
+    );
     Ok(())
 }
 

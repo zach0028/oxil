@@ -1,30 +1,17 @@
 //! Speculative `MTP depth=3` and `L=1` decode loop for [`Mistral5SessionManager`].
 
-use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::ModelError;
+use crate::boost::suffix::{
+    DeepSamGovernor, M5_MAX_DEEP_SAM_DRAFTS, M5_MAX_SPEC_VERIFY_LEN, seed_m5_sam,
+};
 use crate::mistral5::hot_pool::{M5HotSlot, Mistral5SessionManager, metal_err};
 use crate::mistral5::{
     M5AdaptiveMtp, M5DecodeGrammar, M5ThinkBudgetGuard, Mistral5DecodeStats, Mistral5SampleParams,
     SplitMix64, filter_m5_grammar_token, m5_gpu_row_desc, m5_gpu_sample_enabled,
     sample_from_logits, verify_sampled_draft,
 };
-use crate::qwen4::prompt_lookup::SuffixLookup;
-
-/// Maximum trailing prompt tokens indexed into Mistral 5's online `SAM` prompt-copy drafter
-/// (`< 4 ms` build, `~10 MB` transient RAM, `0.0 ms` GPU draft cost on code edits / JSON).
-const M5_SAM_MAX_SEED_TOKENS: usize = 131_072;
-
-fn m5_sam_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("OXIL_M5_SAM").map_or(true, |v| {
-            let s = v.trim();
-            !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
-        })
-    })
-}
 
 pub(crate) enum DecodeSlotResult {
     Finished {
@@ -235,25 +222,23 @@ impl Mistral5SessionManager {
         }
 
         let mut mtp_gov = M5AdaptiveMtp::new(self.model.config.mtp_depth);
-        let mut sam = if m5_sam_enabled() {
-            let seed_start = slot.tokens.len().saturating_sub(M5_SAM_MAX_SEED_TOKENS);
-            let seed = &slot.tokens[seed_start..];
-            let mut s = SuffixLookup::with_capacity(seed.len() + max_tokens.min(4096) + 1);
-            for &tok in seed {
-                s.extend(tok);
-            }
-            s.extend(cur_tok);
-            Some(s)
-        } else {
-            None
-        };
+        let mut deep_sam = DeepSamGovernor::for_mistral5();
+        let mut evict = DeepSamGovernor::new_m5_evict(
+            self.model
+                .hyprex_stats()
+                .ok()
+                .map(|s| (s.active, s.hits, s.misses)),
+            self.model.config.moe_num_experts,
+            self.model.config.moe_top_k,
+        );
+        let mut sam = seed_m5_sam(&slot.tokens, cur_tok, max_tokens);
         let mut verify_logits = if need_logits && !gpu_sample {
             vec![0.0f32; 4 * v]
         } else {
             Vec::new()
         };
-        let mut verify_buf = Vec::with_capacity(4);
-        let mut sample_rows = Vec::with_capacity(4);
+        let mut verify_buf = Vec::with_capacity(M5_MAX_SPEC_VERIFY_LEN);
+        let mut sample_rows = Vec::with_capacity(M5_MAX_SPEC_VERIFY_LEN);
         let mut prefetched_drafts: Option<Vec<u32>> = None;
         let mut prefetched_is_sam = false;
         let mut prev_commit_ms = 0.0f64;
@@ -262,16 +247,17 @@ impl Mistral5SessionManager {
             let remaining = max_tokens - generated.len();
             let force_think_l1 =
                 allow_checkpoints && !captured_think_close_cp && cur_tok == think_close;
-            let d = if force_think_l1 {
+            let raw_d = if force_think_l1 {
                 0
             } else {
                 mtp_gov.next_depth(remaining)
             };
+            let d = u32::try_from(evict.cap_drafts(raw_d as usize, false)).unwrap_or(raw_d);
             if prefetched_drafts.is_none()
                 && !force_think_l1
                 && remaining > 1
-                && let Some(ref mut s) = sam
-                && let Some(sam_drafts) = s.try_propose_short(3.min(remaining - 1))
+                && let Some(sam_drafts) =
+                    deep_sam.propose_m5_sam(&mut sam, remaining - 1, need_logits, &evict)
             {
                 prefetched_drafts = Some(sam_drafts);
                 prefetched_is_sam = true;
@@ -328,6 +314,11 @@ impl Mistral5SessionManager {
                 if !force_think_l1 {
                     mtp_gov.observe(0, 0, 0, l1_ms);
                 }
+                if evict.is_active()
+                    && let Ok(st) = self.model.hyprex_stats()
+                {
+                    evict.observe_hyprex(st.hits, st.misses);
+                }
                 prev_commit_ms = 0.0;
 
                 let guarded = think_guard.filter_and_observe(raw_tok, generated.len());
@@ -366,9 +357,9 @@ impl Mistral5SessionManager {
 
             let mut draft_ms_step = 0.0f64;
             let used_sam = prefetched_drafts.is_some() && prefetched_is_sam;
-            let drafts = if let Some(mut pf) = prefetched_drafts.take() {
+            let mut drafts = if let Some(mut pf) = prefetched_drafts.take() {
                 let cap = if used_sam {
-                    3.min(remaining.saturating_sub(1))
+                    M5_MAX_DEEP_SAM_DRAFTS.min(remaining.saturating_sub(1))
                 } else {
                     d as usize
                 };
@@ -385,12 +376,24 @@ impl Mistral5SessionManager {
             } else {
                 Vec::new()
             };
+            let used_hybrid = !used_sam
+                && !force_think_l1
+                && deep_sam.extend_m5_mtp(
+                    sam.as_ref(),
+                    &mut drafts,
+                    remaining.saturating_sub(1),
+                    need_logits,
+                    &evict,
+                ) > 0;
             stats.draft_proposed += drafts.len();
 
             verify_buf.clear();
             verify_buf.push(cur_tok);
             verify_buf.extend_from_slice(&drafts);
             let l_len = verify_buf.len();
+            if step_need_logits && !step_gpu_sample && verify_logits.len() < l_len * v {
+                verify_logits.resize(l_len * v, 0.0);
+            }
 
             let t_vf = Instant::now();
             let (gpu_eval, cpu_argmax) = if step_gpu_sample {
@@ -577,9 +580,9 @@ impl Mistral5SessionManager {
             } else {
                 accepted_in_verify.saturating_sub(1)
             };
-            if used_sam {
+            if used_sam || used_hybrid {
                 if let Some(ref mut s) = sam {
-                    s.observe_outcome_short(accepted_drafts, drafts.len(), need_logits);
+                    deep_sam.observe(s, accepted_drafts, drafts.len(), need_logits);
                 }
             } else {
                 let used_d = u32::try_from(drafts.len()).unwrap_or(0);
@@ -589,6 +592,11 @@ impl Mistral5SessionManager {
                     accepted_drafts,
                     draft_ms_step + vf_ms + prev_commit_ms,
                 );
+            }
+            if evict.is_active()
+                && let Ok(st) = self.model.hyprex_stats()
+            {
+                evict.observe_hyprex(st.hits, st.misses);
             }
 
             let committed_slice = &verify_buf[..accepted_in_verify];
@@ -658,8 +666,7 @@ impl Mistral5SessionManager {
             } else {
                 let rem_after = max_tokens - generated.len();
                 if rem_after > 1 {
-                    sam.as_mut()
-                        .and_then(|s| s.try_propose_short(3.min(rem_after - 1)))
+                    deep_sam.propose_m5_sam(&mut sam, rem_after - 1, need_logits, &evict)
                 } else {
                     None
                 }
@@ -668,7 +675,8 @@ impl Mistral5SessionManager {
             {
                 0
             } else {
-                mtp_gov.next_depth(max_tokens - generated.len())
+                let raw_nd = mtp_gov.next_depth(max_tokens - generated.len());
+                u32::try_from(evict.cap_drafts(raw_nd as usize, false)).unwrap_or(raw_nd)
             };
 
             let t_cm = Instant::now();

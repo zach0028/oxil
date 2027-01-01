@@ -719,5 +719,55 @@ fn adaptive_mtp_dynamic_transitions_and_hot_session_match_l1_exact() {
         "HotSession Turn 2 drifted from no-MTP"
     );
 
+    // 4. Deep SAM `T = 15` (`14` drafts, `save_spec_snapshots = true`) GPU parity:
+    // partial accept (7 committed -> GDP replay + MTP sync) followed by full 15-token accept
+    // (`commit_spec_and_mtp_draft` with `t_sync = 16`) must match sequential `L = 1` bit-for-bit!
+    eng.reset_cache().expect("reset deep sam");
+    let deep_first = eng
+        .forward(&prompt, false, false, false, true, &mut [])
+        .expect("prefill deep sam")
+        .argmax_tokens[0];
+    assert_eq!(deep_first, toks_l1[0]);
+    // Step A: propose 14 drafts where first 3 match `toks_l1[1..=3]` and draft 4 mismatches ->
+    // commits `4` tokens (`deep_first` + 3 drafts), yields correction `toks_l1[4]`.
+    let mut d14_partial = Vec::with_capacity(15);
+    d14_partial.push(deep_first);
+    d14_partial.extend_from_slice(&toks_l1[1..=3]);
+    let wrong = (toks_l1[4] + 1) % u32::try_from(VOCAB_SIZE).expect("vocab u32");
+    d14_partial.push(wrong);
+    while d14_partial.len() < 15 {
+        d14_partial.push(0);
+    }
+    let out_p = eng
+        .forward(&d14_partial, false, false, true, false, &mut [])
+        .expect("deep T=15 partial verify");
+    assert_eq!(out_p.argmax_tokens.len(), 15);
+    assert_eq!(&out_p.argmax_tokens[..4], &toks_l1[1..=4]);
+    eng.commit_spec(&d14_partial[..4])
+        .expect("deep T=15 partial commit_spec(4)");
+    assert_eq!(eng.slot_kv_pos(0).expect("kv4"), prompt.len() as u32 + 4);
+    assert_eq!(
+        eng.slot_mtp_kv_pos(0).expect("mtp4") + 1,
+        eng.slot_kv_pos(0).expect("kv4b")
+    );
+    // Step B: propose 14 exact drafts (`toks_l1[5..19]`) from `toks_l1[4]` -> all 15
+    // positions verify exact, then `commit_spec_and_mtp_draft` syncs all 15 (`t_sync=16`) + drafts!
+    let d14_full: Vec<u32> = toks_l1[4..19].to_vec();
+    let out_f = eng
+        .forward(&d14_full, false, false, true, false, &mut [])
+        .expect("deep T=15 full verify");
+    assert_eq!(&out_f.argmax_tokens[..14], &toks_l1[5..19]);
+    let bonus = out_f.argmax_tokens[14];
+    assert_eq!(bonus, toks_l1[19]);
+    let fused_after = eng
+        .commit_spec_and_mtp_draft(&d14_full, bonus, 3)
+        .expect("deep T=15 commit_spec_and_mtp_draft");
+    assert_eq!(fused_after.draft_tokens.len(), 3);
+    assert_eq!(eng.slot_kv_pos(0).expect("kv19"), prompt.len() as u32 + 19);
+    assert_eq!(
+        eng.slot_mtp_kv_pos(0).expect("mtp19") + 1,
+        eng.slot_kv_pos(0).expect("kv19b")
+    );
+
     let _ = fs::remove_dir_all(&base);
 }

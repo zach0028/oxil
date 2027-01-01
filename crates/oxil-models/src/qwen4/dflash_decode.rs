@@ -6,6 +6,7 @@ use std::time::Instant;
 use oxil_backend::{ComputeBackend, MlxBackend, Tensor, TokenId};
 
 use crate::ModelError;
+use crate::boost::evict::EvictController;
 use crate::qwen4::Qwen4MoeModel;
 use crate::qwen4::cache::Qwen4Cache;
 use crate::qwen4::dflash::DFlash2DraftModel;
@@ -95,6 +96,15 @@ impl DFlash2DraftModel {
         let direct_l16 = model.supports_direct_l16(backend, target_cache);
         let is_stochastic = sample_cfg.is_some_and(|c| !c.is_greedy());
         let use_adaptive_tree = direct_l16 && spec_tree_enabled();
+        let mut evict = EvictController::new(
+            model.hyprex_active(),
+            model.config().num_experts,
+            model.config().num_experts_per_tok,
+        );
+        if evict.is_active() {
+            let st = model.hyprex_stats();
+            evict.seed_baseline(st.hits, st.misses);
+        }
         let mut spec_budget = VerifyBudget::new(is_stochastic);
         let mut step_costs = StepCosts::new();
         let mut cur_tok = first_token;
@@ -182,6 +192,8 @@ impl DFlash2DraftModel {
             draft_secs += draft_step_secs;
 
             let max_props = num_props.min(remaining - 1);
+            let evict_nodes = evict.cap_tree_nodes(16, false).max(2);
+            let evict_drafts = evict.cap_drafts(max_props, false).max(1);
             let adaptive_tree = use_adaptive_tree.then(|| {
                 build_adaptive_spec_tree(
                     cur_tok,
@@ -190,8 +202,8 @@ impl DFlash2DraftModel {
                     &spec_budget,
                     &step_costs,
                     temp,
-                    16,
-                    15usize.min(remaining - 1),
+                    evict_nodes,
+                    (evict_nodes - 1).min(remaining - 1),
                     prng.as_mut(),
                 )
             });
@@ -199,7 +211,7 @@ impl DFlash2DraftModel {
                 .dynamic_k
                 .min(num_props)
                 .max(2.min(num_props))
-                .min(max_props);
+                .min(evict_drafts);
             let fallback_plan;
             let tree_plan: &SpecTreePlan = if let Some(at) = adaptive_tree.as_ref() {
                 &at.plan
@@ -247,6 +259,10 @@ impl DFlash2DraftModel {
             step_costs.observe_verify(verified.verified_len, verify_step_secs * 1e3);
             if !verified.edge_obs.is_empty() {
                 spec_budget.observe_step(&verified.edge_obs);
+            }
+            if evict.is_active() {
+                let st = model.hyprex_stats();
+                evict.observe_hyprex(st.hits, st.misses);
             }
 
             // Emit to `on_token` BEFORE committing so mid-block EOS/stop rolls back any

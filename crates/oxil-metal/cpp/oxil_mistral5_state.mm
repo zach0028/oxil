@@ -55,16 +55,17 @@ std::unique_ptr<M5SessionSlot> m5_alloc_session_slot(
   const std::size_t conv_bytes =
       std::size_t(3u) * (eng.gdp_heads * 128u + eng.gdp_heads * eng.gdp_hh * 192u) * 2u;
   const std::size_t ssm_bytes = std::size_t(eng.gdp_heads) * 64u * 128u * sizeof(float);
-  const std::size_t spec_k_bytes = std::size_t(4u) * eng.gdp_heads * eng.gdp_hh * 128u * 2u;
-  const std::size_t spec_v_bytes = std::size_t(4u) * eng.gdp_heads * eng.gdp_hh * 64u * 2u;
-  const std::size_t spec_g_bytes = std::size_t(4u) * eng.gdp_heads * sizeof(float);
-  const std::size_t spec_b_bytes = std::size_t(4u) * eng.gdp_heads * eng.gdp_hh * sizeof(float);
+  const std::size_t spec_k_bytes = std::size_t(kM5MaxSpecLen) * eng.gdp_heads * eng.gdp_hh * 128u * 2u;
+  const std::size_t spec_v_bytes = std::size_t(kM5MaxSpecLen) * eng.gdp_heads * eng.gdp_hh * 64u * 2u;
+  const std::size_t spec_g_bytes = std::size_t(kM5MaxSpecLen) * eng.gdp_heads * sizeof(float);
+  const std::size_t spec_b_bytes = std::size_t(kM5MaxSpecLen) * eng.gdp_heads * eng.gdp_hh * sizeof(float);
 
   sl->gdp_states.resize(eng.num_gdp_layers);
   for (auto& gs : sl->gdp_states) {
     gs.conv_state = [dev newBufferWithLength:conv_bytes options:MTLResourceStorageModeShared];
     gs.ssm_state = [dev newBufferWithLength:ssm_bytes options:MTLResourceStorageModeShared];
-    gs.step_conv_snap = [dev newBufferWithLength:conv_bytes * 4u options:MTLResourceStorageModeShared];
+    gs.step_conv_snap =
+        [dev newBufferWithLength:conv_bytes * kM5MaxSpecLen options:MTLResourceStorageModeShared];
     gs.spec_k_buf = [dev newBufferWithLength:spec_k_bytes options:MTLResourceStorageModeShared];
     gs.spec_v_buf = [dev newBufferWithLength:spec_v_bytes options:MTLResourceStorageModeShared];
     gs.spec_g_buf = [dev newBufferWithLength:spec_g_bytes options:MTLResourceStorageModeShared];
@@ -82,11 +83,11 @@ std::unique_ptr<M5SessionSlot> m5_alloc_session_slot(
   eng.ensure_slot_kv_capacity(*sl, cap, eng.mtp.enabled);
 
   sl->last_hidden_buf =
-      [dev newBufferWithLength:std::size_t(4u) * eng.dim * 2u options:MTLResourceStorageModeShared];
+      [dev newBufferWithLength:std::size_t(kM5MaxSpecLen) * eng.dim * 2u options:MTLResourceStorageModeShared];
   sl->saved_hidden_buf =
       [dev newBufferWithLength:std::size_t(eng.dim) * 2u options:MTLResourceStorageModeShared];
   sl->mtp_work_hidden =
-      [dev newBufferWithLength:std::size_t(8u) * eng.dim * 2u options:MTLResourceStorageModeShared];
+      [dev newBufferWithLength:std::size_t(kM5MaxSpecLen + 4u) * eng.dim * 2u options:MTLResourceStorageModeShared];
   if (!sl->last_hidden_buf || !sl->saved_hidden_buf || !sl->mtp_work_hidden) {
     throw std::runtime_error("oxil-metal m5: slot hidden buffer allocation failed");
   }

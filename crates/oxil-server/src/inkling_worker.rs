@@ -12,6 +12,7 @@ use oxil_engine::{
     EngineError, FinishReason, GenerationEvent, InferenceMetrics, RequestId, SamplingParams,
     StopSequenceFilter, TokenSampler, UsageStats,
 };
+use oxil_models::boost::suffix::InklingSamController;
 use oxil_models::{
     Inkling2Model, ParsedToolCall, Qwen4Tokenizer, Utf8StreamDecoder, apply_preserve_thinking,
     encode_inkling_chat,
@@ -433,22 +434,105 @@ fn run_generation(
     } else if let Some(reason) = stream.feed(tokenizer, prev_tok) {
         finish_reason = Some(reason);
     }
+    let mut sam =
+        InklingSamController::new(&prompt_ids, prev_tok, max_tokens, req.sampling.is_greedy());
     let mut decode_start = Instant::now();
     let mut first_decode = true;
     while finish_reason.is_none() && stream.completion_tokens < max_tokens {
         if req.cancel.is_cancelled() {
             return Err(EngineError::Cancelled(req.id));
         }
+        let rem_after_cur = max_tokens
+            .saturating_sub(stream.completion_tokens)
+            .saturating_sub(1);
+        if let Some(drafts) = sam.try_propose(rem_after_cur) {
+            let t_sam = Instant::now();
+            let snap = cache.snapshot();
+            let mut verify_ids = Vec::with_capacity(1 + drafts.len());
+            verify_ids.push(prev_tok);
+            verify_ids.extend_from_slice(&drafts);
+            let logits = model
+                .forward_ids(&verify_ids, &mut cache)
+                .map_err(EngineError::Model)?;
+            let argmax = backend.argmax_tokens(&logits)?;
+            let mut accepted = 0usize;
+            let mut bonus_or_fix = u32::try_from(argmax.first().copied().unwrap_or(0)).unwrap_or(0);
+            for (i, &cand) in drafts.iter().enumerate() {
+                let pred = u32::try_from(argmax.get(i).copied().unwrap_or(0)).unwrap_or(0);
+                if pred == cand {
+                    accepted += 1;
+                    bonus_or_fix =
+                        u32::try_from(argmax.get(i + 1).copied().unwrap_or(0)).unwrap_or(0);
+                } else {
+                    bonus_or_fix = pred;
+                    break;
+                }
+            }
+            if first_decode {
+                decode_start = Instant::now();
+                first_decode = false;
+            }
+            let mut emitted_drafts = 0usize;
+            for &d in &drafts[..accepted] {
+                crate::health_diag::record_live_token(1);
+                sam.observe_token(d);
+                emitted_drafts += 1;
+                if info.eos_ids.contains(&d) {
+                    finish_reason = Some(FinishReason::Stop);
+                    break;
+                }
+                if let Some(reason) = stream.feed(tokenizer, d) {
+                    finish_reason = Some(reason);
+                    break;
+                }
+                if stream.completion_tokens >= max_tokens {
+                    break;
+                }
+            }
+            if finish_reason.is_none() && stream.completion_tokens < max_tokens {
+                crate::health_diag::record_live_token(1);
+                sam.observe_token(bonus_or_fix);
+                prev_tok = bonus_or_fix;
+                if info.eos_ids.contains(&bonus_or_fix) {
+                    finish_reason = Some(FinishReason::Stop);
+                } else if let Some(reason) = stream.feed(tokenizer, bonus_or_fix) {
+                    finish_reason = Some(reason);
+                }
+            }
+            if finish_reason.is_none()
+                && stream.completion_tokens < max_tokens
+                && emitted_drafts < drafts.len()
+            {
+                // Exact 0-ULP rollback: restore O(1) snapshot and replay only committed tokens
+                // so all 4 short-conv states + sliding-window rings match L=1 bit-for-bit.
+                cache.restore(&snap);
+                let h = model
+                    .forward_hidden_ids(&verify_ids[..=emitted_drafts], &mut cache)
+                    .map_err(EngineError::Model)?;
+                backend.eval(&h)?;
+            }
+            sam.observe_sam_step(
+                emitted_drafts,
+                drafts.len(),
+                t_sam.elapsed().as_secs_f64() * 1000.0,
+            );
+            continue;
+        }
+        let t_l1 = Instant::now();
         let logits = model
             .last_token_logits_tensor(&[prev_tok], &mut cache)
             .map_err(EngineError::Model)?;
         let tok = sampler.sample_logits(backend, &logits)?;
+        let l1_ms = t_l1.elapsed().as_secs_f64() * 1000.0;
         crate::health_diag::record_live_token(1);
         if first_decode {
             decode_start = Instant::now();
             first_decode = false;
+        } else {
+            sam.observe_l1_ms(l1_ms);
         }
         prev_tok = tok.0;
+        sam.observe_token(prev_tok);
         if info.eos_ids.contains(&prev_tok) {
             finish_reason = Some(FinishReason::Stop);
             break;

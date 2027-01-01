@@ -138,14 +138,18 @@ struct M5GpuMtp {
   bool fitq_shared_w1_isign = false;
 };
 
+// Maximum speculative verify chunk length (`1 + 14 = 15`) matching Mistral 5's decode fast-paths
+// (`sk = 16`, dedup `T = 2..15`, FITQ `t_fitq_rot <= 15`, Mode-A HYPREX `T < 16`).
+static constexpr std::uint32_t kM5MaxSpecLen = 15u;
+
 struct M5GdpLayerState {
   id<MTLBuffer> conv_state = nil;      // [3, 16896] BF16
   id<MTLBuffer> ssm_state = nil;       // [24, 64, 128] FP32
-  id<MTLBuffer> step_conv_snap = nil;  // [4, 3, 16896] BF16 (speculative verify)
-  id<MTLBuffer> spec_k_buf = nil;      // [4, 24, 3, 128] BF16 (73.7 KB, GPU commit replay)
-  id<MTLBuffer> spec_v_buf = nil;      // [4, 24, 3, 64] BF16  (36.9 KB, GPU commit replay)
-  id<MTLBuffer> spec_g_buf = nil;      // [4, 24] FP32         (384 B, GPU commit replay)
-  id<MTLBuffer> spec_beta_buf = nil;   // [4, 24, 3] FP32      (1.15 KB, GPU commit replay)
+  id<MTLBuffer> step_conv_snap = nil;  // [kM5MaxSpecLen, 3, 16896] BF16 (speculative verify)
+  id<MTLBuffer> spec_k_buf = nil;      // [kM5MaxSpecLen, 24, 3, 128] BF16 (GPU commit replay)
+  id<MTLBuffer> spec_v_buf = nil;      // [kM5MaxSpecLen, 24, 3, 64] BF16  (GPU commit replay)
+  id<MTLBuffer> spec_g_buf = nil;      // [kM5MaxSpecLen, 24] FP32         (GPU commit replay)
+  id<MTLBuffer> spec_beta_buf = nil;   // [kM5MaxSpecLen, 24, 3] FP32      (GPU commit replay)
 };
 
 struct M5DsaLayerCache {
