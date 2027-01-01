@@ -178,10 +178,8 @@ impl EvictController {
             3
         } else if eff_mr <= 0.32 {
             2
-        } else if eff_mr <= 0.45 {
-            1
         } else {
-            0
+            usize::from(eff_mr <= 0.45)
         };
         max_drafts.min(limit)
     }

@@ -123,22 +123,17 @@ mod tests {
 
     use super::*;
 
-    fn parse_oa(json: &str) -> ChatCompletionRequest {
-        match serde_json::from_str(json) {
-            Ok(req) => req,
-            Err(e) => panic!("expected valid JSON for test payload: {e}"),
-        }
+    fn parse_oa(json: &str) -> Result<ChatCompletionRequest, serde_json::Error> {
+        serde_json::from_str(json)
     }
 
-    fn parse_an(json: &str) -> AnthropicMessagesRequest {
-        match serde_json::from_str(json) {
-            Ok(req) => req,
-            Err(e) => panic!("expected valid JSON for Anthropic test payload: {e}"),
-        }
+    fn parse_an(json: &str) -> Result<AnthropicMessagesRequest, serde_json::Error> {
+        serde_json::from_str(json)
     }
 
     #[test]
-    fn rejects_all_issue_116_out_of_range_openai_params_with_400() {
+    fn rejects_all_issue_116_out_of_range_openai_params_with_400() -> Result<(), serde_json::Error>
+    {
         let cases = [
             r#"{"messages":[{"role":"user","content":"hi"}],"temperature":-5}"#,
             r#"{"messages":[{"role":"user","content":"hi"}],"temperature":2.5}"#,
@@ -156,7 +151,7 @@ mod tests {
             r#"{"messages":[]}"#,
         ];
         for body in cases {
-            let req = parse_oa(body);
+            let req = parse_oa(body)?;
             let err = validate_openai_request(&req, 40_960);
             assert!(err.is_err(), "payload should be rejected: {body}");
             if let Err(api_err) = err {
@@ -167,10 +162,12 @@ mod tests {
                 );
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn rejects_non_finite_sampling_params_and_anthropic_invalid_params_with_400() {
+    fn rejects_non_finite_sampling_params_and_anthropic_invalid_params_with_400()
+    -> Result<(), serde_json::Error> {
         assert!(validate_sampling_params(Some(f32::NAN), None, None, None).is_err());
         assert!(validate_sampling_params(Some(f32::INFINITY), None, None, None).is_err());
         assert!(validate_sampling_params(None, Some(f32::NAN), None, None).is_err());
@@ -183,24 +180,25 @@ mod tests {
             r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":0}"#,
             r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":999999999}"#,
         ] {
-            let req = parse_an(body);
+            let req = parse_an(body)?;
             let err = validate_anthropic_request(&req, 40_960);
             assert!(err.is_err(), "Anthropic payload should be rejected: {body}");
             if let Err(api_err) = err {
                 assert_eq!(api_err.into_response().status(), StatusCode::BAD_REQUEST);
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn accepts_valid_boundary_sampling_and_omitted_max_tokens() {
+    fn accepts_valid_boundary_sampling_and_omitted_max_tokens() -> Result<(), serde_json::Error> {
         let valid_cases = [
             r#"{"messages":[{"role":"user","content":"hi"}]}"#,
             r#"{"messages":[{"role":"user","content":"hi"}],"temperature":0.0,"top_p":1.0,"min_p":0.0,"presence_penalty":1.5,"max_tokens":1}"#,
             r#"{"messages":[{"role":"user","content":"hi"}],"temperature":2.0,"top_p":0.01,"min_p":1.0,"presence_penalty":-2.0,"max_tokens":40960}"#,
         ];
         for body in valid_cases {
-            let req = parse_oa(body);
+            let req = parse_oa(body)?;
             assert!(
                 validate_openai_request(&req, 40_960).is_ok(),
                 "valid payload rejected: {body}"
@@ -209,16 +207,19 @@ mod tests {
 
         // Omitted `max_tokens` (effective default 32_768) still passes on smaller-context models
         // so downstream clamping applies cleanly without breaking default clients.
-        let omitted = parse_oa(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        let omitted = parse_oa(r#"{"messages":[{"role":"user","content":"hi"}]}"#)?;
         assert!(validate_openai_request(&omitted, 8_192).is_ok());
 
-        let an_ok =
-            parse_an(r#"{"messages":[{"role":"user","content":"hi"}],"temperature":0.7,"top_p":0.9,"max_tokens":4096}"#);
+        let an_ok = parse_an(
+            r#"{"messages":[{"role":"user","content":"hi"}],"temperature":0.7,"top_p":0.9,"max_tokens":4096}"#,
+        )?;
         assert!(validate_anthropic_request(&an_ok, 40_960).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn rejects_malformed_nested_array_or_empty_openai_content_parts() {
+    fn rejects_malformed_nested_array_or_empty_openai_content_parts()
+    -> Result<(), serde_json::Error> {
         // Direct nested array fails serde deserialization (HTTP 400 via CompatJson).
         assert!(
             serde_json::from_str::<ChatCompletionRequest>(
@@ -232,12 +233,16 @@ mod tests {
             r#"{"messages":[{"role":"user","content":[{"type":"text"}]}]}"#,
             r#"{"messages":[{"role":"user","content":[{"type":"nested","items":["a","b"]}]}]}"#,
         ] {
-            let req = parse_oa(bad_parts);
+            let req = parse_oa(bad_parts)?;
             let res = crate::openai::convert_messages(&req.messages);
-            assert!(res.is_err(), "malformed content parts must be rejected: {bad_parts}");
+            assert!(
+                res.is_err(),
+                "malformed content parts must be rejected: {bad_parts}"
+            );
             if let Err(api_err) = res {
                 assert_eq!(api_err.into_response().status(), StatusCode::BAD_REQUEST);
             }
         }
+        Ok(())
     }
 }

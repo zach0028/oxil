@@ -63,14 +63,28 @@ fn disables_draft_auto_discovery_without_a_drafter() -> Result<(), Box<dyn std::
 
 #[test]
 fn maps_seat_think_toggle_to_default_reasoning_flag() -> Result<(), Box<dyn std::error::Error>> {
-    let off_raw = SEATS.replace("\"warm_tokens\": 60", "\"think\": false, \"warm_tokens\": 60");
+    let off_raw = SEATS.replace(
+        "\"warm_tokens\": 60",
+        "\"think\": false, \"warm_tokens\": 60",
+    );
     let off_cfg = FleetConfig::parse(&off_raw)?;
     let off_args = build_server_args(off_cfg.seats.get("exec").ok_or("missing exec")?, 24002);
-    assert!(off_args.windows(2).any(|w| w == ["--default-reasoning", "off"]));
+    assert!(
+        off_args
+            .windows(2)
+            .any(|w| w == ["--default-reasoning", "off"])
+    );
 
-    let on_raw = SEATS.replace("\"warm_tokens\": 60", "\"think\": true, \"warm_tokens\": 60");
+    let on_raw = SEATS.replace(
+        "\"warm_tokens\": 60",
+        "\"think\": true, \"warm_tokens\": 60",
+    );
     let on_cfg = FleetConfig::parse(&on_raw)?;
     let on_args = build_server_args(on_cfg.seats.get("exec").ok_or("missing exec")?, 24003);
-    assert!(on_args.windows(2).any(|w| w == ["--default-reasoning", "high"]));
+    assert!(
+        on_args
+            .windows(2)
+            .any(|w| w == ["--default-reasoning", "high"])
+    );
     Ok(())
 }

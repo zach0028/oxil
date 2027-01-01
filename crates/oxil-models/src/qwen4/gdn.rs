@@ -226,7 +226,13 @@ impl GatedDeltaNetLayer {
 
         let pending = if seam_tokens > 0 && seq_usize > seam_tokens {
             let sw = to_i32(seam_tokens)?;
-            let hk = to_i32(prep.k_norm.shape().get(2).copied().unwrap_or(self.num_k_heads))?;
+            let hk = to_i32(
+                prep.k_norm
+                    .shape()
+                    .get(2)
+                    .copied()
+                    .unwrap_or(self.num_k_heads),
+            )?;
             let dk = to_i32(self.head_k_dim)?;
             let hv = to_i32(self.num_v_heads)?;
             let dv = to_i32(self.head_v_dim)?;
@@ -565,10 +571,13 @@ mod layout_tests {
     fn det_vec(n: usize, seed: u64, scale: f32) -> Vec<f32> {
         (0..n)
             .map(|i| {
-                let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(i as u64);
+                let mut x = seed
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add(i as u64);
                 x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
                 x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                ((((x ^ (x >> 31)) & 0xFFFF) as f32 / 32767.5) - 1.0) * scale
+                let low = u16::try_from((x ^ (x >> 31)) & 0xFFFF).unwrap_or(0);
+                ((f32::from(low) / 32767.5) - 1.0) * scale
             })
             .collect()
     }
@@ -664,14 +673,12 @@ mod layout_tests {
         let layer_gguf = mk_layer(&in_gguf, &conv_gguf, &a_gguf, &dt_gguf, &out_gguf, true)?;
         let layer_bug = mk_layer(&in_gguf, &conv_gguf, &a_gguf, &dt_gguf, &out_gguf, false)?;
 
-        let x_pre = backend.cast_bf16(&backend.tensor_from_f32(
-            &det_vec(5 * h, 77, 0.5),
-            &TensorShape::new(vec![1, 5, h]),
-        )?)?;
-        let x_dec = backend.cast_bf16(&backend.tensor_from_f32(
-            &det_vec(h, 88, 0.5),
-            &TensorShape::new(vec![1, 1, h]),
-        )?)?;
+        let x_pre = backend.cast_bf16(
+            &backend.tensor_from_f32(&det_vec(5 * h, 77, 0.5), &TensorShape::new(vec![1, 5, h]))?,
+        )?;
+        let x_dec = backend.cast_bf16(
+            &backend.tensor_from_f32(&det_vec(h, 88, 0.5), &TensorShape::new(vec![1, 1, h]))?,
+        )?;
 
         let (mut c_hf, mut c_gguf, mut c_bug) = (
             GdnLayerCache::default(),
@@ -686,7 +693,7 @@ mod layout_tests {
         let y_gguf_d = layer_gguf.forward(&backend, &x_dec, &mut c_gguf)?;
         let y_bug_d = layer_bug.forward(&backend, &x_dec, &mut c_bug)?;
 
-        let rel_diff = |a: &Tensor, b: &Tensor| -> Result<f32, Box<dyn std::error::Error>> {
+        let rel_diff = |a: &Tensor, b: &Tensor| -> Result<f64, Box<dyn std::error::Error>> {
             let va = a.to_vec_f32()?;
             let vb = b.to_vec_f32()?;
             let mut e2 = 0.0f64;
@@ -695,7 +702,7 @@ mod layout_tests {
                 e2 += f64::from(x - y).powi(2);
                 r2 += f64::from(x).powi(2);
             }
-            Ok((e2 / r2.max(1e-12)).sqrt() as f32)
+            Ok((e2 / r2.max(1e-12)).sqrt())
         };
 
         let pre_err = rel_diff(&y_hf_p, &y_gguf_p)?;

@@ -222,17 +222,17 @@ pub fn try_set(cfg: &mut UserConfig, raw_key: &str, value: &str) -> Result<Optio
 }
 
 /// Attempts to handle `hyprex_pinned_layers`, `hyprex_arena_slots`, or per-model `hyprex_*:<model>`
-/// in `oxil config unset`. Returns `Ok(None)` if `raw_key` is not handled here.
-pub fn try_unset(cfg: &mut UserConfig, raw_key: &str) -> Result<Option<String>, String> {
+/// in `oxil config unset`. Returns `None` if `raw_key` is not handled here.
+pub fn try_unset(cfg: &mut UserConfig, raw_key: &str) -> Option<String> {
     let (prefix, model) = split_hyprex_key(raw_key);
     match (prefix.as_str(), model) {
         ("hyprex_pinned_layers", None) => {
             cfg.hyprex_pinned_layers = None;
-            Ok(Some(prefix))
+            Some(prefix)
         }
         ("hyprex_arena_slots", None) => {
             cfg.hyprex_arena_slots = None;
-            Ok(Some(prefix))
+            Some(prefix)
         }
         ("hyprex_budget_gb" | "hyprex_pinned_layers" | "hyprex_arena_slots", Some(m)) => {
             if let Some(map_key) = find_model_key_ci(cfg, &m) {
@@ -247,17 +247,20 @@ pub fn try_unset(cfg: &mut UserConfig, raw_key: &str) -> Result<Option<String>, 
                         cfg.hyprex_models.remove(&map_key);
                     }
                 }
-                Ok(Some(format!("{prefix}:{map_key}")))
+                Some(format!("{prefix}:{map_key}"))
             } else {
-                Ok(Some(format!("{prefix}:{m}")))
+                Some(format!("{prefix}:{m}"))
             }
         }
-        _ => Ok(None),
+        _ => None,
     }
 }
 
 /// Formats global HYPREX split rows plus any saved per-model HYPREX rows for `oxil config show`.
-pub fn format_show_rows(active: &ServerConfig, saved: &UserConfig) -> Vec<(String, String, String)> {
+pub fn format_show_rows(
+    active: &ServerConfig,
+    saved: &UserConfig,
+) -> Vec<(String, String, String)> {
     let mut rows = Vec::new();
     let pin_val = active
         .hyprex_pinned_layers
@@ -269,7 +272,11 @@ pub fn format_show_rows(active: &ServerConfig, saved: &UserConfig) -> Vec<(Strin
     } else {
         "default"
     };
-    rows.push(("hyprex_pinned_layers".to_owned(), pin_val, pin_src.to_owned()));
+    rows.push((
+        "hyprex_pinned_layers".to_owned(),
+        pin_val,
+        pin_src.to_owned(),
+    ));
 
     let slots_val = active
         .hyprex_arena_slots
@@ -281,7 +288,11 @@ pub fn format_show_rows(active: &ServerConfig, saved: &UserConfig) -> Vec<(Strin
     } else {
         "default"
     };
-    rows.push(("hyprex_arena_slots".to_owned(), slots_val, slots_src.to_owned()));
+    rows.push((
+        "hyprex_arena_slots".to_owned(),
+        slots_val,
+        slots_src.to_owned(),
+    ));
 
     for (model, mcfg) in &saved.hyprex_models {
         let mut parts = Vec::new();
@@ -376,16 +387,33 @@ mod tests {
         assert!(cmd_set("hyprex_arena_slots:qwen4-35b-a3b-oq6e-mtp", "6300").is_ok());
         assert!(cmd_set("hyprex_budget_gb:Qwen4-35B-A3B-oQ6e-mtp", "15.5").is_ok());
 
-        let qwen_cfg = ServerConfig::from_env(None, None, Some(qwen_dir.clone()), None, false, false);
+        let qwen_cfg =
+            ServerConfig::from_env(None, None, Some(qwen_dir.clone()), None, false, false);
         let qwen_args = build_server_args(&qwen_cfg, &[]).unwrap_or_default();
-        assert!(qwen_args.windows(2).any(|w| w == ["--hyprex-pinned-layers", "2"]));
-        assert!(qwen_args.windows(2).any(|w| w == ["--hyprex-arena-slots", "6300"]));
-        assert!(qwen_args.windows(2).any(|w| w == ["--hyprex-budget-gb", "15.5"]));
+        assert!(
+            qwen_args
+                .windows(2)
+                .any(|w| w == ["--hyprex-pinned-layers", "2"])
+        );
+        assert!(
+            qwen_args
+                .windows(2)
+                .any(|w| w == ["--hyprex-arena-slots", "6300"])
+        );
+        assert!(
+            qwen_args
+                .windows(2)
+                .any(|w| w == ["--hyprex-budget-gb", "15.5"])
+        );
 
         // Other model falls back to global (pinned=1, no slots/budget)
         let other_cfg = ServerConfig::from_env(None, None, Some(other_dir), None, false, false);
         let other_args = build_server_args(&other_cfg, &[]).unwrap_or_default();
-        assert!(other_args.windows(2).any(|w| w == ["--hyprex-pinned-layers", "1"]));
+        assert!(
+            other_args
+                .windows(2)
+                .any(|w| w == ["--hyprex-pinned-layers", "1"])
+        );
         assert!(!other_args.iter().any(|a| a == "--hyprex-arena-slots"));
         assert!(!other_args.iter().any(|a| a == "--hyprex-budget-gb"));
 
@@ -393,9 +421,14 @@ mod tests {
         unsafe {
             std::env::set_var("OXIL_HYPREX_PINNED_LAYERS", "0");
         }
-        let env_cfg = ServerConfig::from_env(None, None, Some(qwen_dir.clone()), None, false, false);
+        let env_cfg =
+            ServerConfig::from_env(None, None, Some(qwen_dir.clone()), None, false, false);
         let env_args = build_server_args(&env_cfg, &[]).unwrap_or_default();
-        assert!(env_args.windows(2).any(|w| w == ["--hyprex-pinned-layers", "0"]));
+        assert!(
+            env_args
+                .windows(2)
+                .any(|w| w == ["--hyprex-pinned-layers", "0"])
+        );
         unsafe {
             std::env::remove_var("OXIL_HYPREX_PINNED_LAYERS");
         }

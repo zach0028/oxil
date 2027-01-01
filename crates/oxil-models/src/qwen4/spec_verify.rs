@@ -70,71 +70,71 @@ impl GatedDeltaNetLayer {
         );
         let prev_state = cache.recurrent_state.clone();
 
-        let (prev_conv, fused_qkv, q_norm, k_norm, values, decay, beta, out_gate_opt) =
-            if self.conv_kernel_size == 4
-                && self.head_k_dim == self.head_v_dim
-                && matches!(self.head_k_dim, 32 | 64 | 96 | 128)
-                && let Some(prev_conv) = cache.conv_state.clone()
-            {
-                let fused = self.in_proj_all.forward(backend, input)?;
-                let prep = if has_fork {
-                    backend.gdn_decode_prep_tree(
-                        &prev_conv,
-                        &fused,
-                        &self.conv1d_weight,
-                        &self.a_log,
-                        &self.dt_bias,
-                        hk,
-                        hv,
-                        d,
-                        z_dim,
-                        tl,
-                        fi,
-                    )?
-                } else {
-                    backend.gdn_decode_prep(
-                        &prev_conv,
-                        &fused,
-                        &self.conv1d_weight,
-                        &self.a_log,
-                        &self.dt_bias,
-                        hk,
-                        hv,
-                        d,
-                        z_dim,
-                    )?
-                };
-                cache.conv_state = Some(prep.conv_state);
-                let (q_norm, k_norm) =
-                    self.adapt_qk_for_v_layout(backend, prep.q_norm, prep.k_norm)?;
-                (
-                    prev_conv,
-                    fused,
-                    q_norm,
-                    k_norm,
-                    prep.values,
-                    prep.decay,
-                    prep.beta,
-                    None,
-                )
+        let (prev_conv, fused_qkv, q_norm, k_norm, values, decay, beta, out_gate_opt) = if self
+            .conv_kernel_size
+            == 4
+            && self.head_k_dim == self.head_v_dim
+            && matches!(self.head_k_dim, 32 | 64 | 96 | 128)
+            && let Some(prev_conv) = cache.conv_state.clone()
+        {
+            let fused = self.in_proj_all.forward(backend, input)?;
+            let prep = if has_fork {
+                backend.gdn_decode_prep_tree(
+                    &prev_conv,
+                    &fused,
+                    &self.conv1d_weight,
+                    &self.a_log,
+                    &self.dt_bias,
+                    hk,
+                    hv,
+                    d,
+                    z_dim,
+                    tl,
+                    fi,
+                )?
             } else {
-                let sl = to_i32(self.conv_kernel_size - 1)?;
-                let prev_conv = match cache.conv_state.as_ref() {
-                    Some(c) => c.clone(),
-                    None => backend.zeros_like_dtype(&[1, sl, conv_dim], input)?,
-                };
-                let prep = self.prepare_inputs(backend, input, cache)?;
-                (
-                    prev_conv,
-                    prep.fused_qkv,
-                    prep.q_norm,
-                    prep.k_norm,
-                    prep.values,
-                    prep.decay,
-                    prep.beta,
-                    Some(prep.out_gate),
-                )
+                backend.gdn_decode_prep(
+                    &prev_conv,
+                    &fused,
+                    &self.conv1d_weight,
+                    &self.a_log,
+                    &self.dt_bias,
+                    hk,
+                    hv,
+                    d,
+                    z_dim,
+                )?
             };
+            cache.conv_state = Some(prep.conv_state);
+            let (q_norm, k_norm) = self.adapt_qk_for_v_layout(backend, prep.q_norm, prep.k_norm)?;
+            (
+                prev_conv,
+                fused,
+                q_norm,
+                k_norm,
+                prep.values,
+                prep.decay,
+                prep.beta,
+                None,
+            )
+        } else {
+            let sl = to_i32(self.conv_kernel_size - 1)?;
+            let prev_conv = match cache.conv_state.as_ref() {
+                Some(c) => c.clone(),
+                None => backend.zeros_like_dtype(&[1, sl, conv_dim], input)?,
+            };
+            let prep = self.prepare_inputs(backend, input, cache)?;
+            (
+                prev_conv,
+                prep.fused_qkv,
+                prep.q_norm,
+                prep.k_norm,
+                prep.values,
+                prep.decay,
+                prep.beta,
+                Some(prep.out_gate),
+            )
+        };
         let (step_out, state_after_1, next_state, replay) =
             if !has_fork && l_usize == 2 && self.head_k_dim == 128 && self.head_v_dim == 128 {
                 let (out, s1, s2) = backend.gdn_verify_l2_with_s1(

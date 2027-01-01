@@ -745,7 +745,8 @@ fn adaptive_mtp_dynamic_transitions_and_hot_session_match_l1_exact() {
     assert_eq!(&out_p.argmax_tokens[..4], &toks_l1[1..=4]);
     eng.commit_spec(&d14_partial[..4])
         .expect("deep T=15 partial commit_spec(4)");
-    assert_eq!(eng.slot_kv_pos(0).expect("kv4"), prompt.len() as u32 + 4);
+    let prompt_len_u32 = u32::try_from(prompt.len()).expect("prompt len u32");
+    assert_eq!(eng.slot_kv_pos(0).expect("kv4"), prompt_len_u32 + 4);
     assert_eq!(
         eng.slot_mtp_kv_pos(0).expect("mtp4") + 1,
         eng.slot_kv_pos(0).expect("kv4b")
@@ -763,7 +764,7 @@ fn adaptive_mtp_dynamic_transitions_and_hot_session_match_l1_exact() {
         .commit_spec_and_mtp_draft(&d14_full, bonus, 3)
         .expect("deep T=15 commit_spec_and_mtp_draft");
     assert_eq!(fused_after.draft_tokens.len(), 3);
-    assert_eq!(eng.slot_kv_pos(0).expect("kv19"), prompt.len() as u32 + 19);
+    assert_eq!(eng.slot_kv_pos(0).expect("kv19"), prompt_len_u32 + 19);
     assert_eq!(
         eng.slot_mtp_kv_pos(0).expect("mtp19") + 1,
         eng.slot_kv_pos(0).expect("kv19b")

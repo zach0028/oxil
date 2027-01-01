@@ -431,10 +431,7 @@ pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
     let mut cfg = load();
     if let Some(saved_key) = hyprex_config::try_set(&mut cfg, key, value)? {
         save(&cfg)?;
-        println!(
-            "Saved {saved_key} = {value} in {}",
-            config_path().display()
-        );
+        println!("Saved {saved_key} = {value} in {}", config_path().display());
         return Ok(());
     }
     let k = key.trim().to_ascii_lowercase().replace('-', "_");
@@ -560,7 +557,7 @@ pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
 /// Clears a single setting override back to auto/default.
 pub fn cmd_unset(key: &str) -> Result<(), String> {
     let mut cfg = load();
-    if let Some(cleared_key) = hyprex_config::try_unset(&mut cfg, key)? {
+    if let Some(cleared_key) = hyprex_config::try_unset(&mut cfg, key) {
         save(&cfg)?;
         println!("Cleared override '{cleared_key}' (back to auto/default).");
         return Ok(());

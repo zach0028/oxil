@@ -675,8 +675,9 @@ impl Mistral5SessionManager {
             {
                 0
             } else {
-                let raw_nd = mtp_gov.next_depth(max_tokens - generated.len());
-                u32::try_from(evict.cap_drafts(raw_nd as usize, false)).unwrap_or(raw_nd)
+                let planned_next_d = mtp_gov.next_depth(max_tokens - generated.len());
+                u32::try_from(evict.cap_drafts(planned_next_d as usize, false))
+                    .unwrap_or(planned_next_d)
             };
 
             let t_cm = Instant::now();
