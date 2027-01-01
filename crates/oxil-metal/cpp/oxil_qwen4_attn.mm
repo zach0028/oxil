@@ -21,7 +21,7 @@ struct Q4GdnParams {
   std::uint32_t a_log_dtype;
   std::uint32_t write_state;
   std::uint32_t step_chunk;
-  std::uint32_t pad1;
+  std::uint32_t v_head_mod_hk;
   std::uint32_t parent_packed[4];
   std::uint32_t load_packed[4];
   std::uint32_t save_packed[4];
@@ -117,7 +117,7 @@ void encode_q4_gdn_branch(
   Q4GdnParams gp{
       L, g.num_k_heads, g.num_v_heads, g.head_dim, tree.is_tree ? 1u : 0u,
       lc.gdn_has_state ? 1u : 0u, g.use_sigmoid_gate ? 1u : 0u, plan.rms_norm_eps,
-      g.a_log_dtype, in_place_commit ? 1u : 0u, prep_chunk, 0u,
+      g.a_log_dtype, in_place_commit ? 1u : 0u, prep_chunk, g.v_head_mod_hk ? 1u : 0u,
       {tree.parent_packed[0], tree.parent_packed[1], tree.parent_packed[2], tree.parent_packed[3]},
       {tree.load_packed[0], tree.load_packed[1], tree.load_packed[2], tree.load_packed[3]},
       {tree.save_packed[0], tree.save_packed[1], tree.save_packed[2], tree.save_packed[3]}};

@@ -105,11 +105,13 @@ impl GatedDeltaNetLayer {
                     )?
                 };
                 cache.conv_state = Some(prep.conv_state);
+                let (q_norm, k_norm) =
+                    self.adapt_qk_for_v_layout(backend, prep.q_norm, prep.k_norm)?;
                 (
                     prev_conv,
                     fused,
-                    prep.q_norm,
-                    prep.k_norm,
+                    q_norm,
+                    k_norm,
                     prep.values,
                     prep.decay,
                     prep.beta,

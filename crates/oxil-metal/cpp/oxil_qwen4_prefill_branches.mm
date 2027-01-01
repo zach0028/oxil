@@ -180,7 +180,8 @@ void encode_q4_gdn_prefill(
   const BufRef seam_ref = want_seam ? BufRef{cap->s_seam_buf, cap->s_seam_off, 0} : state_in;
 
   auto run_segment = [&](std::uint32_t start_tok, std::uint32_t seg_len, bool has_st, std::uint32_t probe_t) {
-    Q4GdnPrefillParamsBr sp{seg_len, HK, HV, D, has_st ? 1u : 0u, probe_t, start_tok, M};
+    const std::uint32_t gdn_flags = (has_st ? 1u : 0u) | (g.v_head_mod_hk ? 2u : 0u);
+    Q4GdnPrefillParamsBr sp{seg_len, HK, HV, D, gdn_flags, probe_t, start_tok, M};
     if (seg_len >= 32u) {
       const std::uint32_t n_blks = (seg_len + 15u) / 16u;
       stream.set_pipeline(get_q4_gdn_prefill_pso("oxil_q4_gdn_solve_blk16", f16));

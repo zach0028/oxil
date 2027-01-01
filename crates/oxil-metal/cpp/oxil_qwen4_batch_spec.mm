@@ -28,7 +28,7 @@ inline bool same_mut_ref(std::uint64_t ba, std::uint64_t oa, std::uint64_t bb, s
 }
 
 struct Q4PleCommitParams { std::uint32_t width, state_len, keep, pad; std::uint32_t commit_idx[16]; };
-struct Q4GdnCommitParams { std::uint32_t HK, HV, D, keep, has_state, pad0, pad1, pad2; std::uint32_t commit_idx[16]; };
+struct Q4GdnCommitParams { std::uint32_t HK, HV, D, keep, has_state, v_head_mod_hk, pad1, pad2; std::uint32_t commit_idx[16]; };
 struct Q4QsaPoolParams {
   std::uint32_t tail_len, add_len, compress, prev_blocks;
   std::int32_t rope_blk_off;
@@ -641,7 +641,7 @@ Qwen4BatchCommitOut oxil_metal_qwen4_commit_batch_step(
           for (std::uint32_t b = 0u; b < B; ++b) {
             if (lanes[b].in_place_already_committed) continue;
             const auto& lc = caches_flat[static_cast<std::size_t>(b) * n_layers + li];
-            Q4GdnCommitParams gcp{g.num_k_heads, g.num_v_heads, g.head_dim, lanes[b].keep, lc.gdn_has_state ? 1u : 0u, 0u, 0u, 0u, {}};
+            Q4GdnCommitParams gcp{g.num_k_heads, g.num_v_heads, g.head_dim, lanes[b].keep, lc.gdn_has_state ? 1u : 0u, g.v_head_mod_hk ? 1u : 0u, 0u, 0u, {}};
             for (std::uint32_t i = 0u; i < lanes[b].keep; ++i) gcp.commit_idx[i] = lanes[b].commit_idx[i];
             stream.set_pipeline(get_q4_gdn_pso("oxil_q4_gdn_commit_state", f16));
             stream.set_buffer(slice_ref(gs.k, g_batch_snap.lane_row_off[b] * qk_row_b), 0);

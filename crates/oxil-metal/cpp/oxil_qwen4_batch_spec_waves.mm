@@ -35,7 +35,7 @@ struct Q4PleCommitParams {
 struct Q4GdnParams {
   std::uint32_t L, HK, HV, D, is_tree, has_state, use_sigmoid_gate;
   float eps;
-  std::uint32_t a_log_dtype, write_state, step_chunk, pad1;
+  std::uint32_t a_log_dtype, write_state, step_chunk, v_head_mod_hk;
   std::uint32_t parent_packed[4], load_packed[4], save_packed[4];
 };
 struct Q4QsaPrepParams {
@@ -202,7 +202,7 @@ void encode_q4_gdn_batch_spec(
     Q4GdnParams gp{
         tr.L, g.num_k_heads, g.num_v_heads, g.head_dim, tr.is_tree ? 1u : 0u,
         lc.gdn_has_state ? 1u : 0u, g.use_sigmoid_gate ? 1u : 0u, plan.rms_norm_eps,
-        g.a_log_dtype, in_place ? 1u : 0u, prep_chunk, 0u,
+        g.a_log_dtype, in_place ? 1u : 0u, prep_chunk, g.v_head_mod_hk ? 1u : 0u,
         {tr.parent_packed[0], tr.parent_packed[1], tr.parent_packed[2], tr.parent_packed[3]},
         {tr.load_packed[0], tr.load_packed[1], tr.load_packed[2], tr.load_packed[3]},
         {tr.save_packed[0], tr.save_packed[1], tr.save_packed[2], tr.save_packed[3]}};
@@ -238,7 +238,7 @@ void encode_q4_gdn_batch_spec(
     Q4GdnParams gp{
         tr.L, g.num_k_heads, g.num_v_heads, g.head_dim, tr.is_tree ? 1u : 0u,
         lc.gdn_has_state ? 1u : 0u, g.use_sigmoid_gate ? 1u : 0u, plan.rms_norm_eps,
-        g.a_log_dtype, in_place ? 1u : 0u, 0u, 0u,
+        g.a_log_dtype, in_place ? 1u : 0u, 0u, g.v_head_mod_hk ? 1u : 0u,
         {tr.parent_packed[0], tr.parent_packed[1], tr.parent_packed[2], tr.parent_packed[3]},
         {tr.load_packed[0], tr.load_packed[1], tr.load_packed[2], tr.load_packed[3]},
         {tr.save_packed[0], tr.save_packed[1], tr.save_packed[2], tr.save_packed[3]}};

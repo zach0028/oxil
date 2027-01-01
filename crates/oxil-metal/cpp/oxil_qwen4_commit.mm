@@ -24,7 +24,7 @@ struct Q4GdnCommitParams {
   std::uint32_t D;
   std::uint32_t keep;
   std::uint32_t has_state;
-  std::uint32_t pad0;
+  std::uint32_t v_head_mod_hk;
   std::uint32_t pad1;
   std::uint32_t pad2;
   std::uint32_t commit_idx[16];
@@ -505,7 +505,8 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
         const auto& g = ly.gdn;
         const auto& gs = rt.snap.gdn[li];
         Q4GdnCommitParams gcp{
-            g.num_k_heads, g.num_v_heads, g.head_dim, keep, lc.gdn_has_state ? 1u : 0u, 0u, 0u, 0u, {}};
+            g.num_k_heads, g.num_v_heads, g.head_dim, keep, lc.gdn_has_state ? 1u : 0u,
+            g.v_head_mod_hk ? 1u : 0u, 0u, 0u, {}};
         for (std::uint32_t i = 0; i < keep; ++i) gcp.commit_idx[i] = commit_indices[i];
 
         stream.set_pipeline(get_q4_gdn_pso("oxil_q4_gdn_commit_state", f16));

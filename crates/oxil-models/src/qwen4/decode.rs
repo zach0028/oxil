@@ -169,7 +169,7 @@ pub(super) fn rollback_gdn_to_keep(
             cache.recurrent_state = Some(next_s);
         } else {
             let (hk, hv, d) = (
-                to_i32_dec(gdn.num_k_heads)?,
+                to_i32_dec(r.k_norm.shape().get(2).copied().unwrap_or(gdn.num_k_heads))?,
                 to_i32_dec(gdn.num_v_heads)?,
                 to_i32_dec(gdn.head_k_dim)?,
             );
@@ -234,7 +234,7 @@ pub(super) fn rollback_gdn_to_tree_indices(
 
     if let Some(r) = snap.replay.as_ref() {
         let (hk, hv, d) = (
-            to_i32_dec(gdn.num_k_heads)?,
+            to_i32_dec(r.k_norm.shape().get(2).copied().unwrap_or(gdn.num_k_heads))?,
             to_i32_dec(gdn.num_v_heads)?,
             to_i32_dec(gdn.head_k_dim)?,
         );

@@ -22,7 +22,7 @@ struct Q4GdnParams {
   uint a_log_dtype; // 0 = BF16, 1 = F16, 2 = F32
   uint write_state; // 1 = commit in-place (linear only), 0 = skip dead writes!
   uint step_chunk;  // 0 = full [0..L), >0 = parallel tgp.z step chunk size (write_state == 0 only)
-  uint pad1;
+  uint v_head_mod_hk; // 1 = GGUF [v_per_k, HK] V-head order (kh = hv % HK), 0 = HF [HK, v_per_k]
   uint parent_packed[4];
   uint load_packed[4];
   uint save_packed[4];
@@ -293,7 +293,7 @@ inline void gdn_verify_4row_impl(
   const uint tid = sg * 32u + lane;
   const uint steps = p.L;
   const uint dv_base = tile * 16u + sg * 4u;
-  const uint kh = hv / (p.HV / p.HK);
+  const uint kh = (p.v_head_mod_hk != 0u) ? (hv % p.HK) : (hv / (p.HV / p.HK));
 
   if (sg == 0u) {
     for (uint t = 0u; t < steps; ++t) {
@@ -444,7 +444,7 @@ inline void gdn_verify_saved_impl(
   constexpr uint ROWS_SG = 4u, D_FIX = 128u, DK4 = 32u;
   const uint tile = tgp.x, hv = tgp.y, tid = sg * 32u + lane, steps = p.L;
   const uint dv_base = tile * 16u + sg * ROWS_SG;
-  const uint kh = hv / (p.HV / p.HK);
+  const uint kh = (p.v_head_mod_hk != 0u) ? (hv % p.HK) : (hv / (p.HV / p.HK));
   if (sg == 0u) {
     for (uint t = 0u; t < steps; ++t) {
       const size_t qk = (size_t(t) * size_t(p.HK) + size_t(kh)) * D_FIX + size_t(lane) * 4u;
@@ -605,7 +605,7 @@ struct Q4GdnCommitParams {
   uint D;
   uint keep;
   uint has_state;
-  uint pad0;
+  uint v_head_mod_hk;
   uint pad1;
   uint pad2;
   uint commit_idx[16];
@@ -631,7 +631,7 @@ kernel void oxil_q4_gdn_commit_state(
   const uint tid = sg * 32u + lane;
   const uint keep = p.keep;
   const uint dv_base = tile * 16u + sg * ROWS_SG;
-  const uint kh = hv / (p.HV / p.HK);
+  const uint kh = (p.v_head_mod_hk != 0u) ? (hv % p.HK) : (hv / (p.HV / p.HK));
 
   alignas(16) threadgroup vec<OxilActT, 4> tg_k[16 * 32];
   threadgroup OxilActT tg_v[16 * 16];

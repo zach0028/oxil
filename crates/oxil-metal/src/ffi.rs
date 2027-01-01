@@ -192,6 +192,7 @@ pub(crate) mod raw {
         num_v_heads: u32,
         head_dim: u32,
         use_sigmoid_gate: bool,
+        v_head_mod_hk: bool,
         a_log_dtype: u32,
         in_proj_all: Vec<DFlashLinearDesc>,
         conv1d_w_buf: u64,

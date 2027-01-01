@@ -113,8 +113,9 @@ kernel void oxil_q4_gdn_solve_blk16(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const uint hv_per_hk = p.HV / p.HK;
+  const bool v_mod = (p.has_state & 2u) != 0u;
   for (uint vo = sg; vo < hv_per_hk; vo += 4u) {
-    const uint hv = kh * hv_per_hk + vo;
+    const uint hv = v_mod ? (vo * p.HK + kh) : (kh * hv_per_hk + vo);
     const float g_lane = (lane < B) ? g[size_t(t0 + lane) * size_t(p.HV) + size_t(hv)] : 1.0f;
     const float b_lane = (lane < B) ? act_ld(beta[size_t(t0 + lane) * size_t(p.HV) + size_t(hv)]) : 0.0f;
 
@@ -203,7 +204,7 @@ kernel void oxil_q4_gdn_scan_blk16_alu(
   if (tile >= 4u || hv >= p.HV || p.L == 0u) return;
   const uint tid = sg * 32u + lane;
   const uint dv_sg = tile * 32u + sg * 8u;
-  const uint kh = hv / (p.HV / p.HK);
+  const uint kh = ((p.has_state & 2u) != 0u) ? (hv % p.HK) : (hv / (p.HV / p.HK));
   const uint n_blks = (p.L + 15u) / 16u;
 
   alignas(16) threadgroup float k_s[16u][128u];
@@ -215,7 +216,7 @@ kernel void oxil_q4_gdn_scan_blk16_alu(
   const size_t s_head = size_t(hv) * D_FIX * D_FIX;
   const device float* st_in = state_in + s_head + size_t(dv_sg) * D_FIX;
   simdgroup_float8x8 s_mat[16];
-  if (p.has_state != 0u) {
+  if ((p.has_state & 1u) != 0u) {
 #pragma unroll
     for (uint c = 0u; c < 16u; ++c) {
       simdgroup_load(s_mat[c], st_in + size_t(c) * 8u, D_FIX);
@@ -437,7 +438,8 @@ kernel void oxil_q4_gdn_scan_linear(
   if (tile >= 8u || hv >= p.HV || p.L == 0u) return;
   const uint tid = sg * 32u + lane;
   const uint dv_base = tile * 16u + sg * 4u;
-  const uint kh = hv / (p.HV / p.HK);
+  const uint kh = ((p.has_state & 2u) != 0u) ? (hv % p.HK) : (hv / (p.HV / p.HK));
+  const bool has_st = (p.has_state & 1u) != 0u;
 
   alignas(16) threadgroup vec<OxilActT, 4> tg_q[8u * 32u];
   alignas(16) threadgroup vec<OxilActT, 4> tg_k[8u * 32u];
@@ -451,10 +453,10 @@ kernel void oxil_q4_gdn_scan_linear(
   const size_t r1 = size_t(dv_base + 1u) * DK4 + size_t(lane);
   const size_t r2 = size_t(dv_base + 2u) * DK4 + size_t(lane);
   const size_t r3 = size_t(dv_base + 3u) * DK4 + size_t(lane);
-  float4 s0 = (p.has_state != 0u) ? st_in4[r0] : float4(0.0f);
-  float4 s1 = (p.has_state != 0u) ? st_in4[r1] : float4(0.0f);
-  float4 s2 = (p.has_state != 0u) ? st_in4[r2] : float4(0.0f);
-  float4 s3 = (p.has_state != 0u) ? st_in4[r3] : float4(0.0f);
+  float4 s0 = has_st ? st_in4[r0] : float4(0.0f);
+  float4 s1 = has_st ? st_in4[r1] : float4(0.0f);
+  float4 s2 = has_st ? st_in4[r2] : float4(0.0f);
+  float4 s3 = has_st ? st_in4[r3] : float4(0.0f);
   const uint dv_loc0 = sg * 4u;
 
   for (uint t0_loc = 0u; t0_loc < p.L; t0_loc += 8u) {
@@ -551,7 +553,9 @@ kernel void oxil_q4_gdn_scan_blk16_nax(
   constexpr uint D_FIX = 128u;
   const uint tile = tgp.x, hv = tgp.y;
   if (tile >= 2u || hv >= p.HV || p.L == 0u) return;
-  const uint tid = sg * 32u + lane, dv_sg = tile * 64u + sg * 16u, kh = hv / (p.HV / p.HK), n_blks = (p.L + 15u) / 16u;
+  const uint tid = sg * 32u + lane, dv_sg = tile * 64u + sg * 16u, n_blks = (p.L + 15u) / 16u;
+  const uint kh = ((p.has_state & 2u) != 0u) ? (hv % p.HK) : (hv / (p.HV / p.HK));
+  const bool has_st = (p.has_state & 1u) != 0u;
   alignas(16) threadgroup half kq_s[32u * 128u], cy_hi_s[32u * 16u], cy_lo_s[32u * 16u];
   alignas(16) threadgroup half s_hi_s[4u * 16u * 16u], s_lo_s[4u * 16u * 16u];
   alignas(16) threadgroup float work_s[4u * 16u * 32u];
@@ -565,7 +569,7 @@ kernel void oxil_q4_gdn_scan_blk16_nax(
   float s_reg[8][8];
   for (uint c = 0u; c < 8u; ++c) {
     const uint base_d = c * 16u + kh_ln * 8u;
-    for (uint j = 0u; j < 8u; ++j) s_reg[c][j] = (p.has_state != 0u) ? st_in[base_d + j] : 0.0f;
+    for (uint j = 0u; j < 8u; ++j) s_reg[c][j] = has_st ? st_in[base_d + j] : 0.0f;
   }
   auto ta_hi = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(my_hi, dextents<int, 2>{16, 16}, array<int, 2>{1, 16});
   auto ta_lo = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(my_lo, dextents<int, 2>{16, 16}, array<int, 2>{1, 16});

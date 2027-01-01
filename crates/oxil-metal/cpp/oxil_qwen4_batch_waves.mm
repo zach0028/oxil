@@ -40,7 +40,7 @@ struct Q4PleCommitParams {
 struct Q4GdnParams {
   std::uint32_t L, HK, HV, D, is_tree, has_state, use_sigmoid_gate;
   float eps;
-  std::uint32_t a_log_dtype, write_state, step_chunk, pad1;
+  std::uint32_t a_log_dtype, write_state, step_chunk, v_head_mod_hk;
   std::uint32_t parent_packed[4];
   std::uint32_t load_packed[4];
   std::uint32_t save_packed[4];
@@ -219,7 +219,7 @@ void encode_q4_gdn_branch_batch(
   // Wave 1: concurrent per-stream GDN conv1d(K=4) + SiLU + L2-norm + beta/g + in-place conv update.
   Q4GdnParams gp{
       1u, g.num_k_heads, g.num_v_heads, g.head_dim, 0u, 1u,
-      g.use_sigmoid_gate ? 1u : 0u, plan.rms_norm_eps, g.a_log_dtype, 1u, 0u, 0u,
+      g.use_sigmoid_gate ? 1u : 0u, plan.rms_norm_eps, g.a_log_dtype, 1u, 0u, g.v_head_mod_hk ? 1u : 0u,
       {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu},
       {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu},
       {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};

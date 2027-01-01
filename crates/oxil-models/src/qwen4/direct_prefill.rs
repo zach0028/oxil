@@ -527,10 +527,11 @@ impl Qwen4MoeModel {
                     .conv_state
                     .clone()
                     .ok_or_else(|| ModelError::InvalidShape("missing GDN conv_state".into()))?;
+                let k_full = g.adapt_k_for_v_layout(backend, k_full)?;
                 let gamma_full = backend.gdn_gamma_tensor(&g_full)?;
                 let seam = if let Some(s_seam) = s_seam_opt {
                     let (hk, hv, dk) = (
-                        to_i32(g.num_k_heads)?,
+                        to_i32(k_full.shape().get(2).copied().unwrap_or(g.num_k_heads))?,
                         to_i32(g.num_v_heads)?,
                         to_i32(g.head_k_dim)?,
                     );

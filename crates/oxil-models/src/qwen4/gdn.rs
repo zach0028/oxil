@@ -32,6 +32,9 @@ pub struct GatedDeltaNetLayer {
     pub(super) conv_kernel_size: usize,
     eps: f32,
     pub(super) use_sigmoid_gate: bool,
+    /// `llama.cpp` `qwen4exp` GGUFs store all GDN V-head tensors in `[v_per_k, HK]` order
+    /// (`kh = hv % HK`), whereas HF/MLX uses `[HK, v_per_k]` (`kh = hv / (HV / HK)`).
+    pub(super) v_head_mod_hk: bool,
     /// Fused `[in_proj_qkv ; in_proj_z ; in_proj_b ; in_proj_a]` (`[12352, 2048]` Q8).
     pub(super) in_proj_all: LinearWeights,
     pub(super) conv1d_weight: Tensor,
@@ -81,6 +84,7 @@ impl GatedDeltaNetLayer {
             conv_kernel_size: config.linear_conv_kernel_dim,
             eps: config.rms_norm_eps,
             use_sigmoid_gate: config.output_gate_type == "sigmoid",
+            v_head_mod_hk: false,
             in_proj_all,
             conv1d_weight,
             a_log,
@@ -107,6 +111,7 @@ impl GatedDeltaNetLayer {
             conv_kernel_size: config.linear_conv_kernel_dim,
             eps: config.rms_norm_eps,
             use_sigmoid_gate: config.output_gate_type == "sigmoid",
+            v_head_mod_hk: true,
             in_proj_all,
             conv1d_weight,
             a_log,
@@ -221,7 +226,7 @@ impl GatedDeltaNetLayer {
 
         let pending = if seam_tokens > 0 && seq_usize > seam_tokens {
             let sw = to_i32(seam_tokens)?;
-            let hk = to_i32(self.num_k_heads)?;
+            let hk = to_i32(prep.k_norm.shape().get(2).copied().unwrap_or(self.num_k_heads))?;
             let dk = to_i32(self.head_k_dim)?;
             let hv = to_i32(self.num_v_heads)?;
             let dv = to_i32(self.head_v_dim)?;
@@ -392,6 +397,7 @@ impl GatedDeltaNetLayer {
         let values = backend.reshape(&v_raw, &[batch, seq_len, hv, dv])?;
 
         let (q_norm, k_norm) = backend.gdn_normalize_qk(&queries, &keys)?;
+        let (q_norm, k_norm) = self.adapt_qk_for_v_layout(backend, q_norm, k_norm)?;
         let (decay, beta) =
             backend.gdn_compute_g_beta(&self.a_log, &decay_proj, &beta_proj, &self.dt_bias)?;
 
@@ -446,11 +452,12 @@ impl GatedDeltaNetLayer {
         )?;
         let out_gate = backend.reshape(&raw_out_gate, &[1, seq_len, hv, dv])?;
         cache.conv_state = Some(prep.conv_state.clone());
+        let (q_norm, k_norm) = self.adapt_qk_for_v_layout(backend, prep.q_norm, prep.k_norm)?;
         Ok(PreparedGdnInputs {
             batch: 1,
             seq_len,
-            q_norm: prep.q_norm,
-            k_norm: prep.k_norm,
+            q_norm,
+            k_norm,
             values: prep.values,
             decay: prep.decay,
             beta: prep.beta,
@@ -502,6 +509,39 @@ impl GatedDeltaNetLayer {
         self.out_proj.forward(backend, &flat)
     }
 
+    pub(super) fn adapt_k_for_v_layout(
+        &self,
+        backend: &MlxBackend,
+        k_norm: Tensor,
+    ) -> Result<Tensor, ModelError> {
+        if self.v_head_mod_hk
+            && self.num_v_heads > self.num_k_heads
+            && self.num_v_heads.is_multiple_of(self.num_k_heads)
+        {
+            let rep = to_i32(self.num_v_heads / self.num_k_heads)?;
+            return Ok(backend.tile(&k_norm, &[1, 1, rep, 1])?);
+        }
+        Ok(k_norm)
+    }
+
+    pub(super) fn adapt_qk_for_v_layout(
+        &self,
+        backend: &MlxBackend,
+        q_norm: Tensor,
+        k_norm: Tensor,
+    ) -> Result<(Tensor, Tensor), ModelError> {
+        if self.v_head_mod_hk
+            && self.num_v_heads > self.num_k_heads
+            && self.num_v_heads.is_multiple_of(self.num_k_heads)
+        {
+            let rep = to_i32(self.num_v_heads / self.num_k_heads)?;
+            let q = backend.tile(&q_norm, &[1, 1, rep, 1])?;
+            let k = backend.tile(&k_norm, &[1, 1, rep, 1])?;
+            return Ok((q, k));
+        }
+        Ok((q_norm, k_norm))
+    }
+
     pub(super) fn register_resident(&self, backend: &MlxBackend) {
         self.in_proj_all.register_resident(backend);
         self.out_proj.register_resident(backend);
@@ -515,4 +555,160 @@ impl GatedDeltaNetLayer {
 
 fn to_i32(v: usize) -> Result<i32, ModelError> {
     i32::try_from(v).map_err(|_| ModelError::InvalidShape(format!("dimension {v} overflows i32")))
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use oxil_backend::{ComputeBackend, TensorShape, require_metal_backend};
+
+    fn det_vec(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(i as u64);
+                x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                ((((x ^ (x >> 31)) & 0xFFFF) as f32 / 32767.5) - 1.0) * scale
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gguf_v_head_mod_hk_matches_canonical_hf_gdn_layout() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let backend = require_metal_backend!();
+        let (h, hk, hv, d) = (128usize, 2usize, 6usize, 128usize);
+        let v_per_k = hv / hk;
+        let key_dim = hk * d;
+        let val_dim = hv * d;
+        let conv_dim = 2 * key_dim + val_dim;
+        let fused_rows = conv_dim + val_dim + 2 * hv;
+
+        // Permutation `gguf_idx = g * HK + kh` <- `hf_idx = kh * v_per_k + g`.
+        let perm: Vec<usize> = (0..hv)
+            .map(|hv_g| (hv_g % hk) * v_per_k + (hv_g / hk))
+            .collect();
+
+        let in_hf = det_vec(fused_rows * h, 11, 0.08);
+        let mut in_gguf = in_hf.clone();
+        for (hv_g, &hv_hf) in perm.iter().enumerate() {
+            // V rows, Z rows, beta row, alpha row
+            for base in [2 * key_dim, conv_dim] {
+                let src = (base + hv_hf * d) * h;
+                let dst = (base + hv_g * d) * h;
+                in_gguf[dst..dst + d * h].copy_from_slice(&in_hf[src..src + d * h]);
+            }
+            for base in [conv_dim + val_dim, conv_dim + val_dim + hv] {
+                let src = (base + hv_hf) * h;
+                let dst = (base + hv_g) * h;
+                in_gguf[dst..dst + h].copy_from_slice(&in_hf[src..src + h]);
+            }
+        }
+
+        let conv_hf = det_vec(conv_dim * 4, 22, 0.12);
+        let mut conv_gguf = conv_hf.clone();
+        for (hv_g, &hv_hf) in perm.iter().enumerate() {
+            let src = (2 * key_dim + hv_hf * d) * 4;
+            let dst = (2 * key_dim + hv_g * d) * 4;
+            conv_gguf[dst..dst + d * 4].copy_from_slice(&conv_hf[src..src + d * 4]);
+        }
+
+        let a_hf = det_vec(hv, 33, 0.4);
+        let a_gguf: Vec<f32> = perm.iter().map(|&i| a_hf[i]).collect();
+        let dt_hf = det_vec(hv, 44, 0.25);
+        let dt_gguf: Vec<f32> = perm.iter().map(|&i| dt_hf[i]).collect();
+        let norm_w = det_vec(d, 55, 0.1)
+            .into_iter()
+            .map(|x| 1.0 + x)
+            .collect::<Vec<_>>();
+
+        let out_hf = det_vec(h * val_dim, 66, 0.08);
+        let mut out_gguf = vec![0.0f32; h * val_dim];
+        for r in 0..h {
+            for (hv_g, &hv_hf) in perm.iter().enumerate() {
+                let src = r * val_dim + hv_hf * d;
+                let dst = r * val_dim + hv_g * d;
+                out_gguf[dst..dst + d].copy_from_slice(&out_hf[src..src + d]);
+            }
+        }
+
+        let mk_layer = |in_w: &[f32],
+                        conv_w: &[f32],
+                        a_w: &[f32],
+                        dt_w: &[f32],
+                        out_w: &[f32],
+                        v_mod: bool|
+         -> Result<GatedDeltaNetLayer, ModelError> {
+            let mk_bf16 = |v: &[f32], sh: Vec<usize>| -> Result<Tensor, ModelError> {
+                Ok(backend.cast_bf16(&backend.tensor_from_f32(v, &TensorShape::new(sh))?)?)
+            };
+            Ok(GatedDeltaNetLayer {
+                num_k_heads: hk,
+                num_v_heads: hv,
+                head_k_dim: d,
+                head_v_dim: d,
+                conv_kernel_size: 4,
+                eps: 1e-6,
+                use_sigmoid_gate: false,
+                v_head_mod_hk: v_mod,
+                in_proj_all: LinearWeights::Dense(mk_bf16(in_w, vec![fused_rows, h])?),
+                conv1d_weight: mk_bf16(conv_w, vec![conv_dim, 4, 1])?,
+                a_log: backend.tensor_from_f32(a_w, &TensorShape::new(vec![hv]))?,
+                dt_bias: mk_bf16(dt_w, vec![hv])?,
+                norm_weight: mk_bf16(&norm_w, vec![d])?,
+                out_proj: LinearWeights::Dense(mk_bf16(out_w, vec![h, val_dim])?),
+            })
+        };
+
+        let layer_hf = mk_layer(&in_hf, &conv_hf, &a_hf, &dt_hf, &out_hf, false)?;
+        let layer_gguf = mk_layer(&in_gguf, &conv_gguf, &a_gguf, &dt_gguf, &out_gguf, true)?;
+        let layer_bug = mk_layer(&in_gguf, &conv_gguf, &a_gguf, &dt_gguf, &out_gguf, false)?;
+
+        let x_pre = backend.cast_bf16(&backend.tensor_from_f32(
+            &det_vec(5 * h, 77, 0.5),
+            &TensorShape::new(vec![1, 5, h]),
+        )?)?;
+        let x_dec = backend.cast_bf16(&backend.tensor_from_f32(
+            &det_vec(h, 88, 0.5),
+            &TensorShape::new(vec![1, 1, h]),
+        )?)?;
+
+        let (mut c_hf, mut c_gguf, mut c_bug) = (
+            GdnLayerCache::default(),
+            GdnLayerCache::default(),
+            GdnLayerCache::default(),
+        );
+        let (y_hf_p, _) = layer_hf.forward_capturing(&backend, &x_pre, &mut c_hf, 2)?;
+        let (y_gguf_p, _) = layer_gguf.forward_capturing(&backend, &x_pre, &mut c_gguf, 2)?;
+        let y_bug_p = layer_bug.forward(&backend, &x_pre, &mut c_bug)?;
+
+        let y_hf_d = layer_hf.forward(&backend, &x_dec, &mut c_hf)?;
+        let y_gguf_d = layer_gguf.forward(&backend, &x_dec, &mut c_gguf)?;
+        let y_bug_d = layer_bug.forward(&backend, &x_dec, &mut c_bug)?;
+
+        let rel_diff = |a: &Tensor, b: &Tensor| -> Result<f32, Box<dyn std::error::Error>> {
+            let va = a.to_vec_f32()?;
+            let vb = b.to_vec_f32()?;
+            let mut e2 = 0.0f64;
+            let mut r2 = 0.0f64;
+            for (&x, &y) in va.iter().zip(&vb) {
+                e2 += f64::from(x - y).powi(2);
+                r2 += f64::from(x).powi(2);
+            }
+            Ok((e2 / r2.max(1e-12)).sqrt() as f32)
+        };
+
+        let pre_err = rel_diff(&y_hf_p, &y_gguf_p)?;
+        let dec_err = rel_diff(&y_hf_d, &y_gguf_d)?;
+        let bug_err = rel_diff(&y_hf_p, &y_bug_p)?.max(rel_diff(&y_hf_d, &y_bug_d)?);
+        assert!(
+            pre_err < 1e-2 && dec_err < 1e-2,
+            "GGUF v_head_mod_hk diverged from HF canonical layout: pre={pre_err}, dec={dec_err}"
+        );
+        assert!(
+            bug_err > 0.15,
+            "expected unfixed layout to diverge strongly, got {bug_err}"
+        );
+        Ok(())
+    }
 }

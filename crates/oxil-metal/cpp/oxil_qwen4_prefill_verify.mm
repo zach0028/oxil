@@ -194,97 +194,100 @@ void verify_track_e_gdn_wy(id<MTLDevice> dev, bool prefer_m4) {
   RngTe rng;
   struct Q4GdnPreP { std::uint32_t L, HK, HV, D, has_state, probe_at_t, start_tok, total_L; };
 
-  for (std::uint32_t M : {16u, 17u, 32u, 64u}) {
-    const std::uint32_t probe_t = (M >= 32u) ? 32u : 0u;
-    const std::uint32_t n_blks = (M + 15u) / 16u;
-    id<MTLBuffer> q_b = mk_te_shared(dev, M * HK * D * 2u), k_b = mk_te_shared(dev, M * HK * D * 2u);
-    id<MTLBuffer> v_b = mk_te_shared(dev, M * HV * D * 2u), g_b = mk_te_shared(dev, M * HV * 4u);
-    id<MTLBuffer> bt_b = mk_te_shared(dev, M * HV * 2u), sol_b = mk_te_shared(dev, HV * n_blks * 544u * 4u);
-    id<MTLBuffer> st_b = mk_te_shared(dev, HV * D * D * 4u), out_b = mk_te_shared(dev, M * HV * D * 2u);
-    id<MTLBuffer> seam_b = mk_te_shared(dev, HV * D * D * 4u);
-    fill_te_gdn_inputs(rng, M, HK, HV, D, q_b, k_b, v_b, g_b, bt_b, st_b);
-    const auto* qp = static_cast<const std::uint16_t*>(q_b.contents);
-    const auto* kp = static_cast<const std::uint16_t*>(k_b.contents);
-    const auto* vp = static_cast<const std::uint16_t*>(v_b.contents);
-    const auto* gp = static_cast<const float*>(g_b.contents);
-    const auto* bp = static_cast<const std::uint16_t*>(bt_b.contents);
-    const auto* stp = static_cast<const float*>(st_b.contents);
+  for (bool v_mod : {false, true}) {
+    for (std::uint32_t M : {16u, 17u, 32u, 64u}) {
+      const std::uint32_t probe_t = (M >= 32u) ? 32u : 0u;
+      const std::uint32_t n_blks = (M + 15u) / 16u;
+      id<MTLBuffer> q_b = mk_te_shared(dev, M * HK * D * 2u), k_b = mk_te_shared(dev, M * HK * D * 2u);
+      id<MTLBuffer> v_b = mk_te_shared(dev, M * HV * D * 2u), g_b = mk_te_shared(dev, M * HV * 4u);
+      id<MTLBuffer> bt_b = mk_te_shared(dev, M * HV * 2u), sol_b = mk_te_shared(dev, HV * n_blks * 544u * 4u);
+      id<MTLBuffer> st_b = mk_te_shared(dev, HV * D * D * 4u), out_b = mk_te_shared(dev, M * HV * D * 2u);
+      id<MTLBuffer> seam_b = mk_te_shared(dev, HV * D * D * 4u);
+      fill_te_gdn_inputs(rng, M, HK, HV, D, q_b, k_b, v_b, g_b, bt_b, st_b);
+      const auto* qp = static_cast<const std::uint16_t*>(q_b.contents);
+      const auto* kp = static_cast<const std::uint16_t*>(k_b.contents);
+      const auto* vp = static_cast<const std::uint16_t*>(v_b.contents);
+      const auto* gp = static_cast<const float*>(g_b.contents);
+      const auto* bp = static_cast<const std::uint16_t*>(bt_b.contents);
+      const auto* stp = static_cast<const float*>(st_b.contents);
 
-    // CPU FP64 ground truth recurrence + seam snapshot at `probe_t`.
-    std::vector<double> st_ref(HV * D * D), st_seam_ref(HV * D * D, 0.0);
-    for (std::size_t i = 0u; i < st_ref.size(); ++i) st_ref[i] = double(stp[i]);
-    std::vector<double> out_ref(M * HV * D, 0.0);
-    for (std::uint32_t t = 0u; t < M; ++t) {
-      for (std::uint32_t hv = 0u; hv < HV; ++hv) {
-        const std::uint32_t kh = hv / (HV / HK);
-        const double gv = double(gp[t * HV + hv]);
-        const double bv = double(bf16_to_f32_te(bp[t * HV + hv]));
-        for (std::uint32_t dv = 0u; dv < D; ++dv) {
-          double* row = &st_ref[(hv * D + dv) * D];
-          double kv_dot = 0.0;
-          for (std::uint32_t dk = 0u; dk < D; ++dk) {
-            row[dk] *= gv;
-            kv_dot += row[dk] * double(bf16_to_f32_te(kp[(t * HK + kh) * D + dk]));
+      // CPU FP64 ground truth recurrence + seam snapshot at `probe_t`.
+      std::vector<double> st_ref(HV * D * D), st_seam_ref(HV * D * D, 0.0);
+      for (std::size_t i = 0u; i < st_ref.size(); ++i) st_ref[i] = double(stp[i]);
+      std::vector<double> out_ref(M * HV * D, 0.0);
+      for (std::uint32_t t = 0u; t < M; ++t) {
+        for (std::uint32_t hv = 0u; hv < HV; ++hv) {
+          const std::uint32_t kh = v_mod ? (hv % HK) : (hv / (HV / HK));
+          const double gv = double(gp[t * HV + hv]);
+          const double bv = double(bf16_to_f32_te(bp[t * HV + hv]));
+          for (std::uint32_t dv = 0u; dv < D; ++dv) {
+            double* row = &st_ref[(hv * D + dv) * D];
+            double kv_dot = 0.0;
+            for (std::uint32_t dk = 0u; dk < D; ++dk) {
+              row[dk] *= gv;
+              kv_dot += row[dk] * double(bf16_to_f32_te(kp[(t * HK + kh) * D + dk]));
+            }
+            const double delta = (double(bf16_to_f32_te(vp[(t * HV + hv) * D + dv])) - kv_dot) * bv;
+            double o_acc = 0.0;
+            for (std::uint32_t dk = 0u; dk < D; ++dk) {
+              row[dk] += delta * double(bf16_to_f32_te(kp[(t * HK + kh) * D + dk]));
+              o_acc += row[dk] * double(bf16_to_f32_te(qp[(t * HK + kh) * D + dk]));
+            }
+            out_ref[(t * HV + hv) * D + dv] = o_acc;
           }
-          const double delta = (double(bf16_to_f32_te(vp[(t * HV + hv) * D + dv])) - kv_dot) * bv;
-          double o_acc = 0.0;
-          for (std::uint32_t dk = 0u; dk < D; ++dk) {
-            row[dk] += delta * double(bf16_to_f32_te(kp[(t * HK + kh) * D + dk]));
-            o_acc += row[dk] * double(bf16_to_f32_te(qp[(t * HK + kh) * D + dk]));
-          }
-          out_ref[(t * HV + hv) * D + dv] = o_acc;
+        }
+        if (probe_t > 0u && t + 1u == probe_t) st_seam_ref = st_ref;
+      }
+
+      OxilCommandStream stream(prefer_m4, false);
+      stream.begin();
+      id<MTLResidencySet> rset = nil;
+      attach_test_res(dev, stream, {q_b, k_b, v_b, g_b, bt_b, sol_b, st_b, out_b, seam_b}, &rset);
+      Q4GdnPreP p{M, HK, HV, D, 1u | (v_mod ? 2u : 0u), probe_t, 0u, M};
+      stream.set_pipeline(get_q4_gdn_prefill_pso("oxil_q4_gdn_solve_blk16", false));
+      stream.set_buffer(mk_te_buf(q_b), 0); stream.set_buffer(mk_te_buf(k_b), 1);
+      stream.set_buffer(mk_te_buf(g_b), 2); stream.set_buffer(mk_te_buf(bt_b), 3);
+      stream.set_buffer(mk_te_buf(sol_b), 4); stream.set_bytes(&p, sizeof(p), 5);
+      stream.dispatch(MTLSizeMake(HK, n_blks, 1), MTLSizeMake(128, 1, 1));
+      stream.barrier();
+
+      const bool use_nax = stream.using_metal4() && oxil_q4_prefill_nax_gdn_ok();
+      stream.set_pipeline(use_nax
+          ? get_q4_gdn_prefill_nax_pso("oxil_q4_gdn_scan_blk16_nax", false)
+          : get_q4_gdn_prefill_pso("oxil_q4_gdn_scan_blk16_alu", false));
+      stream.set_buffer(mk_te_buf(q_b), 0); stream.set_buffer(mk_te_buf(k_b), 1);
+      stream.set_buffer(mk_te_buf(v_b), 2); stream.set_buffer(mk_te_buf(sol_b), 3);
+      stream.set_buffer(mk_te_buf(st_b), 4); stream.set_buffer(mk_te_buf(out_b), 5);
+      stream.set_buffer(mk_te_buf(st_b), 6); stream.set_buffer(mk_te_buf(seam_b), 7);
+      stream.set_bytes(&p, sizeof(p), 8);
+      stream.dispatch(MTLSizeMake(use_nax ? 2u : 4u, HV, 1), MTLSizeMake(128, 1, 1));
+      stream.commit_and_wait();
+      release_test_res(rset);
+
+      const auto* op = static_cast<const std::uint16_t*>(out_b.contents);
+      double err2 = 0.0, ref2 = 0.0, max_o = 0.0, max_s = 0.0, max_sm = 0.0;
+      for (std::size_t i = 0u; i < out_ref.size(); ++i) {
+        const double d = double(bf16_to_f32_te(op[i])) - out_ref[i];
+        err2 += d * d; ref2 += out_ref[i] * out_ref[i];
+        max_o = std::max(max_o, std::fabs(d));
+      }
+      for (std::size_t i = 0u; i < st_ref.size(); ++i) {
+        max_s = std::max(max_s, std::fabs(double(stp[i]) - st_ref[i]));
+      }
+      if (probe_t > 0u) {
+        const auto* smp = static_cast<const float*>(seam_b.contents);
+        for (std::size_t i = 0u; i < st_seam_ref.size(); ++i) {
+          max_sm = std::max(max_sm, std::fabs(double(smp[i]) - st_seam_ref[i]));
         }
       }
-      if (probe_t > 0u && t + 1u == probe_t) st_seam_ref = st_ref;
-    }
-
-    OxilCommandStream stream(prefer_m4, false);
-    stream.begin();
-    id<MTLResidencySet> rset = nil;
-    attach_test_res(dev, stream, {q_b, k_b, v_b, g_b, bt_b, sol_b, st_b, out_b, seam_b}, &rset);
-    Q4GdnPreP p{M, HK, HV, D, 1u, probe_t, 0u, M};
-    stream.set_pipeline(get_q4_gdn_prefill_pso("oxil_q4_gdn_solve_blk16", false));
-    stream.set_buffer(mk_te_buf(q_b), 0); stream.set_buffer(mk_te_buf(k_b), 1);
-    stream.set_buffer(mk_te_buf(g_b), 2); stream.set_buffer(mk_te_buf(bt_b), 3);
-    stream.set_buffer(mk_te_buf(sol_b), 4); stream.set_bytes(&p, sizeof(p), 5);
-    stream.dispatch(MTLSizeMake(HK, n_blks, 1), MTLSizeMake(128, 1, 1));
-    stream.barrier();
-
-    const bool use_nax = stream.using_metal4() && oxil_q4_prefill_nax_gdn_ok();
-    stream.set_pipeline(use_nax
-        ? get_q4_gdn_prefill_nax_pso("oxil_q4_gdn_scan_blk16_nax", false)
-        : get_q4_gdn_prefill_pso("oxil_q4_gdn_scan_blk16_alu", false));
-    stream.set_buffer(mk_te_buf(q_b), 0); stream.set_buffer(mk_te_buf(k_b), 1);
-    stream.set_buffer(mk_te_buf(v_b), 2); stream.set_buffer(mk_te_buf(sol_b), 3);
-    stream.set_buffer(mk_te_buf(st_b), 4); stream.set_buffer(mk_te_buf(out_b), 5);
-    stream.set_buffer(mk_te_buf(st_b), 6); stream.set_buffer(mk_te_buf(seam_b), 7);
-    stream.set_bytes(&p, sizeof(p), 8);
-    stream.dispatch(MTLSizeMake(use_nax ? 2u : 4u, HV, 1), MTLSizeMake(128, 1, 1));
-    stream.commit_and_wait();
-    release_test_res(rset);
-
-    const auto* op = static_cast<const std::uint16_t*>(out_b.contents);
-    double err2 = 0.0, ref2 = 0.0, max_o = 0.0, max_s = 0.0, max_sm = 0.0;
-    for (std::size_t i = 0u; i < out_ref.size(); ++i) {
-      const double d = double(bf16_to_f32_te(op[i])) - out_ref[i];
-      err2 += d * d; ref2 += out_ref[i] * out_ref[i];
-      max_o = std::max(max_o, std::fabs(d));
-    }
-    for (std::size_t i = 0u; i < st_ref.size(); ++i) {
-      max_s = std::max(max_s, std::fabs(double(stp[i]) - st_ref[i]));
-    }
-    if (probe_t > 0u) {
-      const auto* smp = static_cast<const float*>(seam_b.contents);
-      for (std::size_t i = 0u; i < st_seam_ref.size(); ++i) {
-        max_sm = std::max(max_sm, std::fabs(double(smp[i]) - st_seam_ref[i]));
+      const double rel = std::sqrt(err2 / std::max(ref2, 1e-12));
+      if (!(rel < 8e-3) || !(max_s < 5e-4) || !(max_sm < 5e-4)) {
+        throw std::runtime_error(
+            "Track E GDN WY parity failed: M=" + std::to_string(M) +
+            " v_mod=" + std::to_string(v_mod ? 1 : 0) +
+            " rel_l2=" + std::to_string(rel) + " max_s=" + std::to_string(max_s) +
+            " max_seam=" + std::to_string(max_sm));
       }
-    }
-    const double rel = std::sqrt(err2 / std::max(ref2, 1e-12));
-    if (!(rel < 8e-3) || !(max_s < 5e-4) || !(max_sm < 5e-4)) {
-      throw std::runtime_error(
-          "Track E GDN WY parity failed: M=" + std::to_string(M) +
-          " rel_l2=" + std::to_string(rel) + " max_s=" + std::to_string(max_s) +
-          " max_seam=" + std::to_string(max_sm));
     }
   }
 }
