@@ -72,11 +72,24 @@ HyprexSplitPlan hyprex_plan_asymmetric_split(
     std::uint64_t expert_slot_bytes,
     std::uint64_t total_expert_budget_bytes) noexcept;
 
-// Process-wide HYPREX policy configured from CLI flags (`--hyprex auto|off`, `--hyprex-budget-gb`).
-// Applies uniformly to both Mistral 5 and Qwen 4 engines; env vars remain active when unset.
+// Arena-first split for fine-grained MoE checkpoints (`Qwen4 35B-A3B`, Issue #112):
+// favors shared global arena slots (`>= 62%` residency before pinning layers `0..=1`, `>= 78%`
+// before pinning extra layers). Mirrors `oxil_models::boost::hyprex_plan`.
+HyprexSplitPlan hyprex_plan_arena_first_split(
+    std::uint32_t total_moe_layers,
+    std::uint32_t experts_per_layer,
+    std::uint64_t expert_slot_bytes,
+    std::uint64_t total_expert_budget_bytes) noexcept;
+
+// Process-wide HYPREX policy configured from CLI flags (`--hyprex auto|off`, `--hyprex-budget-gb`,
+// `--hyprex-pinned-layers`, `--hyprex-arena-slots`). Applies uniformly to Mistral 5 and Qwen 4.
 void oxil_metal_hyprex_set_policy(bool disabled, std::uint64_t budget_bytes) noexcept;
+void oxil_metal_hyprex_set_split_overrides(
+    std::int32_t pinned_layers, std::int32_t arena_slots) noexcept;
 bool oxil_metal_hyprex_is_disabled() noexcept;
 std::uint64_t hyprex_policy_budget_bytes() noexcept;
+bool hyprex_policy_pinned_layers(std::uint32_t& out) noexcept;
+bool hyprex_policy_arena_slots(std::uint32_t& out) noexcept;
 bool hyprex_split_pass_enabled() noexcept;
 bool hyprex_async_overlap_enabled() noexcept;
 

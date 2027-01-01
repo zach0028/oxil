@@ -25,6 +25,8 @@ namespace {
 
 std::atomic<bool> g_hyprex_cli_disabled{false};
 std::atomic<std::uint64_t> g_hyprex_cli_budget_bytes{0ULL};
+std::atomic<std::int32_t> g_hyprex_cli_pinned_layers{-1};
+std::atomic<std::int32_t> g_hyprex_cli_arena_slots{-1};
 
 constexpr std::size_t kIoPage = 16384u;
 constexpr std::size_t kMaxIoWorkers = 8u;         // Step 0A sweet spot: 6.46 GB/s, +0 MB page cache
@@ -145,6 +147,61 @@ HyprexSplitPlan hyprex_plan_asymmetric_split(
   const std::uint32_t clamped_arena = static_cast<std::uint32_t>(
       std::min<std::uint64_t>(arena_slots, max_tiered_slots));
 
+  plan.pinned_layers = pinned;
+  plan.tiered_layers = tiered;
+  plan.arena_slots = clamped_arena;
+  plan.arena_bytes = std::uint64_t(clamped_arena) * expert_slot_bytes;
+  return plan;
+}
+
+HyprexSplitPlan hyprex_plan_arena_first_split(
+    std::uint32_t total_moe_layers,
+    std::uint32_t experts_per_layer,
+    std::uint64_t expert_slot_bytes,
+    std::uint64_t total_expert_budget_bytes) noexcept {
+  HyprexSplitPlan plan{};
+  if (total_moe_layers == 0u || experts_per_layer == 0u || expert_slot_bytes == 0u) {
+    return plan;
+  }
+  const std::uint64_t E = experts_per_layer;
+  const std::uint64_t total_all = std::uint64_t(total_moe_layers) * E;
+  const std::uint64_t total_slots = total_expert_budget_bytes / expert_slot_bytes;
+  if (total_slots >= total_all) {
+    plan.pinned_layers = total_moe_layers;
+    plan.tiered_layers = 0u;
+    return plan;
+  }
+  const std::uint64_t base_per_tiered =
+      (E > 1u) ? std::max<std::uint64_t>(1u, std::min<std::uint64_t>(E - 1u, (E * 62u) / 100u))
+               : 0u;
+  const std::uint64_t high_per_tiered =
+      (E > 1u) ? std::max<std::uint64_t>(1u, std::min<std::uint64_t>(E - 1u, (E * 78u) / 100u))
+               : 0u;
+  std::uint32_t pinned = 0u;
+  const std::uint32_t early_cap = std::min<std::uint32_t>(2u, total_moe_layers - 1u);
+  for (std::uint32_t cand = early_cap; cand >= 1u; --cand) {
+    const std::uint64_t need =
+        std::uint64_t(cand) * E + std::uint64_t(total_moe_layers - cand) * base_per_tiered;
+    if (total_slots >= need) {
+      pinned = cand;
+      break;
+    }
+  }
+  const std::uint64_t high_floor = std::uint64_t(total_moe_layers) * high_per_tiered;
+  if (total_slots > high_floor && E > high_per_tiered) {
+    const std::uint64_t p_high = (total_slots - high_floor) / (E - high_per_tiered);
+    pinned = std::max<std::uint32_t>(
+        pinned,
+        static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(p_high, std::uint64_t(total_moe_layers - 1u))));
+  }
+  const std::uint64_t pinned_slots = std::uint64_t(pinned) * E;
+  const std::uint64_t arena_slots =
+      (total_slots > pinned_slots) ? (total_slots - pinned_slots) : 0u;
+  const std::uint32_t tiered = total_moe_layers - pinned;
+  const std::uint64_t max_tiered_slots = std::uint64_t(tiered) * E;
+  const std::uint32_t clamped_arena = static_cast<std::uint32_t>(
+      std::min<std::uint64_t>(arena_slots, max_tiered_slots));
   plan.pinned_layers = pinned;
   plan.tiered_layers = tiered;
   plan.arena_slots = clamped_arena;
@@ -462,6 +519,42 @@ HyprexStatsSnapshot HyprexArena::stats() const noexcept {
 void oxil_metal_hyprex_set_policy(bool disabled, std::uint64_t budget_bytes) noexcept {
   g_hyprex_cli_disabled.store(disabled, std::memory_order_relaxed);
   g_hyprex_cli_budget_bytes.store(disabled ? 0ULL : budget_bytes, std::memory_order_relaxed);
+}
+
+void oxil_metal_hyprex_set_split_overrides(
+    std::int32_t pinned_layers, std::int32_t arena_slots) noexcept {
+  g_hyprex_cli_pinned_layers.store(pinned_layers, std::memory_order_relaxed);
+  g_hyprex_cli_arena_slots.store(arena_slots, std::memory_order_relaxed);
+}
+
+bool hyprex_policy_pinned_layers(std::uint32_t& out) noexcept {
+  const std::int32_t cli = g_hyprex_cli_pinned_layers.load(std::memory_order_relaxed);
+  if (cli >= 0) {
+    out = static_cast<std::uint32_t>(cli);
+    return true;
+  }
+  const char* v = std::getenv("OXIL_HYPREX_PINNED_LAYERS");
+  if (!v || v[0] == '\0') return false;
+  char* end = nullptr;
+  const unsigned long val = std::strtoul(v, &end, 10);
+  if (end == v || *end != '\0') return false;
+  out = static_cast<std::uint32_t>(val);
+  return true;
+}
+
+bool hyprex_policy_arena_slots(std::uint32_t& out) noexcept {
+  const std::int32_t cli = g_hyprex_cli_arena_slots.load(std::memory_order_relaxed);
+  if (cli >= 0) {
+    out = static_cast<std::uint32_t>(cli);
+    return true;
+  }
+  const char* v = std::getenv("OXIL_HYPREX_ARENA_SLOTS");
+  if (!v || v[0] == '\0') return false;
+  char* end = nullptr;
+  const unsigned long val = std::strtoul(v, &end, 10);
+  if (end == v || *end != '\0') return false;
+  out = static_cast<std::uint32_t>(val);
+  return true;
 }
 
 bool oxil_metal_hyprex_is_disabled() noexcept {

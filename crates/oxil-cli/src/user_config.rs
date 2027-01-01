@@ -1,5 +1,6 @@
 //! Persistent user configuration (`~/.config/oxil/config.json`) managed via `oxil config`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -10,6 +11,7 @@ use crate::discover::{
     expand_tilde, home_dir, normalize_checkpoint_path, resolve_dflash_dir, resolve_model_dir,
     unified_ram_bytes,
 };
+use crate::hyprex_config::{self, ModelHyprexConfig};
 use crate::profiles::format_ple_resolution_for_model;
 use crate::server::{ServerConfig, parse_env_bool};
 use crate::update;
@@ -59,6 +61,15 @@ pub struct UserConfig {
     /// Optional explicit HYPREX RAM budget cap in GiB (`None` = automatic working-set sizing).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hyprex_budget_gb: Option<f64>,
+    /// Optional explicit HYPREX pinned MoE layer count override (`None` = auto).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hyprex_pinned_layers: Option<u32>,
+    /// Optional explicit HYPREX LRU arena slot count override (`None` = auto).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hyprex_arena_slots: Option<u32>,
+    /// Per-model HYPREX overrides keyed by checkpoint directory name (Issue #112).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hyprex_models: BTreeMap<String, ModelHyprexConfig>,
     /// Maximum tokens per semantic chunk (`>= 512`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_tokens: Option<usize>,
@@ -141,6 +152,9 @@ pub fn cmd_show(active: &ServerConfig) {
     println!("  {:<20} {:<10} VALUE", "KEY", "SOURCE");
     println!("  {:<20} {:<10} -----", "---", "------");
     for (k, v, origin) in build_server_rows(active, &file_cfg) {
+        println!("  {k:<20} {origin:<10} {v}");
+    }
+    for (k, v, origin) in hyprex_config::format_show_rows(active, &file_cfg) {
         println!("  {k:<20} {origin:<10} {v}");
     }
     for (k, v, origin) in build_sampling_rows(active, &file_cfg) {
@@ -415,6 +429,14 @@ fn build_voice_rows(file_cfg: &UserConfig) -> Vec<(&'static str, String, &'stati
 /// Validates and persists a single setting into `~/.config/oxil/config.json`.
 pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
     let mut cfg = load();
+    if let Some(saved_key) = hyprex_config::try_set(&mut cfg, key, value)? {
+        save(&cfg)?;
+        println!(
+            "Saved {saved_key} = {value} in {}",
+            config_path().display()
+        );
+        return Ok(());
+    }
     let k = key.trim().to_ascii_lowercase().replace('-', "_");
     match k.as_str() {
         "model_dir" => {
@@ -538,6 +560,11 @@ pub fn cmd_set(key: &str, value: &str) -> Result<(), String> {
 /// Clears a single setting override back to auto/default.
 pub fn cmd_unset(key: &str) -> Result<(), String> {
     let mut cfg = load();
+    if let Some(cleared_key) = hyprex_config::try_unset(&mut cfg, key)? {
+        save(&cfg)?;
+        println!("Cleared override '{cleared_key}' (back to auto/default).");
+        return Ok(());
+    }
     let k = key.trim().to_ascii_lowercase().replace('-', "_");
     match k.as_str() {
         "model_dir" => cfg.model_dir = None,

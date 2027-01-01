@@ -39,16 +39,6 @@ std::uint64_t parse_env_slab_override_bytes() noexcept {
   return 0ULL;
 }
 
-bool parse_env_u32(const char* name, std::uint32_t& out) noexcept {
-  const char* v = std::getenv(name);
-  if (!v || v[0] == '\0') return false;
-  char* end = nullptr;
-  const unsigned long val = std::strtoul(v, &end, 10);
-  if (end == v || *end != '\0') return false;
-  out = static_cast<std::uint32_t>(val);
-  return true;
-}
-
 std::uint64_t estimate_linear_bytes(const M5LinearDesc& d, bool quant_fp8) noexcept {
   if (d.out_dim == 0u || d.in_dim == 0u) return 0ULL;
   const std::uint64_t N = d.out_dim;
@@ -200,8 +190,8 @@ M5HyprexPlan m5_hyprex_plan_init(
   const std::uint64_t explicit_budget = hyprex_policy_budget_bytes();
   std::uint32_t explicit_pinned = 0u;
   std::uint32_t explicit_slots = 0u;
-  const bool has_explicit_pinned = parse_env_u32("OXIL_HYPREX_PINNED_LAYERS", explicit_pinned);
-  const bool has_explicit_slots = parse_env_u32("OXIL_HYPREX_ARENA_SLOTS", explicit_slots);
+  const bool has_explicit_pinned = hyprex_policy_pinned_layers(explicit_pinned);
+  const bool has_explicit_slots = hyprex_policy_arena_slots(explicit_slots);
   const std::uint64_t est_total = est_dense + est_experts + (256ULL << 20);
 
   // Deterministic override for tests / tuning (`OXIL_HYPREX_PINNED_LAYERS` + `OXIL_HYPREX_ARENA_SLOTS`).

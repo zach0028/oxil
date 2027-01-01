@@ -555,7 +555,7 @@ Qwen4StepOut oxil_metal_qwen4_prefill_chunk(
     std::uint64_t hidden_out_buf, std::uint64_t hidden_out_off, const Qwen4PrefillOpts& opts) {
   const std::uint32_t n_layers = static_cast<std::uint32_t>(plan.layers.size());
   const std::uint32_t M = static_cast<std::uint32_t>(tok_ids.size());
-  if (n_layers == 0u || caches.size() != n_layers || M == 0u || M > 512u ||
+  if (n_layers == 0u || caches.size() != n_layers || M == 0u || M > 1024u ||
       (!caps.empty() && caps.size() != n_layers) ||
       plan.hc_count == 0u || plan.hc_count > 8u || plan.final_hc.hc_lowrank + plan.hc_count > 1024u) {
     throw std::invalid_argument("oxil_metal_qwen4_prefill_chunk invalid geometry");

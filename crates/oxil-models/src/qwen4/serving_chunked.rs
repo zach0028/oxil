@@ -539,7 +539,9 @@ impl ChunkedPrefillDriver {
                     || (is_last && chunk_tokens.len() <= seam_tokens * 2);
 
                 let use_direct = model.direct_prefill_active(backend);
-                let base_cap = if use_direct {
+                let base_cap = if use_direct && model.hyprex_active() {
+                    model.direct_prefill_chunk_cap(backend)
+                } else if use_direct {
                     model
                         .live_prefill_step_tokens(backend)
                         .min(model.direct_prefill_chunk_cap(backend))

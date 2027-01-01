@@ -1,5 +1,6 @@
 //! Model definitions, configuration parsing, and MLX checkpoint loading for `oxil`.
 
+pub mod boost;
 mod chat_template;
 pub mod cohere_asr;
 mod config;

@@ -22,8 +22,10 @@ use crate::qwen4::{AttentionBranch, CaptureOptions, Qwen4MoeModel};
 
 use self::prep::alloc_opt_act;
 
-/// Maximum micro-chunk size executed inside one 74 MiB Direct Metal prefill slab.
-pub(super) const DIRECT_PREFILL_MAX_CHUNK: usize = 512;
+/// Maximum micro-chunk size executed inside one Direct Metal prefill slab (`512` full-RAM,
+/// `1024` under HYPREX to cut SSD expert sweeps 4x vs `M = 256` on 24 GB Macs).
+pub(super) const DIRECT_PREFILL_MAX_CHUNK: usize =
+    crate::boost::hyprex_plan::DIRECT_PREFILL_HYPREX_CHUNK;
 
 /// Selected backend mode for `Qwen4` prefill (`OXIL_QWEN4_PREFILL_BACKEND=mlx|direct|auto`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,23 +153,19 @@ pub(super) const fn direct_prefill_auto_eligible_for_ws(working_set_bytes: u64) 
 }
 
 impl Qwen4MoeModel {
-    /// Returns the preferred Direct Metal micro-chunk cap (`512`, or `256` on `< 20 GiB` Macs,
-    /// honoring `OXIL_PREFILL_STEP_TOKENS` clamped to `1..=512`).
+    /// Returns the preferred Direct Metal micro-chunk cap (`1024` under HYPREX on `>= 12 GiB`
+    /// working sets, `512` full-RAM on `>= 20 GiB`, `256` full-RAM on `< 20 GiB`), honoring
+    /// `OXIL_PREFILL_STEP_TOKENS` clamped to `1..=1024`.
     #[must_use]
-    #[allow(clippy::unused_self)]
     pub(super) fn direct_prefill_chunk_cap(&self, backend: &MlxBackend) -> usize {
-        if let Ok(raw) = std::env::var("OXIL_PREFILL_STEP_TOKENS")
-            && let Ok(v) = raw.trim().parse::<usize>()
-            && v > 0
-        {
-            return v.clamp(1, DIRECT_PREFILL_MAX_CHUNK);
-        }
-        let ws = backend.recommended_working_set_bytes().as_bytes();
-        if ws > 0 && ws < AUTO_DIRECT_PREFILL_MAX_WORKING_SET {
-            256
-        } else {
-            DIRECT_PREFILL_MAX_CHUNK
-        }
+        let env_override = std::env::var("OXIL_PREFILL_STEP_TOKENS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok());
+        crate::boost::hyprex_plan::choose_direct_prefill_chunk(
+            backend.recommended_working_set_bytes().as_bytes(),
+            self.hyprex_active(),
+            env_override,
+        )
     }
 
     /// Returns `true` when Direct Metal prefill is selected by policy (`OXIL_QWEN4_PREFILL_BACKEND`)

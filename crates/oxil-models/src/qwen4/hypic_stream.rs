@@ -89,7 +89,9 @@ impl Qwen4MoeModel {
         let mut last_hidden: Option<Tensor> = None;
 
         let use_direct = self.direct_prefill_active(backend);
-        let step_cap = if use_direct {
+        let step_cap = if use_direct && self.hyprex_active() {
+            self.direct_prefill_chunk_cap(backend)
+        } else if use_direct {
             self.live_prefill_step_tokens(backend)
                 .min(self.direct_prefill_chunk_cap(backend))
         } else {

@@ -26,6 +26,15 @@ void oxil_metal_hyprex_selftest() {
       if (p100.pinned_layers != 28u || p100.tiered_layers != 0u) {
         throw std::runtime_error("oxil-hyprex selftest: 100% split mismatch");
       }
+      // Verify Issue #112 ArenaFirst planner matches Qwen4 35B-A3B 24 GB sweet spot (2 pinned + 6300 slots).
+      const auto q4_24g = hyprex_plan_arena_first_split(40u, 256u, 1855000ULL, 6812ULL * 1855000ULL);
+      if (q4_24g.pinned_layers != 2u || q4_24g.tiered_layers != 38u || q4_24g.arena_slots != 6300u) {
+        throw std::runtime_error("oxil-hyprex selftest: arena-first 24G split mismatch");
+      }
+      const auto q4_tight = hyprex_plan_arena_first_split(40u, 256u, 1855000ULL, 5200ULL * 1855000ULL);
+      if (q4_tight.pinned_layers != 0u || q4_tight.tiered_layers != 40u || q4_tight.arena_slots != 5200u) {
+        throw std::runtime_error("oxil-hyprex selftest: arena-first tight split mismatch");
+      }
     }
 
     // 2. Write a synthetic unaligned multi-sub-tensor shard file and verify multi-slab

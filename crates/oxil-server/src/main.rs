@@ -105,6 +105,12 @@ struct Cli {
     /// Explicit HYPREX RAM budget cap in GiB (e.g. `18` to keep RAM free; omitted = auto).
     #[arg(long)]
     hyprex_budget_gb: Option<f64>,
+    /// Explicit HYPREX pinned MoE layer count override (e.g. `2`; omitted = auto).
+    #[arg(long)]
+    hyprex_pinned_layers: Option<u32>,
+    /// Explicit HYPREX LRU arena slot count override (e.g. `6300`; omitted = auto).
+    #[arg(long)]
+    hyprex_arena_slots: Option<u32>,
 
     /// Optional `NVMe` SSD cache directory for tiered persistent `HYPIC-Qwen4` chunks (defaults to `~/.cache/oxil-hypic`).
     #[arg(long)]
@@ -310,6 +316,14 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         _ => 0,
     };
     oxil_backend::oxil_metal::ffi_q4_hyprex::set_hyprex_policy(hyprex_off, hyprex_budget_bytes);
+    if hyprex_off {
+        oxil_backend::oxil_metal::ffi_q4_hyprex::set_hyprex_split_overrides(None, None);
+    } else {
+        oxil_backend::oxil_metal::ffi_q4_hyprex::set_hyprex_split_overrides(
+            cli.hyprex_pinned_layers,
+            cli.hyprex_arena_slots,
+        );
+    }
 
     let mut model_root = expand_tilde(&cli.model_dir);
     let home = home_dir();

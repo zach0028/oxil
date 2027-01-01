@@ -20,6 +20,7 @@ mod dispatch;
 mod doctor;
 mod fleet;
 mod gguf_pull;
+mod hyprex_config;
 mod merge;
 mod mlx;
 mod models;

@@ -91,6 +91,8 @@ pub mod raw_q4_hyprex {
 
         fn oxil_metal_hyprex_set_policy(disabled: bool, budget_bytes: u64);
 
+        fn oxil_metal_hyprex_set_split_overrides(pinned_layers: i32, arena_slots: i32);
+
         fn oxil_metal_hyprex_is_disabled() -> bool;
 
         fn oxil_metal_q4_hyprex_plan(
@@ -118,6 +120,14 @@ pub use raw_q4_hyprex::{
 /// Applies uniformly to both Mistral 5 and Qwen 4 engines; `budget_bytes = 0` keeps auto sizing.
 pub fn set_hyprex_policy(disabled: bool, budget_bytes: u64) {
     raw_q4_hyprex::oxil_metal_hyprex_set_policy(disabled, budget_bytes);
+}
+
+/// Configures explicit HYPREX split overrides (`--hyprex-pinned-layers`, `--hyprex-arena-slots`).
+/// `None` preserves env-var / automatic planner behavior.
+pub fn set_hyprex_split_overrides(pinned_layers: Option<u32>, arena_slots: Option<u32>) {
+    let p = pinned_layers.map_or(-1, |v| i32::try_from(v).unwrap_or(i32::MAX));
+    let s = arena_slots.map_or(-1, |v| i32::try_from(v).unwrap_or(i32::MAX));
+    raw_q4_hyprex::oxil_metal_hyprex_set_split_overrides(p, s);
 }
 
 /// Returns `true` when HYPREX SSD tiering is disabled via `--hyprex off` or `OXIL_NO_HYPREX=1`.
@@ -197,7 +207,16 @@ mod tests {
         assert!(budgeted.tiered_layers > 0);
         assert!(budgeted.arena_slots > 0);
 
+        // Explicit split overrides (`--hyprex-pinned-layers 2 --hyprex-arena-slots 6300`) win.
+        set_hyprex_split_overrides(Some(2), Some(6300));
+        let overridden = qwen4_hyprex_plan(40, 256, 1_855_000, 2 * 1024 * 1024 * 1024, true);
+        assert!(overridden.enabled);
+        assert_eq!(overridden.pinned_layers, 2);
+        assert_eq!(overridden.tiered_layers, 38);
+        assert_eq!(overridden.arena_slots, 6300);
+
         // Restore auto default so subsequent tests in this process see normal env/auto behavior.
+        set_hyprex_split_overrides(None, None);
         set_hyprex_policy(false, 0);
     }
 }

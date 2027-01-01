@@ -12,6 +12,7 @@ use crate::discover::{
     expand_tilde, find_server_bin, home_dir, is_mistral5_dir, lsof_listener_pid, pid_alive,
     read_log_tail, resolve_model_dir, send_signal,
 };
+use crate::hyprex_config;
 use crate::mlx::inject_mlx_library_path;
 use crate::update;
 use crate::user_config;
@@ -47,6 +48,10 @@ pub struct ServerConfig {
     pub hyprex: String,
     /// Optional explicit HYPREX RAM budget cap in GiB (`None` = auto).
     pub hyprex_budget_gb: Option<f64>,
+    /// Optional explicit HYPREX pinned MoE layer count (`None` = auto).
+    pub hyprex_pinned_layers: Option<u32>,
+    /// Optional explicit HYPREX LRU arena slot count (`None` = auto).
+    pub hyprex_arena_slots: Option<u32>,
     /// `NVMe` SSD cache + PID/log directory.
     pub cache_dir: PathBuf,
     /// Optional memory ceiling override in GiB (`None` = auto ~85% unified RAM).
@@ -138,6 +143,12 @@ impl ServerConfig {
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1024.0)
             .or(saved.hyprex_budget_gb);
+        let hyprex_pinned_layers = env_str("OXIL_HYPREX_PINNED_LAYERS")
+            .and_then(|s| s.parse::<u32>().ok())
+            .or(saved.hyprex_pinned_layers);
+        let hyprex_arena_slots = env_str("OXIL_HYPREX_ARENA_SLOTS")
+            .and_then(|s| s.parse::<u32>().ok())
+            .or(saved.hyprex_arena_slots);
         let cache_dir = env_str("OXIL_SSD_CACHE_DIR")
             .or(saved.ssd_cache_dir)
             .map_or_else(
@@ -177,6 +188,8 @@ impl ServerConfig {
             ssd_max_gb,
             hyprex,
             hyprex_budget_gb,
+            hyprex_pinned_layers,
+            hyprex_arena_slots,
             cache_dir,
             memory_ceiling_gib,
             allow_local_media,
@@ -442,7 +455,7 @@ pub(crate) fn parse_env_bool(key: &str) -> Option<bool> {
     }
 }
 
-fn has_cli_flag(extra_args: &[String], flag: &str) -> bool {
+pub(crate) fn has_cli_flag(extra_args: &[String], flag: &str) -> bool {
     extra_args.iter().any(|arg| {
         arg == flag
             || arg
@@ -577,12 +590,7 @@ pub(crate) fn build_server_args(
     if !has_cli_flag(extra_args, "--hyprex") {
         args.extend(["--hyprex".to_owned(), cfg.hyprex.clone()]);
     }
-    if cfg.hyprex != "off"
-        && !has_cli_flag(extra_args, "--hyprex-budget-gb")
-        && let Some(gb) = cfg.hyprex_budget_gb
-    {
-        args.extend(["--hyprex-budget-gb".to_owned(), format!("{gb}")]);
-    }
+    hyprex_config::append_hyprex_args(&mut args, cfg, &model_dir, extra_args);
     if !skip_qwen_flags
         && cfg.no_dflash
         && !has_cli_flag(extra_args, "--no-dflash")

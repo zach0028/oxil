@@ -45,16 +45,6 @@ std::uint64_t parse_env_slab_override_q4() noexcept {
   return 0ULL;
 }
 
-bool parse_env_u32_q4(const char* name, std::uint32_t& out) noexcept {
-  const char* v = std::getenv(name);
-  if (!v || v[0] == '\0') return false;
-  char* end = nullptr;
-  const unsigned long val = std::strtoul(v, &end, 10);
-  if (end == v || *end != '\0') return false;
-  out = static_cast<std::uint32_t>(val);
-  return true;
-}
-
 id<MTLComputePipelineState> get_q4_hyprex_pre_pso(
     const char* fn, bool act_is_f16, std::uint32_t bits_r, std::uint32_t gs_r) {
   static std::mutex mu;
@@ -137,17 +127,28 @@ Q4HyprexPlanOut oxil_metal_q4_hyprex_plan(
   const std::uint64_t explicit_budget = hyprex_policy_budget_bytes();
   std::uint32_t explicit_pinned = 0u;
   std::uint32_t explicit_slots = 0u;
-  const bool has_explicit_pinned = parse_env_u32_q4("OXIL_HYPREX_PINNED_LAYERS", explicit_pinned);
-  const bool has_explicit_slots = parse_env_u32_q4("OXIL_HYPREX_ARENA_SLOTS", explicit_slots);
+  const bool has_explicit_pinned = hyprex_policy_pinned_layers(explicit_pinned);
+  const bool has_explicit_slots = hyprex_policy_arena_slots(explicit_slots);
 
   if (has_explicit_pinned || has_explicit_slots) {
     const std::uint32_t pinned = has_explicit_pinned
         ? std::min<std::uint32_t>(explicit_pinned, total_moe_layers - 1u)
         : 0u;
     const std::uint32_t tiered = total_moe_layers - pinned;
-    const std::uint32_t slots = has_explicit_slots
-        ? std::min<std::uint32_t>(explicit_slots, tiered * experts_per_layer)
-        : (tiered * experts_per_layer) / 2u;
+    std::uint32_t slots = (tiered * experts_per_layer) / 2u;
+    if (has_explicit_slots) {
+      slots = std::min<std::uint32_t>(explicit_slots, tiered * experts_per_layer);
+    } else if (explicit_budget > 0ULL) {
+      const std::uint64_t reserve_b =
+          (explicit_budget < (1ULL << 30)) ? 0ULL : (dflash_overhead + (512ULL << 20));
+      const std::uint64_t fixed_b = est_dense_bytes + reserve_b;
+      const std::uint64_t exp_b = (explicit_budget > fixed_b) ? (explicit_budget - fixed_b) : 0ULL;
+      const std::uint64_t total_sl = exp_b / expert_slot_bytes;
+      const std::uint64_t pin_sl = std::uint64_t(pinned) * std::uint64_t(experts_per_layer);
+      const std::uint64_t rem_sl = (total_sl > pin_sl) ? (total_sl - pin_sl) : 0ULL;
+      slots = static_cast<std::uint32_t>(
+          std::min<std::uint64_t>(rem_sl, std::uint64_t(tiered) * std::uint64_t(experts_per_layer)));
+    }
     out.enabled = true;
     out.pinned_layers = pinned;
     out.tiered_layers = tiered;
@@ -180,8 +181,14 @@ Q4HyprexPlanOut oxil_metal_q4_hyprex_plan(
   const std::uint64_t expert_budget =
       (total_budget > fixed_need) ? (total_budget - fixed_need) : 0ULL;
 
-  const HyprexSplitPlan split = hyprex_plan_asymmetric_split(
-      total_moe_layers, experts_per_layer, expert_slot_bytes, expert_budget);
+  const char* legacy_plan_env = std::getenv("OXIL_HYPREX_LEGACY_PLAN");
+  const bool use_legacy_plan =
+      (legacy_plan_env != nullptr && legacy_plan_env[0] != '\0' && legacy_plan_env[0] != '0');
+  const HyprexSplitPlan split = use_legacy_plan
+      ? hyprex_plan_asymmetric_split(
+            total_moe_layers, experts_per_layer, expert_slot_bytes, expert_budget)
+      : hyprex_plan_arena_first_split(
+            total_moe_layers, experts_per_layer, expert_slot_bytes, expert_budget);
   if (split.tiered_layers == 0u) {
     return out;
   }
