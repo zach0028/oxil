@@ -365,9 +365,17 @@ impl<'a> ParsedMkkvView<'a> {
             Self::resolve_limit_env("MONGRELKV_MAX_BLOB_BYTES", default_blob, hard_blob)?;
         let max_decoded_bytes =
             Self::resolve_limit_env("MONGRELKV_MAX_DECODED_BYTES", default_decoded, hard_decoded)?;
+        let format_cap_hint = |var_name: &str, required: usize, hard_max: usize| -> String {
+            if required > hard_max {
+                format!("exceeds hard maximum {hard_max} bytes")
+            } else {
+                format!("set {var_name} to at least {required} to override")
+            }
+        };
         if bytes.len() > max_blob_bytes {
+            let hint = format_cap_hint("MONGRELKV_MAX_BLOB_BYTES", bytes.len(), hard_blob);
             return Err(OxilMongrelKvError::Validation(format!(
-                "MKKV blob length {} exceeds limit {max_blob_bytes} (set MONGRELKV_MAX_BLOB_BYTES to override)",
+                "MKKV blob length {} exceeds limit {max_blob_bytes} ({hint})",
                 bytes.len()
             )));
         }
@@ -452,26 +460,23 @@ impl<'a> ParsedMkkvView<'a> {
             };
 
         let mut expanded_fp32_bytes = 0usize;
-        let mut check_expanded = |head_dim: u16| -> Result<(), OxilMongrelKvError> {
-            let n_el = (n_tokens as usize)
-                .checked_mul(usize::from(n_kv_heads))
-                .and_then(|v| v.checked_mul(usize::from(head_dim)))
-                .ok_or_else(|| {
-                    OxilMongrelKvError::Validation("MKKV element count overflow".into())
+        let accumulate_expanded =
+            |expanded_fp32_bytes: &mut usize, head_dim: u16| -> Result<(), OxilMongrelKvError> {
+                let n_el = (n_tokens as usize)
+                    .checked_mul(usize::from(n_kv_heads))
+                    .and_then(|v| v.checked_mul(usize::from(head_dim)))
+                    .ok_or_else(|| {
+                        OxilMongrelKvError::Validation("MKKV element count overflow".into())
+                    })?;
+                let layer_fp32 = n_el.checked_mul(8).ok_or_else(|| {
+                    OxilMongrelKvError::Validation("MKKV expanded FP32 byte size overflow".into())
                 })?;
-            let layer_fp32 = n_el.checked_mul(8).ok_or_else(|| {
-                OxilMongrelKvError::Validation("MKKV expanded FP32 byte size overflow".into())
-            })?;
-            expanded_fp32_bytes = expanded_fp32_bytes.checked_add(layer_fp32).ok_or_else(|| {
-                OxilMongrelKvError::Validation("MKKV total expanded FP32 overflow".into())
-            })?;
-            if expanded_fp32_bytes > max_decoded_bytes {
-                return Err(OxilMongrelKvError::Validation(format!(
-                    "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} (set MONGRELKV_MAX_DECODED_BYTES to override)"
-                )));
-            }
-            Ok(())
-        };
+                *expanded_fp32_bytes =
+                    expanded_fp32_bytes.checked_add(layer_fp32).ok_or_else(|| {
+                        OxilMongrelKvError::Validation("MKKV total expanded FP32 overflow".into())
+                    })?;
+                Ok(())
+            };
 
         let mut pos = MKKV_HEADER_BYTES;
         let mut layers = Vec::with_capacity(n_layers);
@@ -573,7 +578,7 @@ impl<'a> ParsedMkkvView<'a> {
                             "MKKV layer {layer_id} descriptor lengths ({k_len}/{v_len}/{k_scale_len}/{v_scale_len}) != expected ({exp_data_len}/{exp_data_len}/{exp_scale_len}/{exp_scale_len})"
                         )));
                     }
-                    check_expanded(head_dim)?;
+                    accumulate_expanded(&mut expanded_fp32_bytes, head_dim)?;
                     let k_data = take_slice(&mut pos, k_len, "k_data")?;
                     let v_data = take_slice(&mut pos, v_len, "v_data")?;
                     let k_scales_f16 = take_slice(&mut pos, k_scale_len, "k_scales_f16")?;
@@ -593,6 +598,16 @@ impl<'a> ParsedMkkvView<'a> {
                     return Err(OxilMongrelKvError::Validation(format!(
                         "MKKV trailing bytes after payload: {} unexpected byte(s)",
                         bytes.len() - pos
+                    )));
+                }
+                if expanded_fp32_bytes > max_decoded_bytes {
+                    let hint = format_cap_hint(
+                        "MONGRELKV_MAX_DECODED_BYTES",
+                        expanded_fp32_bytes,
+                        hard_decoded,
+                    );
+                    return Err(OxilMongrelKvError::Validation(format!(
+                        "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} ({hint})"
                     )));
                 }
                 Ok(Self {
@@ -698,7 +713,7 @@ impl<'a> ParsedMkkvView<'a> {
                             "MKKV v2 layer {layer_id} descriptor lengths ({k_len}/{v_len}/{k_scale_len}/{v_scale_len}) != expected ({exp_data_len}/{exp_data_len}/{exp_scale_len}/{exp_scale_len})"
                         )));
                     }
-                    check_expanded(head_dim)?;
+                    accumulate_expanded(&mut expanded_fp32_bytes, head_dim)?;
                     let k_data = take_slice(&mut pos, k_len, "k_data")?;
                     let v_data = take_slice(&mut pos, v_len, "v_data")?;
                     let k_scales_f16 = take_slice(&mut pos, k_scale_len, "k_scales_f16")?;
@@ -718,6 +733,16 @@ impl<'a> ParsedMkkvView<'a> {
                     return Err(OxilMongrelKvError::Validation(format!(
                         "MKKV v2 trailing bytes after payload: {} unexpected byte(s)",
                         bytes.len() - pos
+                    )));
+                }
+                if expanded_fp32_bytes > max_decoded_bytes {
+                    let hint = format_cap_hint(
+                        "MONGRELKV_MAX_DECODED_BYTES",
+                        expanded_fp32_bytes,
+                        hard_decoded,
+                    );
+                    return Err(OxilMongrelKvError::Validation(format!(
+                        "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} ({hint})"
                     )));
                 }
                 Ok(Self {
