@@ -313,6 +313,37 @@ pub(crate) struct ParsedMkkvView<'a> {
 }
 
 impl<'a> ParsedMkkvView<'a> {
+    fn resolve_limit_env(
+        var_name: &str,
+        default_bytes: usize,
+        hard_max: usize,
+    ) -> Result<usize, OxilMongrelKvError> {
+        match std::env::var(var_name) {
+            Ok(raw) => {
+                if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(OxilMongrelKvError::Validation(format!(
+                        "{var_name} must be a positive base-10 integer byte count"
+                    )));
+                }
+                let parsed = raw.parse::<usize>().map_err(|_| {
+                    OxilMongrelKvError::Validation(format!(
+                        "{var_name} value '{raw}' exceeds supported integer range"
+                    ))
+                })?;
+                if parsed == 0 || parsed > hard_max {
+                    return Err(OxilMongrelKvError::Validation(format!(
+                        "{var_name} ({parsed}) must be in 1..={hard_max}"
+                    )));
+                }
+                Ok(parsed)
+            }
+            Err(std::env::VarError::NotPresent) => Ok(default_bytes),
+            Err(std::env::VarError::NotUnicode(_)) => Err(OxilMongrelKvError::Validation(format!(
+                "{var_name} must be valid UTF-8 ASCII digits"
+            ))),
+        }
+    }
+
     /// Parses and validates all header/descriptor/size/expanded-budget invariants zero-copy.
     ///
     /// Tensor element numeric validation is performed once during fused dequantization or via
@@ -321,9 +352,22 @@ impl<'a> ParsedMkkvView<'a> {
         bytes: &'a [u8],
         strict_bolt_geometry: bool,
     ) -> Result<Self, OxilMongrelKvError> {
-        if bytes.len() > MAX_MKKV_BLOB_BYTES {
+        let default_blob = (1024usize * 1024 * 1024).max(MAX_MKKV_BLOB_BYTES);
+        #[cfg(target_pointer_width = "64")]
+        let (default_decoded, hard_blob, hard_decoded) = (
+            4usize * 1024 * 1024 * 1024,
+            4usize * 1024 * 1024 * 1024,
+            16usize * 1024 * 1024 * 1024,
+        );
+        #[cfg(not(target_pointer_width = "64"))]
+        let (default_decoded, hard_blob, hard_decoded) = (usize::MAX, usize::MAX, usize::MAX);
+        let max_blob_bytes =
+            Self::resolve_limit_env("MONGRELKV_MAX_BLOB_BYTES", default_blob, hard_blob)?;
+        let max_decoded_bytes =
+            Self::resolve_limit_env("MONGRELKV_MAX_DECODED_BYTES", default_decoded, hard_decoded)?;
+        if bytes.len() > max_blob_bytes {
             return Err(OxilMongrelKvError::Validation(format!(
-                "MKKV blob length {} exceeds limit {MAX_MKKV_BLOB_BYTES}",
+                "MKKV blob length {} exceeds limit {max_blob_bytes} (set MONGRELKV_MAX_BLOB_BYTES to override)",
                 bytes.len()
             )));
         }
@@ -421,9 +465,9 @@ impl<'a> ParsedMkkvView<'a> {
             expanded_fp32_bytes = expanded_fp32_bytes.checked_add(layer_fp32).ok_or_else(|| {
                 OxilMongrelKvError::Validation("MKKV total expanded FP32 overflow".into())
             })?;
-            if expanded_fp32_bytes > MAX_MKKV_BLOB_BYTES {
+            if expanded_fp32_bytes > max_decoded_bytes {
                 return Err(OxilMongrelKvError::Validation(format!(
-                    "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {MAX_MKKV_BLOB_BYTES}"
+                    "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} (set MONGRELKV_MAX_DECODED_BYTES to override)"
                 )));
             }
             Ok(())
