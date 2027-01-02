@@ -34,6 +34,7 @@ pub(crate) async fn messages_handler(
         .as_ref()
         .map_or(0, |e| e.model_info().max_context_tokens);
     crate::validate::validate_anthropic_request(&req, max_ctx)?;
+    let mongrel_kv = crate::mongrelkv::resolve_qwen4_anthropic(&state, &req).await?;
     let (all_tools, constraint) = resolve_anthropic_constraint(
         req.tools,
         req.tool_choice.as_ref(),
@@ -65,11 +66,19 @@ pub(crate) async fn messages_handler(
     let msg_id = format!("msg_oxil_{}", req_id.0);
     let cancel = CancellationToken::new();
 
-    let effort = resolve_anthropic_effort(
-        req.thinking.as_ref(),
-        req.output_config.as_ref(),
-        state.defaults.reasoning_effort,
-    );
+    if mongrel_kv.is_some() {
+        crate::mongrelkv::reject_anthropic_thinking_for_mongrel_kv(&req)?;
+    }
+    let effort = if mongrel_kv.is_some() {
+        ReasoningEffort::Off
+    } else {
+        resolve_anthropic_effort(
+            req.thinking.as_ref(),
+            req.output_config.as_ref(),
+            state.defaults.reasoning_effort,
+        )
+    };
+    let preserve_thinking = mongrel_kv.is_none();
     let sampling = state.defaults.resolve_sampling(
         effort,
         req.temperature,
@@ -85,10 +94,11 @@ pub(crate) async fn messages_handler(
             messages,
             tools: tool_split.prompt_tools,
             reasoning_effort: effort,
-            preserve_thinking: true,
+            preserve_thinking,
             max_tokens: req.max_tokens,
             sampling,
             constraint,
+            mongrel_kv,
             cancel: cancel.clone(),
         })
         .await

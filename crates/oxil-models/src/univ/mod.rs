@@ -8,6 +8,7 @@ mod gguf_spec;
 mod gguf_tokenizer;
 mod hot_pool;
 mod loader;
+mod mongrelkv;
 #[allow(dead_code)]
 mod sample;
 mod sessions;
@@ -34,6 +35,7 @@ pub use hot_pool::{
     UnivPreparedBatchSlot, UnivYieldOutcome, default_univ_hot_pool_bytes, default_univ_hot_slots,
     default_univ_max_batch_size,
 };
+pub use mongrelkv::universal_target_geometry;
 pub use sessions::UnivSessionManager;
 pub use solo::{GlimmerStreamRouter, SoloLoopStop, UnivDecodeState, sample_univ_batch_row};
 pub use spec::{UnivDFlashConfig, UnivFamily, UnivLayerSchedule, UniversalConfig};

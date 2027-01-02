@@ -322,6 +322,7 @@ pub(crate) async fn m5_anthropic_messages_handler(
     CompatJson(req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
     crate::validate::validate_anthropic_request(&req, state.model.config.max_position_embeddings)?;
+    crate::mongrelkv::resolve_mistral5_anthropic(&state, &req).await?;
     let (all_tools, constraint) = resolve_anthropic_constraint(
         req.tools,
         req.tool_choice.as_ref(),

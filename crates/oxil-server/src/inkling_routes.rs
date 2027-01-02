@@ -57,6 +57,7 @@ pub struct InklingAppState {
 pub fn build_inkling_router(state: Arc<InklingAppState>) -> Router {
     Router::new()
         .route("/health", get(inkling_health))
+        .route("/props", get(inkling_props_handler))
         .route("/v1/models", get(inkling_list_models))
         .route("/v1/models/{*id}", get(inkling_get_model))
         .route("/v1/chat/completions", post(inkling_chat_completions))
@@ -215,6 +216,15 @@ async fn inkling_health(State(state): State<Arc<InklingAppState>>) -> Json<Value
     }))
 }
 
+async fn inkling_props_handler(
+    State(state): State<Arc<InklingAppState>>,
+) -> Json<oxil_mongrelkv::MongrelKvProps> {
+    Json(crate::mongrelkv::inkling_props(
+        state.info.model_id.clone(),
+        state.info.architecture.clone(),
+    ))
+}
+
 async fn inkling_list_models(
     State(state): State<Arc<InklingAppState>>,
 ) -> Json<ModelsListResponse> {
@@ -334,6 +344,7 @@ async fn inkling_chat_completions(
     CompatJson(mut req): CompatJson<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
     crate::validate::validate_openai_request(&req, state.info.max_context_tokens)?;
+    crate::mongrelkv::reject_inkling_mongrelkv_openai(&req)?;
     reject_inkling_capabilities(
         &state.info.model_id,
         req.speculative.as_ref(),
@@ -424,6 +435,7 @@ async fn inkling_anthropic_messages(
     CompatJson(mut req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
     crate::validate::validate_anthropic_request(&req, state.info.max_context_tokens)?;
+    crate::mongrelkv::reject_inkling_mongrelkv_anthropic(&req)?;
     reject_inkling_capabilities(
         &state.info.model_id,
         req.speculative.as_ref(),

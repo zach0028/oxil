@@ -35,6 +35,7 @@ pub(crate) async fn chat_completions_handler(
         .as_ref()
         .map_or(0, |e| e.model_info().max_context_tokens);
     crate::validate::validate_openai_request(&req, max_ctx)?;
+    let mongrel_kv = crate::mongrelkv::resolve_qwen4_openai(&state, &req).await?;
     let messages = convert_messages(&req.messages)?;
     let messages =
         enrich_messages_async(messages, AudioEnrichOptions::qwen4(state.allow_local_media)).await?;
@@ -61,8 +62,19 @@ pub(crate) async fn chat_completions_handler(
     let cancel = CancellationToken::new();
 
     let (enable_thinking, req_effort) = req.resolve_reasoning_controls();
-    let effort = state.defaults.resolve_effort(enable_thinking, req_effort);
-    let preserve_thinking = req.resolve_preserve_thinking();
+    if mongrel_kv.is_some() {
+        crate::mongrelkv::reject_openai_thinking_for_mongrel_kv(&req, enable_thinking, req_effort)?;
+    }
+    let effort = if mongrel_kv.is_some() {
+        oxil_models::ReasoningEffort::Off
+    } else {
+        state.defaults.resolve_effort(enable_thinking, req_effort)
+    };
+    let preserve_thinking = if mongrel_kv.is_some() {
+        false
+    } else {
+        req.resolve_preserve_thinking()
+    };
     let presence_penalty = req.resolve_presence_penalty();
     let max_tokens = req.effective_max_tokens();
     let stop_sequences = match req.stop {
@@ -89,6 +101,7 @@ pub(crate) async fn chat_completions_handler(
             max_tokens,
             sampling,
             constraint,
+            mongrel_kv,
             cancel: cancel.clone(),
         })
         .await

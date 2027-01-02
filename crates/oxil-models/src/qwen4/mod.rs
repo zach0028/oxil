@@ -38,6 +38,7 @@ mod hypic_probe;
 mod hypic_stream;
 mod hyprex;
 mod moe;
+mod mongrelkv;
 mod mrope;
 mod mtp;
 mod mtp_decode;
@@ -100,6 +101,10 @@ pub use gguf_config::{is_qwen4_gguf, is_qwen4_gguf_arch};
 pub use hot_mtp::{HotMtpSnap, HotMtpState};
 pub use hot_snap::HotSessionSnapshot;
 pub use hypic::{HypicPrefillReport, HypicRecordStats};
+pub use mongrelkv::{
+    hydrate_qwen4_cache_from_mhsp, prefill_qwen4_from_mhsp, qwen4_target_geometry,
+    scrub_qwen4_cache,
+};
 pub use mrope::{
     MropePositions, VisualGrid, build_mrope_positions, compute_interleaved_mrope_cos_sin,
 };
@@ -478,7 +483,8 @@ impl Qwen4MoeModel {
     }
 
     /// Returns whether this model's activation tensors use `F16` (`true`) instead of `BF16`.
-    pub(crate) fn act_is_f16(&self, backend: &MlxBackend) -> bool {
+    #[must_use]
+    pub fn act_is_f16(&self, backend: &MlxBackend) -> bool {
         backend
             .inspect_metal_buf(&self.hyper_connection_mixer.hc_norm)
             .is_ok_and(|info| info.dtype == 1)

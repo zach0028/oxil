@@ -68,6 +68,8 @@ pub struct ServerConfig {
     pub default_top_k: Option<usize>,
     /// Optional default `presence_penalty` override.
     pub default_presence_penalty: Option<f32>,
+    /// Optional opt-in MongrelKV allowlisted directory (`$OXIL_MONGREL_KV_DIR`).
+    pub mongrel_kv_dir: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -173,6 +175,7 @@ impl ServerConfig {
         let default_presence_penalty = env_str("OXIL_DEFAULT_PRESENCE_PENALTY")
             .and_then(|s| s.parse().ok())
             .or(saved.presence_penalty);
+        let mongrel_kv_dir = env_str("OXIL_MONGREL_KV_DIR").map(|s| expand_tilde(&s));
         Self {
             host,
             port,
@@ -198,6 +201,7 @@ impl ServerConfig {
             default_top_p,
             default_top_k,
             default_presence_penalty,
+            mongrel_kv_dir,
         }
     }
 
@@ -631,6 +635,14 @@ pub(crate) fn build_server_args(
     if let Some(pp) = cfg.default_presence_penalty {
         args.extend(["--default-presence-penalty".to_owned(), pp.to_string()]);
     }
+    if let Some(ref mk_dir) = cfg.mongrel_kv_dir
+        && !has_cli_flag(extra_args, "--enable-mongrel-kv-dir")
+    {
+        args.extend([
+            "--enable-mongrel-kv-dir".to_owned(),
+            mk_dir.to_string_lossy().into_owned(),
+        ]);
+    }
     args.extend(extra_args.iter().cloned());
     Ok(args)
 }
@@ -705,6 +717,14 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--default-presence-penalty", "1.5"])
         );
+
+        cfg.mongrel_kv_dir = Some(PathBuf::from("/tmp/mk-pages"));
+        let mk_flag = "--enable-mongrel-kv-dir";
+        let args_mk = build_server_args(&cfg, &[]).unwrap_or_default();
+        assert!(args_mk.windows(2).any(|w| w == [mk_flag, "/tmp/mk-pages"]));
+        let ov = [mk_flag.to_owned(), "/tmp/mk-override".to_owned()];
+        let args_ov = build_server_args(&cfg, &ov).unwrap_or_default();
+        assert_eq!(args_ov.iter().filter(|a| *a == mk_flag).count(), 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }

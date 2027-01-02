@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/oxil-metal",
     "crates/oxil-backend",
+    "crates/oxil-mongrelkv",
     "crates/oxil-kv",
     "crates/oxil-models",
     "crates/oxil-engine",
@@ -42,10 +43,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 oxil-metal = { path = "crates/oxil-metal" }
 oxil-backend = { path = "crates/oxil-backend" }
+oxil-mongrelkv = { path = "crates/oxil-mongrelkv" }
 oxil-kv = { path = "crates/oxil-kv" }
 oxil-models = { path = "crates/oxil-models" }
 oxil-engine = { path = "crates/oxil-engine" }
 oxil-fleet = { path = "crates/oxil-fleet" }
+mongrelkv = { git = "https://github.com/visorcraft/MongrelKV", tag = "v1.0.0" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

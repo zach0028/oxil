@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 blake3.workspace = true
 oxil-backend.workspace = true
+oxil-mongrelkv.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

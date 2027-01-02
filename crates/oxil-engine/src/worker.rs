@@ -358,7 +358,10 @@ fn worker_main(
                 let pending_guard = PendingGuard::adopt(Arc::clone(&rt.pending_chats));
                 // If another request is already queued behind this one and continuous batching is
                 // enabled, jump straight into `BatchScheduler` (skipping `B == 1` speculative setup).
-                if rt.max_batch_size > 1 && rt.pending_chats.load(Ordering::Acquire) > 1 {
+                if rt.max_batch_size > 1
+                    && rt.pending_chats.load(Ordering::Acquire) > 1
+                    && job.req.mongrel_kv.is_none()
+                {
                     let mut initial = VecDeque::new();
                     initial.push_back(PendingJob {
                         job,

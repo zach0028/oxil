@@ -8,6 +8,7 @@
 use std::sync::atomic::Ordering;
 
 use oxil_backend::{ComputeBackend, TokenId};
+use oxil_kv::ChunkReuseMode;
 use oxil_models::{ChunkedPrefillDone, ChunkedPrefillDriver, DFlashKvRing, Qwen4Tokenizer};
 
 use crate::batch_slot::{ActiveSlot, finalize_slot};
@@ -18,6 +19,7 @@ use crate::hot_prefill::planned_ssd_prefix_tokens;
 use crate::runtime::WorkerRuntime;
 use crate::telemetry::CacheSummary;
 use crate::types::{EngineError, GenerationEvent};
+use crate::worker::WorkerJob;
 
 /// Number of decode steps executed per prefill micro-chunk while at least one stream is decoding
 /// and another stream is still prefilling (keeps multi-agent ITL smooth at 10-25 tok/s).
@@ -271,6 +273,31 @@ pub(crate) const fn decode_first_prefill_budget(
     } else {
         base_budget
     }
+}
+
+/// Returns the total tokens matching exact chunk prefix boundaries in `rt.store`.
+pub(crate) fn exact_cached_prefix(rt: &WorkerRuntime, chunks: &[Vec<TokenId>]) -> usize {
+    if chunks.is_empty() {
+        return 0;
+    }
+    let refs: Vec<&[TokenId]> = chunks.iter().map(Vec::as_slice).collect();
+    rt.store
+        .plan(&rt.cache_namespace, &refs)
+        .iter()
+        .take_while(|p| p.mode == ChunkReuseMode::ExactPrefixBoundary)
+        .map(|p| p.token_len)
+        .sum()
+}
+
+/// Estimates prompt length in tokens from UTF-8 character counts before tokenization.
+pub(crate) fn rough_prompt_tokens_estimate(job: &WorkerJob, max_ctx: usize) -> usize {
+    let chars: usize = job
+        .req
+        .messages
+        .iter()
+        .map(|m| m.content.len() + m.reasoning_content.as_deref().map_or(0, str::len))
+        .sum();
+    (chars / 3).saturating_add(64).min(max_ctx)
 }
 
 /// Checks for premature bare EOS on tool turns or `<think>` repetition loops on a batched slot,

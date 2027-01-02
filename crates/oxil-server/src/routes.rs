@@ -117,6 +117,8 @@ pub struct AppState {
     pub defaults: ServerDefaults,
     /// Whether local filesystem / `file://` media paths are permitted for image/video/audio inputs.
     pub allow_local_media: bool,
+    /// Optional opt-in MongrelKV server policy (`None` when `--enable-mongrel-kv-dir` is unset).
+    pub mongrel_kv: Option<Arc<oxil_mongrelkv::MongrelKvServerConfig>>,
 }
 
 /// JSON payload returned by `GET /health`.
@@ -251,6 +253,12 @@ impl IntoResponse for ApiError {
                 "invalid_request",
                 None,
             ),
+            EngineError::CodedInvalidRequest { code, .. } => (
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                *code,
+                None,
+            ),
             EngineError::ModelNotFound(_) => (
                 StatusCode::NOT_FOUND,
                 "not_found_error",
@@ -303,20 +311,22 @@ impl IntoResponse for ApiError {
 
 /// Builds the Axum HTTP router for `oxil-server` (64 MiB JSON cap for base64 images/videos + CORS).
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/health", get(health_handler))
-        .route("/v1/models", get(list_models_handler))
-        .route("/v1/models/{*id}", get(get_model_handler))
-        .route("/v1/chat/completions", post(chat_completions_handler))
-        .route(
-            "/v1/responses",
-            post(crate::responses::qwen4_responses_handler),
-        )
-        .route("/v1/messages", post(messages_handler))
-        .route("/v1/messages/count_tokens", post(count_tokens_handler))
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
-        .layer(middleware::from_fn(cors_middleware))
-        .with_state(state)
+    crate::mongrelkv::mount_qwen4_mongrelkv_routes(
+        Router::new()
+            .route("/health", get(health_handler))
+            .route("/v1/models", get(list_models_handler))
+            .route("/v1/models/{*id}", get(get_model_handler))
+            .route("/v1/chat/completions", post(chat_completions_handler))
+            .route(
+                "/v1/responses",
+                post(crate::responses::qwen4_responses_handler),
+            )
+            .route("/v1/messages", post(messages_handler))
+            .route("/v1/messages/count_tokens", post(count_tokens_handler)),
+    )
+    .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+    .layer(middleware::from_fn(cors_middleware))
+    .with_state(state)
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {

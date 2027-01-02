@@ -37,6 +37,7 @@ pub use m5_index::M5StoreStats;
 pub use m5_nvme_store::M5NvmeStore;
 pub use matcher::{ChunkMatcher, PlannerConfig};
 pub use nvme_store::NvmeTier;
+pub use oxil_mongrelkv::{CacheIsolationToken, escape_standard_cache_key};
 pub use pre_rope_store::{
     CompressedQsaPayload, PreRopeChunk, QsaCompressed, QsaLayerChunk, RopeSplitTq4Payload,
 };

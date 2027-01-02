@@ -277,6 +277,8 @@ pub(crate) fn init_runtime(
         hyprex_active: model.hyprex_active(),
         max_batch_size,
         load_secs: t0.elapsed().as_secs_f64(),
+        qwen4_geometry: Some(model.mongrelkv_geometry()),
+        act_is_f16: model.act_is_f16(&backend),
     };
     let hyprex_arc = model.hyprex_handle_arc();
     let runtime = WorkerRuntime {
