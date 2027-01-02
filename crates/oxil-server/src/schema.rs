@@ -186,6 +186,12 @@ pub struct ChatCompletionRequest {
     /// Optional unflattened `extra_body` wrapper sent by clients that do not hoist extra fields.
     #[serde(default)]
     pub extra_body: Option<ChatExtraBody>,
+    /// Optional single MongrelKV binary page spec (requires `--enable-mongrel-kv-dir`).
+    #[serde(default)]
+    pub mongrel_kv_page: Option<oxil_mongrelkv::MongrelKvPageSpec>,
+    /// Optional ordered MongrelKV binary page list (requires `--enable-mongrel-kv-dir`).
+    #[serde(default)]
+    pub mongrel_kv_pages: Option<Vec<oxil_mongrelkv::MongrelKvPageSpec>>,
     /// Optional speculative-decoding request marker (unsupported on Inkling 2).
     #[serde(default)]
     pub speculative: Option<Value>,
@@ -400,6 +406,12 @@ pub struct ChatExtraBody {
     /// Nested `presence_penalty`.
     #[serde(default)]
     pub presence_penalty: Option<f32>,
+    /// Nested single MongrelKV binary page spec.
+    #[serde(default)]
+    pub mongrel_kv_page: Option<oxil_mongrelkv::MongrelKvPageSpec>,
+    /// Nested ordered MongrelKV binary page list.
+    #[serde(default)]
+    pub mongrel_kv_pages: Option<Vec<oxil_mongrelkv::MongrelKvPageSpec>>,
     /// Nested speculative-decoding request marker.
     #[serde(default)]
     pub speculative: Option<Value>,

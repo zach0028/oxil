@@ -28,6 +28,7 @@ mod hot_prefill;
 mod media_cache;
 mod media_predecode;
 mod memory;
+mod mongrelkv_prefill;
 mod reclaim;
 mod runtime;
 mod sampler;

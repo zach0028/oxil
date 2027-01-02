@@ -112,7 +112,15 @@ pub(crate) fn translate_responses_request(
             "`/v1/responses` request requires an `input` field".into(),
         ))
     })?;
-    append_input_messages(input, &mut messages)?;
+    let has_mongrel_kv = obj.contains_key("mongrel_kv_page")
+        || obj.contains_key("mongrel_kv_pages")
+        || obj
+            .get("extra_body")
+            .and_then(Value::as_object)
+            .is_some_and(|e| {
+                e.contains_key("mongrel_kv_page") || e.contains_key("mongrel_kv_pages")
+            });
+    append_input_messages(input, &mut messages, has_mongrel_kv)?;
     if messages.is_empty() {
         return Err(ApiError(EngineError::InvalidRequest(
             "`input` must produce at least one message".into(),
@@ -171,6 +179,8 @@ pub(crate) fn translate_responses_request(
         "preserve_thinking",
         "chat_template_kwargs",
         "extra_body",
+        "mongrel_kv_page",
+        "mongrel_kv_pages",
     ] {
         if let Some(val) = obj.get(key)
             && !val.is_null()
@@ -188,7 +198,11 @@ pub(crate) fn translate_responses_request(
     Ok((req, want_stream))
 }
 
-fn append_input_messages(input: &Value, out: &mut Vec<Value>) -> Result<(), ApiError> {
+fn append_input_messages(
+    input: &Value,
+    out: &mut Vec<Value>,
+    preserve_all_non_text: bool,
+) -> Result<(), ApiError> {
     match input {
         Value::String(text) => {
             out.push(json!({ "role": "user", "content": text }));
@@ -283,7 +297,10 @@ fn append_input_messages(input: &Value, out: &mut Vec<Value>) -> Result<(), ApiE
                     }
                     _ => {
                         let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
-                        let content = convert_responses_content(obj.get("content"));
+                        let content = convert_responses_content(
+                            obj.get("content"),
+                            preserve_all_non_text || role == "system" || role == "developer",
+                        );
                         let mut msg = json!({ "role": role, "content": content });
                         if role == "assistant"
                             && let (Some(r), Some(m)) =
@@ -323,7 +340,7 @@ fn extract_reasoning_item_text(obj: &Map<String, Value>) -> String {
     acc
 }
 
-fn convert_responses_content(raw: Option<&Value>) -> Value {
+fn convert_responses_content(raw: Option<&Value>, preserve_non_text: bool) -> Value {
     match raw {
         None | Some(Value::Null) => Value::String(String::new()),
         Some(Value::String(s)) => Value::String(s.clone()),
@@ -349,6 +366,8 @@ fn convert_responses_content(raw: Option<&Value>) -> Value {
                     "input_image" | "image_url" => {
                         if let Some(url) = obj.get("image_url") {
                             mapped.push(json!({ "type": "image_url", "image_url": url }));
+                        } else if preserve_non_text {
+                            mapped.push(json!({ "type": kind }));
                         }
                     }
                     "input_audio" => {
@@ -360,11 +379,16 @@ fn convert_responses_content(raw: Option<&Value>) -> Value {
                                 "type": "input_audio",
                                 "input_audio": { "data": data, "format": fmt }
                             }));
+                        } else if preserve_non_text {
+                            mapped.push(json!({ "type": kind }));
                         }
                     }
                     _ => {
                         if let Some(text) = obj.get("text").and_then(Value::as_str) {
                             mapped.push(json!({ "type": "text", "text": text }));
+                        } else if preserve_non_text {
+                            let tag = if kind.is_empty() { "unknown" } else { kind };
+                            mapped.push(json!({ "type": tag }));
                         }
                     }
                 }

@@ -57,6 +57,12 @@ pub struct AnthropicMessagesRequest {
     /// Optional output configuration (`{ "effort": "low" | "medium" | "high" | "max" }`).
     #[serde(default)]
     pub output_config: Option<AnthropicOutputConfig>,
+    /// Optional single MongrelKV binary page spec (requires `--enable-mongrel-kv-dir`).
+    #[serde(default)]
+    pub mongrel_kv_page: Option<oxil_mongrelkv::MongrelKvPageSpec>,
+    /// Optional ordered MongrelKV binary page list (requires `--enable-mongrel-kv-dir`).
+    #[serde(default)]
+    pub mongrel_kv_pages: Option<Vec<oxil_mongrelkv::MongrelKvPageSpec>>,
     /// Optional speculative-decoding request marker (unsupported on Inkling 2).
     #[serde(default)]
     pub speculative: Option<Value>,

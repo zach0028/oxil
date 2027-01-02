@@ -13,9 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use oxil_backend::TokenId;
-use oxil_engine::{
-    MemoryGuard, current_disk_read_bytes, current_phys_footprint, macos_vm_pressure_level,
-};
+use oxil_engine::{MemoryGuard, current_phys_footprint};
 use oxil_models::{
     AudioEnrichOptions, ChatMessage, M5HotPoolConfig, M5ImageGrid, M5MultimodalPrompt,
     Mistral5KvMode, Mistral5LoadOptions, Mistral5Model, Mistral5SampleParams,
@@ -59,6 +57,8 @@ pub struct Mistral5AppState {
     pub allow_local_media: bool,
     /// Optional `telemetry.jsonl` sink for `oxil stats` and `oxil status --watch`.
     pub telemetry_path: Option<PathBuf>,
+    /// Optional opt-in MongrelKV server policy (`None` when disabled).
+    pub mongrel_kv: Option<Arc<oxil_mongrelkv::MongrelKvServerConfig>>,
 }
 
 const fn m5_effort_label(effort: ReasoningEffort) -> &'static str {
@@ -73,6 +73,7 @@ const fn m5_effort_label(effort: ReasoningEffort) -> &'static str {
 impl Mistral5AppState {
     /// Creates a new shared Mistral 5 server state with `HotSessionPool`, continuous batching,
     /// and optional persistent `M5S1` NVMe store.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         model_id: String,
         model: Mistral5Model,
@@ -81,6 +82,7 @@ impl Mistral5AppState {
         defaults: ServerDefaults,
         allow_local_media: bool,
         max_batch_size: usize,
+        mongrel_kv: Option<Arc<oxil_mongrelkv::MongrelKvServerConfig>>,
     ) -> Result<Self, oxil_models::ModelError> {
         let telemetry_path = pool_cfg
             .ssd_cache_dir
@@ -98,6 +100,7 @@ impl Mistral5AppState {
             defaults,
             allow_local_media,
             telemetry_path,
+            mongrel_kv,
         })
     }
 
@@ -350,6 +353,7 @@ pub async fn serve_mistral5(
     pool_cfg: M5HotPoolConfig,
     memory_guard: MemoryGuard,
     defaults: ServerDefaults,
+    mongrel_kv: Option<Arc<oxil_mongrelkv::MongrelKvServerConfig>>,
 ) -> Result<(), Box<dyn Error>> {
     let model_id = model_root
         .file_name()
@@ -423,6 +427,7 @@ pub async fn serve_mistral5(
         defaults,
         allow_local_media,
         max_batch_size,
+        mongrel_kv,
     )?);
     let listener = TcpListener::bind((host, port)).await?;
     let addr = listener.local_addr()?;
@@ -446,43 +451,23 @@ pub async fn serve_mistral5(
 
 /// Builds the Axum router serving Mistral 5 over Direct Metal 4 (`OpenAI` + Anthropic + CORS).
 pub fn build_mistral5_router(state: Arc<Mistral5AppState>) -> Router {
-    Router::new()
-        .route("/health", get(m5_health_handler))
-        .route("/stats", get(m5_health_handler))
-        .route("/v1/models", get(m5_models_handler))
-        .route("/v1/models/{*id}", get(m5_get_model_handler))
-        .route("/v1/chat/completions", post(m5_chat_handler))
-        .route(
-            "/v1/responses",
-            post(crate::responses::m5_responses_handler),
-        )
-        .route("/v1/messages", post(m5_anthropic_messages_handler))
-        .route("/v1/messages/count_tokens", post(count_tokens_handler))
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
-        .layer(middleware::from_fn(cors_middleware))
-        .with_state(state)
-}
-
-async fn m5_health_handler(State(state): State<Arc<Mistral5AppState>>) -> Json<serde_json::Value> {
-    let (pool, batch, phys) = (
-        state.sessions.pool_stats(),
-        state.batch.stats(),
-        current_phys_footprint().as_bytes(),
-    );
-    let p = crate::health_diag::direct_pressure_label(
-        &state.memory_guard,
-        phys,
-        macos_vm_pressure_level(),
-    );
-    Json(crate::health_diag::m5_health_payload(
-        p,
-        &state.model_id,
-        &state.model,
-        phys,
-        current_disk_read_bytes(),
-        &pool,
-        &batch,
-    ))
+    crate::mongrelkv::mount_mistral5_mongrelkv_routes(
+        Router::new()
+            .route("/health", get(crate::health_diag::m5_health_handler))
+            .route("/stats", get(crate::health_diag::m5_health_handler))
+            .route("/v1/models", get(m5_models_handler))
+            .route("/v1/models/{*id}", get(m5_get_model_handler))
+            .route("/v1/chat/completions", post(m5_chat_handler))
+            .route(
+                "/v1/responses",
+                post(crate::responses::m5_responses_handler),
+            )
+            .route("/v1/messages", post(m5_anthropic_messages_handler))
+            .route("/v1/messages/count_tokens", post(count_tokens_handler)),
+    )
+    .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+    .layer(middleware::from_fn(cors_middleware))
+    .with_state(state)
 }
 
 fn m5_model_summary(state: &Mistral5AppState) -> ModelSummary {
@@ -538,6 +523,7 @@ pub(crate) async fn m5_chat_handler(
     CompatJson(req): CompatJson<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
     crate::validate::validate_openai_request(&req, state.model.config.max_position_embeddings)?;
+    crate::mongrelkv::resolve_mistral5_openai(&state, &req).await?;
     let messages = convert_messages(&req.messages)?;
     let (tools, constraint) = resolve_openai_constraint(
         req.tools.clone(),

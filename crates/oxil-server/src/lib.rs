@@ -15,6 +15,8 @@ mod mistral5_batch_mtp;
 mod mistral5_constrained;
 mod mistral5_routes;
 mod mistral5_sse;
+pub mod mongrelkv;
+mod mongrelkv_think;
 mod openai;
 pub mod quantize;
 mod responses;
@@ -32,6 +34,7 @@ pub use inkling_routes::{
     InklingAppState, build_inkling_router, is_inkling2_dir, serve_inkling, serve_inkling_checked,
 };
 pub use mistral5_routes::{Mistral5AppState, build_mistral5_router, serve_mistral5};
+pub use mongrelkv::MongrelKvCliArgs;
 pub use routes::{
     ApiError, AppState, HealthResponse, ModelSummary, ModelsListResponse, ServerDefaults,
     build_router,

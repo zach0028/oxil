@@ -8,14 +8,14 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 
 use oxil_backend::{ComputeBackend, TokenId};
-use oxil_kv::ChunkReuseMode;
 use oxil_models::{
     BatchLogitsMode, Qwen4Cache, Qwen4MoeModel, apply_preserve_thinking, collect_message_media,
 };
 use tokio::sync::mpsc;
 
 use crate::batch_hot::{
-    DECODE_BURST_WHILE_PREFILLING, decode_first_prefill_budget, run_demoted_dflash_slot,
+    DECODE_BURST_WHILE_PREFILLING, decode_first_prefill_budget, exact_cached_prefix,
+    rough_prompt_tokens_estimate, run_demoted_dflash_slot,
 };
 use crate::batch_slot::{
     ActiveSlot, InflightPrefill, PrefillDriverKind, apply_sampled_token, finalize_slot,
@@ -111,6 +111,17 @@ pub(crate) fn run_batch_until_drained(
                 }
                 let slots_left = rt.max_batch_size.saturating_sub(active.len());
                 if slots_left == 0 || pending.is_empty() {
+                    break;
+                }
+                if let Some(ran) = crate::mongrelkv_prefill::try_run_pending_mongrelkv(
+                    rt,
+                    &mut pending,
+                    !active.is_empty(),
+                    &mut had_any_media,
+                ) {
+                    if ran {
+                        continue;
+                    }
                     break;
                 }
                 if pending.len() >= 2 && slots_left >= 2 {
@@ -457,19 +468,6 @@ fn job_chunks_and_prefix(rt: &mut WorkerRuntime, job: &WorkerJob) -> (Vec<Vec<To
     (chunks, cached)
 }
 
-fn exact_cached_prefix(rt: &WorkerRuntime, chunks: &[Vec<TokenId>]) -> usize {
-    if chunks.is_empty() {
-        return 0;
-    }
-    let refs: Vec<&[TokenId]> = chunks.iter().map(Vec::as_slice).collect();
-    rt.store
-        .plan(&rt.cache_namespace, &refs)
-        .iter()
-        .take_while(|p| p.mode == ChunkReuseMode::ExactPrefixBoundary)
-        .map(|p| p.token_len)
-        .sum()
-}
-
 fn make_active_producer(rt: &mut WorkerRuntime, ip: &InflightPrefill) -> Option<ActiveProducer> {
     if !matches!(ip.driver, PrefillDriverKind::Text(_))
         || ip.flat_tokens.len() < MIN_COALESCE_PREFIX_TOKENS
@@ -502,7 +500,8 @@ fn coalesce_and_bypass(
         .min(oxil_models::DIRECT_BATCH_MAX_STREAMS);
     let (mut short_q, mut kept) = (VecDeque::new(), VecDeque::with_capacity(pending.len()));
     while let Some(p) = pending.pop_front() {
-        if !collect_message_media(&p.job.req.messages).is_empty() {
+        if p.job.req.mongrel_kv.is_some() || !collect_message_media(&p.job.req.messages).is_empty()
+        {
             kept.push_back(p);
             continue;
         }
@@ -577,16 +576,6 @@ fn choose_prefill_tick_budget(rt: &WorkerRuntime, active_empty: bool) -> usize {
     }
 }
 
-fn rough_prompt_tokens_estimate(job: &WorkerJob, max_ctx: usize) -> usize {
-    let chars: usize = job
-        .req
-        .messages
-        .iter()
-        .map(|m| m.content.len() + m.reasoning_content.as_deref().map_or(0, str::len))
-        .sum();
-    (chars / 3).saturating_add(64).min(max_ctx)
-}
-
 fn gather_packable_prefills(
     rt: &mut WorkerRuntime,
     pending: &mut VecDeque<PendingJob>,
@@ -598,6 +587,9 @@ fn gather_packable_prefills(
     let mut group: Vec<InflightPrefill> = Vec::with_capacity(max_streams.min(pending.len()));
     let (mut packed_tokens, mut reserved_bytes, mut parked) = (0usize, 0u64, None);
     while group.len() < max_streams && !pending.is_empty() {
+        if pending[0].job.req.mongrel_kv.is_some() {
+            break;
+        }
         let est_prompt = rough_prompt_tokens_estimate(&pending[0].job, rt.max_context_tokens);
         let est_bytes =
             est_stream_cache_bytes(est_prompt, pending[0].job.req.max_tokens.max(1), rt.kv_mode);

@@ -78,24 +78,28 @@ pub struct UniversalAppState {
     pub defaults: ServerDefaults,
     /// Whether local filesystem / `file://` media paths are permitted.
     pub allow_local_media: bool,
+    /// Optional opt-in MongrelKV server policy (`None` when disabled).
+    pub mongrel_kv: Option<Arc<oxil_mongrelkv::MongrelKvServerConfig>>,
 }
 
 /// Builds the Axum router serving OpenAI + Anthropic endpoints for a Universal Direct Metal 4 model.
 pub fn build_universal_router(state: Arc<UniversalAppState>) -> Router {
-    Router::new()
-        .route("/health", get(univ_health))
-        .route("/v1/models", get(univ_list_models))
-        .route("/v1/models/{*id}", get(univ_get_model))
-        .route("/v1/chat/completions", post(univ_chat_completions))
-        .route(
-            "/v1/responses",
-            post(crate::responses::univ_responses_handler),
-        )
-        .route("/v1/messages", post(univ_anthropic_messages))
-        .route("/v1/messages/count_tokens", post(count_tokens_handler))
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
-        .layer(middleware::from_fn(cors_middleware))
-        .with_state(state)
+    crate::mongrelkv::mount_univ_mongrelkv_routes(
+        Router::new()
+            .route("/health", get(univ_health))
+            .route("/v1/models", get(univ_list_models))
+            .route("/v1/models/{*id}", get(univ_get_model))
+            .route("/v1/chat/completions", post(univ_chat_completions))
+            .route(
+                "/v1/responses",
+                post(crate::responses::univ_responses_handler),
+            )
+            .route("/v1/messages", post(univ_anthropic_messages))
+            .route("/v1/messages/count_tokens", post(count_tokens_handler)),
+    )
+    .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+    .layer(middleware::from_fn(cors_middleware))
+    .with_state(state)
 }
 
 /// Loads a Universal Direct Metal 4 checkpoint (+ optional `DFlash2` drafter) and serves HTTP
@@ -112,6 +116,7 @@ pub async fn serve_universal(
     pool_cfg: UnivHotPoolConfig,
     memory_guard: MemoryGuard,
     defaults: ServerDefaults,
+    mongrel_kv: Option<Arc<oxil_mongrelkv::MongrelKvServerConfig>>,
 ) -> Result<(), Box<dyn Error>> {
     let model_dir_owned = model_dir.to_path_buf();
     let dflash_dir_owned = dflash_dir.map(Path::to_path_buf);
@@ -166,6 +171,7 @@ pub async fn serve_universal(
         memory_guard,
         defaults,
         allow_local_media,
+        mongrel_kv,
     });
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = TcpListener::bind(addr).await?;
@@ -313,11 +319,7 @@ fn build_oxil_metrics(out: &UniversalGenOutcome) -> OxilMetricsJson {
     }
 }
 
-#[allow(clippy::too_many_lines)]
-pub(crate) async fn univ_chat_completions(
-    State(state): State<Arc<UniversalAppState>>,
-    CompatJson(mut req): CompatJson<ChatCompletionRequest>,
-) -> Result<Response, ApiError> {
+fn admit_univ_request(state: &UniversalAppState) -> Result<(), ApiError> {
     crate::health_diag::admit_direct_request(
         &state.memory_guard,
         state.batch.stats().active_requests,
@@ -325,8 +327,17 @@ pub(crate) async fn univ_chat_completions(
             state.sessions.evict_idle_slots(hard);
         },
     )
-    .map_err(ApiError)?;
+    .map_err(ApiError)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn univ_chat_completions(
+    State(state): State<Arc<UniversalAppState>>,
+    CompatJson(mut req): CompatJson<ChatCompletionRequest>,
+) -> Result<Response, ApiError> {
+    admit_univ_request(&state)?;
     crate::validate::validate_openai_request(&req, state.max_context_tokens)?;
+    crate::mongrelkv::resolve_universal_openai(&state, &req).await?;
     let messages = convert_messages(&req.messages)?;
     reject_unsupported_visual_media(&messages, &state.model_id, &state.architecture)?;
     let messages = enrich_messages_async(
@@ -620,15 +631,9 @@ async fn univ_anthropic_messages(
     State(state): State<Arc<UniversalAppState>>,
     CompatJson(mut req): CompatJson<AnthropicMessagesRequest>,
 ) -> Result<Response, ApiError> {
-    crate::health_diag::admit_direct_request(
-        &state.memory_guard,
-        state.batch.stats().active_requests,
-        |hard| {
-            state.sessions.evict_idle_slots(hard);
-        },
-    )
-    .map_err(ApiError)?;
+    admit_univ_request(&state)?;
     crate::validate::validate_anthropic_request(&req, state.max_context_tokens)?;
+    crate::mongrelkv::resolve_universal_anthropic(&state, &req).await?;
     let (all_tools, _constraint) = resolve_anthropic_constraint(
         std::mem::take(&mut req.tools),
         req.tool_choice.as_ref(),

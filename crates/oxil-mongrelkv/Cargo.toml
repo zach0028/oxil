@@ -1,0 +1,26 @@
+[package]
+name = "oxil-mongrelkv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Fail-closed MongrelKV (MKKV v1/v2, MHSP v1/v2, CHSP v1/v2) policy, hydration, prefix-cache isolation, and HTTP validation for oxil."
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+mongrelkv.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+tokio.workspace = true

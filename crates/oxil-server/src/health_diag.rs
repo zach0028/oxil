@@ -6,12 +6,16 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::Json;
+use axum::extract::State;
 use oxil_backend::ByteBudget;
 use oxil_engine::{
     EngineError, MemoryGuard, MemoryPressureLevel, current_disk_read_bytes, current_phys_footprint,
+    macos_vm_pressure_level,
 };
 use serde::Serialize;
 
@@ -640,6 +644,27 @@ pub fn univ_health_payload(
         obj.extend(gpu_queue_fields());
     }
     body
+}
+
+/// Shared `/health` and `/stats` handler for Mistral 5 Direct Metal 4 servers.
+pub(crate) async fn m5_health_handler(
+    State(state): State<Arc<crate::mistral5_routes::Mistral5AppState>>,
+) -> Json<serde_json::Value> {
+    let (pool, batch, phys) = (
+        state.sessions.pool_stats(),
+        state.batch.stats(),
+        current_phys_footprint().as_bytes(),
+    );
+    let p = direct_pressure_label(&state.memory_guard, phys, macos_vm_pressure_level());
+    Json(m5_health_payload(
+        p,
+        &state.model_id,
+        &state.model,
+        phys,
+        current_disk_read_bytes(),
+        &pool,
+        &batch,
+    ))
 }
 
 #[cfg(test)]

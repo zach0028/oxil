@@ -64,6 +64,7 @@ impl Qwen4MoeModel {
                 let enc = vt.encode_patches(backend, &zeros, [1, merge, merge])?;
                 backend.eval(&enc)?;
             }
+            self.warmup_mongrelkv_ops(backend, kv_mode)?;
             backend.synchronize()?;
             backend.clear_cache();
             return Ok(t0.elapsed().as_secs_f64());
@@ -184,6 +185,9 @@ impl Qwen4MoeModel {
             let enc = vt.encode_patches(backend, &zeros, [1, merge, merge])?;
             backend.eval(&enc)?;
         }
+
+        // 7. Pre-compile MLX/Metal MongrelKV hydration & CoW detach ops on tiny synthetic shapes.
+        self.warmup_mongrelkv_ops(backend, kv_mode)?;
 
         drop(slots);
         backend.synchronize()?;

@@ -188,6 +188,10 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     gpu_timing: bool,
 
+    /// Opt-in MongrelKV binary page allowlist and security verification policy.
+    #[command(flatten)]
+    mongrel_kv: oxil_server::MongrelKvCliArgs,
+
     /// Metal 4 GPU-wait/abandon threshold in seconds (`1..=600`; default 60, or `OXIL_M4_WAIT_TIMEOUT_SECS`).
     /// A wait that crosses it fails the request fast (HTTP 503 `gpu_stall`) and demotes new streams to Metal 3.
     #[arg(long)]
@@ -327,6 +331,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
 
     let mut model_root = expand_tilde(&cli.model_dir);
     let home = home_dir();
+    cli.mongrel_kv.reject_adapter(cli.adapter.is_some())?;
     if !cli.no_load
         && let Some(ref adapter_raw) = cli.adapter
     {
@@ -458,11 +463,13 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             pool_cfg,
             memory_guard,
             build_server_defaults(&cli),
+            cli.mongrel_kv.build_config(&model_root)?,
         )
         .await;
     }
 
     if !cli.no_load && is_inkling2_dir(&model_root) {
+        cli.mongrel_kv.reject_inkling()?;
         return serve_inkling_checked(
             &model_root,
             &cli.host,
@@ -542,19 +549,22 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             univ_pool_cfg,
             memory_guard,
             build_server_defaults(&cli),
+            cli.mongrel_kv.build_config(&model_root)?,
         )
         .await;
     }
 
-    let (engine, mlx_version) = if cli.no_load {
+    let (engine, mlx_version, mongrel_kv) = if cli.no_load {
         let backend = MlxBackend::new()?;
         log_metal_runtime_caps(&backend);
-        (None, backend.version())
+        let mk = cli.mongrel_kv.build_config(&model_root)?;
+        (None, backend.version(), mk)
     } else {
         let backend_probe = MlxBackend::new()?;
         log_metal_runtime_caps(&backend_probe);
         let ckpt = resolve_checkpoint_dir(&model_root)?;
         if is_inkling2_dir(&ckpt) {
+            cli.mongrel_kv.reject_inkling()?;
             return serve_inkling_checked(
                 &ckpt,
                 &cli.host,
@@ -568,6 +578,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             .await;
         }
         let (ckpt_dir, is_direct_fitq) = oxil_models::split_fitq_file_path(&ckpt);
+        let qwen4_mongrel_kv = cli.mongrel_kv.build_config(ckpt_dir)?;
         let ckpt_is_fitq = is_direct_fitq || has_fitq_file(ckpt_dir);
         let parsed_cfg = ModelConfig::from_dir(ckpt_dir).ok();
         let ckpt_bits = parsed_cfg
@@ -701,7 +712,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
             "model loaded and Quest Metal shaders pre-warmed"
         );
         let ver = info_meta.mlx_version.clone();
-        (Some(eng), ver)
+        (Some(eng), ver, qwen4_mongrel_kv)
     };
 
     let defaults = build_server_defaults(&cli);
@@ -732,6 +743,7 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
         engine,
         defaults,
         allow_local_media,
+        mongrel_kv,
     });
 
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse()?;
