@@ -529,10 +529,17 @@ pub(crate) fn emit_post_bench_notices(
             format_swap_warning(delta, ple_offload, ram_gb, dual_drafters)
         );
     }
+    let hyprex_active = before.hyprex.is_some() || after.is_some_and(|a| a.hyprex.is_some());
     if let Some(disk_mb) = disk_read_delta_mb
         && disk_mb > 512.0
     {
-        eprintln!("\n[!] {}", format_disk_thrash_warning(disk_mb));
+        if hyprex_active {
+            eprintln!(
+                "\n[i] HYPREX streamed +{disk_mb:.0} MB of tiered MoE experts from NVMe SSD during this benchmark (expected when experts are SSD-tiered)."
+            );
+        } else {
+            eprintln!("\n[!] {}", format_disk_thrash_warning(disk_mb));
+        }
     }
     for w in collect_post_bench_warnings(before, after) {
         eprintln!("\n[!] {w}");

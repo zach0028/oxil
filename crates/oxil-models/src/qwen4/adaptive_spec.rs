@@ -432,7 +432,7 @@ where
             }
             if evict.is_active() {
                 let st = model.hyprex_stats();
-                evict.observe_hyprex(st.hits, st.misses);
+                evict.observe_step(st.hits, st.misses, accepted, active_props);
             }
             if used_lookup {
                 if is_stochastic {

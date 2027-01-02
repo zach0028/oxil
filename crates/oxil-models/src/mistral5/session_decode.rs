@@ -596,7 +596,7 @@ impl Mistral5SessionManager {
             if evict.is_active()
                 && let Ok(st) = self.model.hyprex_stats()
             {
-                evict.observe_hyprex(st.hits, st.misses);
+                evict.observe_step(st.hits, st.misses, accepted_drafts, drafts.len());
             }
 
             let committed_slice = &verify_buf[..accepted_in_verify];

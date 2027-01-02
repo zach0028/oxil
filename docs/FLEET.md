@@ -46,6 +46,7 @@ Each seat:
 | `mem_gb` | yes | Scheduler memory budget in GiB. |
 | `draft_dir` | no | `DFlash2` draft checkpoint directory (`--dflash-dir`). |
 | `engine` | yes | `oxil` in v1 (spawns `oxil-server`). |
+| `think` | no | Optional boolean shorthand (`true` -> `--default-reasoning high`, `false` -> `--default-reasoning off`). Rejected if `flags` also sets `--default-reasoning`. |
 | `flags` | no | Extra `oxil-server` flags appended verbatim. Managed flags are rejected. |
 | `warm_tokens` | no | Warmup completion length after wake; `0` disables warmup. |
 

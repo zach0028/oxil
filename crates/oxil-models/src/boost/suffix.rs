@@ -12,10 +12,12 @@
 //!   wall-clock speed guard (`sam_ms_per_tok < l1_ms * 0.95`) so eager multi-token verify never
 //!   regresses against the compiled `L = 1` `DecodeRunner`.
 //!
-//! Env kill-switches for A/B benchmarking:
+//! Env flags for A/B benchmarking:
 //! - `OXIL_NO_DEEP_SAM=1`: reverts Mistral 5 SAM to legacy `v0.3.13` `max_props = 3` (no deep SAM,
 //!   no hybrid MTP+SAM).
-//! - `OXIL_INKLING_NO_SAM=1`: disables SAM speculative decode on Inkling 2.
+//! - `OXIL_INKLING_SAM=1`: opts into experimental 0-ULP Inkling 2 SAM decode (off by default until
+//!   Inkling 2 gains a compiled multi-token `L > 1` + direct multi-row `lm_head` path, as eager
+//!   `L > 1` measured 33.9 vs 41.2 tok/s on M1 Max).
 
 use std::sync::OnceLock;
 
@@ -75,12 +77,12 @@ pub fn deep_sam_disabled() -> bool {
     })
 }
 
-/// Returns `true` when `OXIL_INKLING_NO_SAM=1|true|on` disables Inkling 2 SAM decode.
+/// Returns `true` when `OXIL_INKLING_SAM=1|true|on` explicitly opts into Inkling 2 SAM decode.
 #[must_use]
-pub fn inkling_sam_disabled() -> bool {
-    static DISABLED: OnceLock<bool> = OnceLock::new();
-    *DISABLED.get_or_init(|| {
-        std::env::var("OXIL_INKLING_NO_SAM").is_ok_and(|v| {
+pub fn inkling_sam_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("OXIL_INKLING_SAM").is_ok_and(|v| {
             let s = v.trim();
             s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
         })
@@ -335,13 +337,14 @@ pub struct InklingSamController {
 
 impl InklingSamController {
     /// Seeds a lossless SAM controller from the prompt tail and first generated token.
+    /// Opt-in via `OXIL_INKLING_SAM=1` until Inkling 2 has a compiled `L > 1` verify kernel.
     #[must_use]
     pub fn new(prompt_ids: &[u32], first_tok: u32, max_tokens: usize, greedy: bool) -> Self {
         Self::with_enabled(
             prompt_ids,
             first_tok,
             max_tokens,
-            greedy && !inkling_sam_disabled(),
+            greedy && inkling_sam_enabled(),
         )
     }
 

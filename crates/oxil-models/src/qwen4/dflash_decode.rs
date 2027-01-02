@@ -262,7 +262,7 @@ impl DFlash2DraftModel {
             }
             if evict.is_active() {
                 let st = model.hyprex_stats();
-                evict.observe_hyprex(st.hits, st.misses);
+                evict.observe_step(st.hits, st.misses, accepted, active_props);
             }
 
             // Emit to `on_token` BEFORE committing so mid-block EOS/stop rolls back any

@@ -72,6 +72,9 @@ pub struct HealthInfo {
     /// Metal 4 GPU waits that crossed the 30 s warning threshold since process start (`PR #71`).
     #[serde(default)]
     pub gpu_stalls_total: u64,
+    /// Active HYPREX SSD-tiered MoE expert telemetry (`Some` when HYPREX is active).
+    #[serde(default)]
+    pub hyprex: Option<serde_json::Value>,
 }
 
 /// Additive performance flight-recorder payload returned by `oxil-server` `>= 0.2.10`.
