@@ -3730,3 +3730,147 @@ fn scope8_bf16_accepts_none_manifest_quant_alias_via_single_dirfd_bundle()
     assert_eq!(m.layers.len(), 5);
     Ok(())
 }
+
+#[test]
+#[allow(clippy::cast_precision_loss)]
+fn qwen4_gdn_v_head_mod_hk_permutation_matches_gguf_layout_and_fails_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Exact parity with `oxil-models/src/qwen4/gdn.rs::layout_tests` (`HK=2, HV=6`).
+    let (hk, hv, dk, dv, dconv_minus_1) = (2usize, 6usize, 4usize, 3usize, 3usize);
+    let qk_dim = 2 * hk * dk;
+    let conv_dim = qk_dim + hv * dv;
+    let mut conv_hf = vec![0.0_f32; dconv_minus_1 * conv_dim];
+    for row in 0..dconv_minus_1 {
+        let base = row * conv_dim;
+        for c in 0..qk_dim {
+            conv_hf[base + c] = 1000.0 * (row as f32) + (c as f32) + 0.5;
+        }
+        for h in 0..hv {
+            for d in 0..dv {
+                conv_hf[base + qk_dim + h * dv + d] =
+                    10_000.0 * (row as f32) + 100.0 * (h as f32) + (d as f32);
+            }
+        }
+    }
+    let conv_gguf = oxil_mongrelkv::permute_qwen4_gdn_conv_v_head_mod_hk(
+        &conv_hf,
+        dconv_minus_1,
+        hk,
+        hv,
+        dk,
+        dv,
+    )?;
+    // Canonical `gguf_idx = g * HK + kh` <- `hf_idx = kh * v_per_k + g` for HK=2, HV=6:
+    let expected_perm = [0usize, 3, 1, 4, 2, 5];
+    for row in 0..dconv_minus_1 {
+        let base = row * conv_dim;
+        assert_eq!(
+            &conv_gguf[base..base + qk_dim],
+            &conv_hf[base..base + qk_dim]
+        );
+        for (hv_g, &hv_hf) in expected_perm.iter().enumerate() {
+            let g_off = base + qk_dim + hv_g * dv;
+            let hf_off = base + qk_dim + hv_hf * dv;
+            assert_eq!(&conv_gguf[g_off..g_off + dv], &conv_hf[hf_off..hf_off + dv]);
+        }
+    }
+
+    let head_elems = dv * dk;
+    let mut rec_hf = vec![0.0_f32; hv * head_elems];
+    for h in 0..hv {
+        for e in 0..head_elems {
+            rec_hf[h * head_elems + e] = 100.0 * (h as f32) + (e as f32);
+        }
+    }
+    let rec_gguf =
+        oxil_mongrelkv::permute_qwen4_gdn_recurrent_v_head_mod_hk(&rec_hf, hk, hv, dv, dk)?;
+    for (hv_g, &hv_hf) in expected_perm.iter().enumerate() {
+        let g_off = hv_g * head_elems;
+        let hf_off = hv_hf * head_elems;
+        assert_eq!(
+            &rec_gguf[g_off..g_off + head_elems],
+            &rec_hf[hf_off..hf_off + head_elems]
+        );
+    }
+
+    // 2. Qwen4-35B-A3B production head ratio (`HK=16, HV=32`, `v_per_k=2`):
+    //    first 16 GGUF heads take even HF heads (0, 2, ..., 30); next 16 take odd HF heads (1, 3, ..., 31).
+    let rec32_hf: Vec<f32> = (0..(32 * 4)).map(|i| (i / 4) as f32).collect();
+    let rec32_gguf =
+        oxil_mongrelkv::permute_qwen4_gdn_recurrent_v_head_mod_hk(&rec32_hf, 16, 32, 2, 2)?;
+    for hv_g in 0..32usize {
+        let expected_hf = if hv_g < 16 {
+            2 * hv_g
+        } else {
+            2 * (hv_g - 16) + 1
+        };
+        assert_eq!(
+            rec32_gguf[hv_g * 4].to_bits(),
+            (expected_hf as f32).to_bits()
+        );
+    }
+
+    // 3. Fail closed on non-divisible head ratios and mismatched buffer lengths.
+    assert!(matches!(
+        oxil_mongrelkv::permute_qwen4_gdn_conv_v_head_mod_hk(&conv_hf, dconv_minus_1, 4, 6, dk, dv),
+        Err(OxilMongrelKvError::Validation(_))
+    ));
+    assert!(matches!(
+        oxil_mongrelkv::permute_qwen4_gdn_conv_v_head_mod_hk(
+            &conv_hf[..conv_hf.len() - 1],
+            dconv_minus_1,
+            hk,
+            hv,
+            dk,
+            dv
+        ),
+        Err(OxilMongrelKvError::Validation(_))
+    ));
+    assert!(matches!(
+        oxil_mongrelkv::permute_qwen4_gdn_recurrent_v_head_mod_hk(&rec_hf, 0, hv, dv, dk),
+        Err(OxilMongrelKvError::Validation(_))
+    ));
+    assert!(matches!(
+        oxil_mongrelkv::permute_qwen4_gdn_recurrent_v_head_mod_hk(
+            &rec_hf[..rec_hf.len() - 1],
+            hk,
+            hv,
+            dv,
+            dk
+        ),
+        Err(OxilMongrelKvError::Validation(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn base_fingerprint_auto_loads_sibling_for_direct_gguf_file_path()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDirGuard::new("gguf_fp")?;
+    let gguf_path = tmp.path().join("Qwen4-35B-A3B-Q4_K_M.gguf");
+    fs::write(&gguf_path, b"GGUF")?;
+    let expected_vo = "a".repeat(64);
+    let fp_json = format!(
+        r#"{{"schema":"mindfall.base_vo_fingerprint.v2","vo_basis_sha256":"{expected_vo}","is_oscar_rv_folded":true}}"#
+    );
+    fs::write(tmp.path().join("mindfall_base_fingerprint.json"), fp_json)?;
+
+    let mut cfg = MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+    let loaded = cfg.load_model_dir_base_fingerprint(&gguf_path)?;
+    assert!(loaded.is_some());
+    assert_eq!(
+        cfg.expected_base_fingerprint.as_deref(),
+        Some(expected_vo.as_str())
+    );
+    assert_eq!(cfg.expected_is_oscar_rv_folded, Some(true));
+
+    // Explicit conflicting fingerprint must still fail closed when loading via direct `.gguf` file.
+    let mut conflict_cfg =
+        MongrelKvServerConfig::from_allowed_dirs(vec![tmp.path().to_path_buf()])?;
+    conflict_cfg.expected_base_fingerprint = Some("b".repeat(64));
+    assert!(matches!(
+        conflict_cfg.load_model_dir_base_fingerprint(&gguf_path),
+        Err(OxilMongrelKvError::Security(_))
+    ));
+    Ok(())
+}

@@ -1,21 +1,23 @@
 //! Qwen4 `MHSP` v1/v2 hybrid recurrent-state hydration, bounded MLX hydrated-cache LRU,
 //! startup op warmup, and zero-scrubbing for [`Qwen4Cache`].
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 
 use oxil_backend::{ComputeBackend, MlxBackend, RawDType, Tensor, TensorShape, TokenId};
 use oxil_mongrelkv::{
     HydrationDType, Qwen4LayerKind, Qwen4MhspHydration, Qwen4TargetGeometry,
-    extract_mhsp_raw_index_tail, f32_to_act_bytes_checked, trailing_ple_token_history,
+    extract_mhsp_raw_index_tail, f32_to_act_bytes_checked, permute_qwen4_gdn_conv_v_head_mod_hk,
+    permute_qwen4_gdn_recurrent_v_head_mod_hk, trailing_ple_token_history,
 };
 
 use crate::ModelError;
 use crate::config::{LayerKind, Qwen4MoeTextConfig};
-use crate::qwen4::Qwen4MoeModel;
 use crate::qwen4::cache::{AttentionLayerCache, GdnLayerCache, LayerCache, Qwen4Cache};
 use crate::qwen4::cache_tq4::KvQuantMode;
 use crate::qwen4::hypic_ops::empty_report;
 use crate::qwen4::serving::ServingPrefillOutput;
+use crate::qwen4::{AttentionBranch, Qwen4MoeModel};
 
 /// Default maximum hydrated MLX [`Qwen4Cache`] templates retained in [`HydratedQwen4CacheLru`].
 pub const DEFAULT_HYDRATED_QWEN4_CACHE_ENTRIES: usize = 4;
@@ -33,6 +35,8 @@ pub struct HydratedQwen4CacheKey {
     pub cache_namespace: String,
     /// Activation precision (`true` = `F16`, `false` = `BF16`).
     pub act_is_f16: bool,
+    /// GDN V-head layout (`true` = GGUF `[v_per_k, HK]`, `false` = canonical HF `[HK, v_per_k]`).
+    pub v_head_mod_hk: bool,
     /// Live KV cache quantization mode.
     pub kv_mode: KvQuantMode,
     /// Hydrated prefix token length.
@@ -229,18 +233,34 @@ pub fn qwen4_target_geometry(cfg: &Qwen4MoeTextConfig) -> Qwen4TargetGeometry {
     }
 }
 
-/// Hydrates a fresh isolated [`Qwen4Cache`] from a validated [`Qwen4MhspHydration`] plan.
-///
-/// Restores v1/v2 GDN recurrent state directly into FP32 (`[1, Hv, Dv, Dk]`), restores GDN/PLE
-/// conv states and QSA K/V + indexer state into the model's activation dtype (`Bf16`/`F16`),
-/// and configures exact 1-stage QSA indexer selection (`qsa_quest_pages_override = Some(0)`).
-/// Fails closed when `kv_mode == KvQuantMode::TurboQuant4` so quantized KV is never corrupted.
+/// Hydrates a fresh isolated [`Qwen4Cache`] from a validated [`Qwen4MhspHydration`] plan using
+/// canonical HF `[HK, v_per_k]` GDN V-head ordering (`v_head_mod_hk = false`).
 pub fn hydrate_qwen4_cache_from_mhsp(
     backend: &MlxBackend,
     cfg: &Qwen4MoeTextConfig,
     plan: &Qwen4MhspHydration,
     kv_mode: KvQuantMode,
     act_is_f16: bool,
+) -> Result<Qwen4Cache, ModelError> {
+    hydrate_qwen4_cache_from_mhsp_with_layout(backend, cfg, plan, kv_mode, act_is_f16, false)
+}
+
+/// Hydrates a fresh isolated [`Qwen4Cache`] from a validated [`Qwen4MhspHydration`] plan with
+/// explicit GDN V-head layout handling.
+///
+/// Restores v1/v2 GDN recurrent state directly into FP32 (`[1, Hv, Dv, Dk]`), restores GDN/PLE
+/// conv states and QSA K/V + indexer state into the model's activation dtype (`Bf16`/`F16`),
+/// permutes GDN V-heads from canonical HF `[HK, v_per_k]` into `llama.cpp` GGUF `[v_per_k, HK]`
+/// order when `v_head_mod_hk` is `true`, and configures exact 1-stage QSA indexer selection
+/// (`qsa_quest_pages_override = Some(0)`). Fails closed when `kv_mode == KvQuantMode::TurboQuant4`
+/// so quantized KV is never corrupted.
+pub fn hydrate_qwen4_cache_from_mhsp_with_layout(
+    backend: &MlxBackend,
+    cfg: &Qwen4MoeTextConfig,
+    plan: &Qwen4MhspHydration,
+    kv_mode: KvQuantMode,
+    act_is_f16: bool,
+    v_head_mod_hk: bool,
 ) -> Result<Qwen4Cache, ModelError> {
     if kv_mode != KvQuantMode::Bf16 {
         return Err(ModelError::UnsupportedFormat(
@@ -250,7 +270,13 @@ pub fn hydrate_qwen4_cache_from_mhsp(
         ));
     }
     let expected = qwen4_target_geometry(cfg);
+    let expected_gdn_c = expected
+        .gdn_nk
+        .checked_mul(expected.gdn_dk)
+        .and_then(|v| v.checked_mul(2))
+        .and_then(|v| v.checked_add(expected.gdn_nv.checked_mul(expected.gdn_dv)?));
     if plan.gdn_dconv == 0
+        || expected_gdn_c != Some(plan.gdn_c)
         || plan.n_kv_heads != expected.n_kv_heads
         || plan.head_dim != expected.head_dim
         || plan.idx_hd != expected.idx_hd
@@ -285,9 +311,24 @@ pub fn hydrate_qwen4_cache_from_mhsp(
             )));
         }
         if let Some(conv) = g.conv_state.as_deref() {
+            let conv_buf: Cow<'_, [f32]> = if v_head_mod_hk {
+                Cow::Owned(
+                    permute_qwen4_gdn_conv_v_head_mod_hk(
+                        conv,
+                        (plan.gdn_dconv - 1) as usize,
+                        expected.gdn_nk as usize,
+                        plan.gdn_nv as usize,
+                        plan.gdn_dk as usize,
+                        plan.gdn_dv as usize,
+                    )
+                    .map_err(|e| ModelError::InvalidShape(e.to_string()))?,
+                )
+            } else {
+                Cow::Borrowed(conv)
+            };
             let conv_t = f32_slice_to_act_tensor(
                 backend,
-                conv,
+                &conv_buf,
                 &[1, (plan.gdn_dconv - 1) as usize, plan.gdn_c as usize],
                 act_is_f16,
             )?;
@@ -297,13 +338,27 @@ pub fn hydrate_qwen4_cache_from_mhsp(
             // Finiteness and canonical Int8Group32 invariants are already enforced in parallel
             // by `oxil_mongrelkv::decode_recurrent_state_checked` before reaching MLX upload;
             // skip the redundant 63 MB single-threaded host rescan here.
+            let rec_buf: Cow<'_, [f32]> = if v_head_mod_hk {
+                Cow::Owned(
+                    permute_qwen4_gdn_recurrent_v_head_mod_hk(
+                        rec,
+                        expected.gdn_nk as usize,
+                        plan.gdn_nv as usize,
+                        plan.gdn_dv as usize,
+                        plan.gdn_dk as usize,
+                    )
+                    .map_err(|e| ModelError::InvalidShape(e.to_string()))?,
+                )
+            } else {
+                Cow::Borrowed(rec)
+            };
             let shape = TensorShape::new(vec![
                 1,
                 plan.gdn_nv as usize,
                 plan.gdn_dv as usize,
                 plan.gdn_dk as usize,
             ]);
-            slot.recurrent_state = Some(backend.tensor_from_f32(rec, &shape)?);
+            slot.recurrent_state = Some(backend.tensor_from_f32(&rec_buf, &shape)?);
         }
         if u32::from(g.layer_id) == plan.ple_index {
             if !plan.ple_conv.is_empty() {
@@ -528,24 +583,39 @@ fn prefill_qwen4_from_mhsp_inner(
         ));
     }
     let act_is_f16 = model.act_is_f16(backend);
+    let v_head_mod_hk = model.has_gdn_v_head_mod_hk();
     let mut cache = if let Some((ns, lru)) = lru_ctx {
         let key = HydratedQwen4CacheKey {
             isolation_salt: plan.isolation.salt.clone(),
             cache_namespace: ns.to_owned(),
             act_is_f16,
+            v_head_mod_hk,
             kv_mode,
             n_pos: plan.n_pos,
         };
         if let Some(hit) = lru.get_cloned(&key) {
             hit
         } else {
-            let fresh =
-                hydrate_qwen4_cache_from_mhsp(backend, &model.config, plan, kv_mode, act_is_f16)?;
+            let fresh = hydrate_qwen4_cache_from_mhsp_with_layout(
+                backend,
+                &model.config,
+                plan,
+                kv_mode,
+                act_is_f16,
+                v_head_mod_hk,
+            )?;
             lru.insert(key, &fresh);
             fresh
         }
     } else {
-        hydrate_qwen4_cache_from_mhsp(backend, &model.config, plan, kv_mode, act_is_f16)?
+        hydrate_qwen4_cache_from_mhsp_with_layout(
+            backend,
+            &model.config,
+            plan,
+            kv_mode,
+            act_is_f16,
+            v_head_mod_hk,
+        )?
     };
     let reserve_total = (plan.n_pos as usize)
         .saturating_add(suffix_tokens.len())
@@ -588,6 +658,15 @@ impl Qwen4MoeModel {
     #[must_use]
     pub fn mongrelkv_geometry(&self) -> Qwen4TargetGeometry {
         qwen4_target_geometry(&self.config)
+    }
+
+    /// Returns `true` when loaded GatedDeltaNet layers use `llama.cpp` GGUF `[v_per_k, HK]`
+    /// V-head ordering (`v_head_mod_hk = true`) instead of canonical HF `[HK, v_per_k]`.
+    #[must_use]
+    pub fn has_gdn_v_head_mod_hk(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| matches!(&layer.attn_branch, AttentionBranch::Gdn(g) if g.v_head_mod_hk))
     }
 
     /// Startup warmup hook pre-compiling MLX/Metal operations exercised during MongrelKV `MHSP`

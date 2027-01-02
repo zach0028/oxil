@@ -104,8 +104,8 @@ pub use hypic::{HypicPrefillReport, HypicRecordStats};
 pub use mongrelkv::{
     DEFAULT_HYDRATED_QWEN4_CACHE_BYTES, DEFAULT_HYDRATED_QWEN4_CACHE_ENTRIES,
     HydratedQwen4CacheKey, HydratedQwen4CacheLru, hydrate_qwen4_cache_from_mhsp,
-    prefill_qwen4_from_mhsp, prefill_qwen4_from_mhsp_cached, qwen4_target_geometry,
-    scrub_qwen4_cache,
+    hydrate_qwen4_cache_from_mhsp_with_layout, prefill_qwen4_from_mhsp,
+    prefill_qwen4_from_mhsp_cached, qwen4_target_geometry, scrub_qwen4_cache,
 };
 pub use mrope::{
     MropePositions, VisualGrid, build_mrope_positions, compute_interleaved_mrope_cos_sin,

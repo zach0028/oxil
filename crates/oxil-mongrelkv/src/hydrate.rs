@@ -593,3 +593,98 @@ pub fn f32_to_act_bytes_checked(
 ) -> Result<Vec<u8>, OxilMongrelKvError> {
     f32_to_act_bytes_checked_fast(values, act_is_f16)
 }
+
+/// Permutes a canonical HF-order `[dconv - 1, 2 * hk * dk + hv * dv]` `MHSP` GDN `conv_state`
+/// into `llama.cpp` GGUF `[v_per_k, HK]` V-head order (`hv_g <- hv_hf = (hv_g % hk) * (hv / hk) + (hv_g / hk)`).
+///
+/// The leading Q/K channels (`[0 .. 2 * hk * dk]`) are preserved identically on every row.
+pub fn permute_qwen4_gdn_conv_v_head_mod_hk(
+    src: &[f32],
+    dconv_minus_1: usize,
+    hk: usize,
+    hv: usize,
+    dk: usize,
+    dv: usize,
+) -> Result<Vec<f32>, OxilMongrelKvError> {
+    if hk == 0 || hv == 0 || hv < hk || !hv.is_multiple_of(hk) {
+        return Err(OxilMongrelKvError::Validation(format!(
+            "cannot permute Qwen4 GDN conv_state for invalid head ratio hk={hk}, hv={hv}"
+        )));
+    }
+    let qk_dim = hk
+        .checked_mul(dk)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| OxilMongrelKvError::Validation("GDN Q/K conv width overflow".into()))?;
+    let v_dim = hv
+        .checked_mul(dv)
+        .ok_or_else(|| OxilMongrelKvError::Validation("GDN V conv width overflow".into()))?;
+    let conv_dim = qk_dim
+        .checked_add(v_dim)
+        .ok_or_else(|| OxilMongrelKvError::Validation("GDN conv_dim overflow".into()))?;
+    let expected = dconv_minus_1
+        .checked_mul(conv_dim)
+        .ok_or_else(|| OxilMongrelKvError::Validation("GDN conv_state length overflow".into()))?;
+    if src.len() != expected {
+        return Err(OxilMongrelKvError::Validation(format!(
+            "GDN conv_state length {} != expected {expected} ({dconv_minus_1} * {conv_dim})",
+            src.len()
+        )));
+    }
+    if hv == hk || dconv_minus_1 == 0 || dv == 0 {
+        return Ok(src.to_vec());
+    }
+    let v_per_k = hv / hk;
+    let mut dst = vec![0.0_f32; expected];
+    for row in 0..dconv_minus_1 {
+        let row_off = row * conv_dim;
+        dst[row_off..row_off + qk_dim].copy_from_slice(&src[row_off..row_off + qk_dim]);
+        let v_off = row_off + qk_dim;
+        for hv_g in 0..hv {
+            let hv_hf = (hv_g % hk) * v_per_k + (hv_g / hk);
+            let s = v_off + hv_hf * dv;
+            let d = v_off + hv_g * dv;
+            dst[d..d + dv].copy_from_slice(&src[s..s + dv]);
+        }
+    }
+    Ok(dst)
+}
+
+/// Permutes a canonical HF-order `[hv, dv, dk]` `MHSP` GDN `recurrent_state` into `llama.cpp`
+/// GGUF `[v_per_k, HK]` V-head order (`hv_g <- hv_hf = (hv_g % hk) * (hv / hk) + (hv_g / hk)`).
+pub fn permute_qwen4_gdn_recurrent_v_head_mod_hk(
+    src: &[f32],
+    hk: usize,
+    hv: usize,
+    dv: usize,
+    dk: usize,
+) -> Result<Vec<f32>, OxilMongrelKvError> {
+    if hk == 0 || hv == 0 || hv < hk || !hv.is_multiple_of(hk) {
+        return Err(OxilMongrelKvError::Validation(format!(
+            "cannot permute Qwen4 GDN recurrent_state for invalid head ratio hk={hk}, hv={hv}"
+        )));
+    }
+    let head_elems = dv
+        .checked_mul(dk)
+        .ok_or_else(|| OxilMongrelKvError::Validation("GDN recurrent head size overflow".into()))?;
+    let expected = hv.checked_mul(head_elems).ok_or_else(|| {
+        OxilMongrelKvError::Validation("GDN recurrent_state length overflow".into())
+    })?;
+    if src.len() != expected {
+        return Err(OxilMongrelKvError::Validation(format!(
+            "GDN recurrent_state length {} != expected {expected} ({hv} * {dv} * {dk})",
+            src.len()
+        )));
+    }
+    if hv == hk || head_elems == 0 {
+        return Ok(src.to_vec());
+    }
+    let v_per_k = hv / hk;
+    let mut dst = vec![0.0_f32; expected];
+    for hv_g in 0..hv {
+        let hv_hf = (hv_g % hk) * v_per_k + (hv_g / hk);
+        let s = hv_hf * head_elems;
+        let d = hv_g * head_elems;
+        dst[d..d + head_elems].copy_from_slice(&src[s..s + head_elems]);
+    }
+    Ok(dst)
+}

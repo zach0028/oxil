@@ -100,9 +100,9 @@ pub use qwen4::{
     compute_interleaved_mrope_cos_sin, compute_logit_oracle_metrics,
     decode_adaptive_dflash_l1_streaming, decode_adaptive_dflash_l1_streaming_yieldable,
     decode_adaptive_dual_streaming, decode_adaptive_dual_streaming_yieldable,
-    hydrate_qwen4_cache_from_mhsp, is_qwen4_gguf, is_qwen4_gguf_arch, plan_qwen4_batch_spec_lens,
-    prefill_qwen4_from_mhsp, prefill_qwen4_from_mhsp_cached, qwen4_target_geometry,
-    scrub_qwen4_cache,
+    hydrate_qwen4_cache_from_mhsp, hydrate_qwen4_cache_from_mhsp_with_layout, is_qwen4_gguf,
+    is_qwen4_gguf_arch, plan_qwen4_batch_spec_lens, prefill_qwen4_from_mhsp,
+    prefill_qwen4_from_mhsp_cached, qwen4_target_geometry, scrub_qwen4_cache,
 };
 pub use row_cache::{QuantizedRowCache, RowCacheKey, RowCacheStats};
 pub use token_cache::TurnTokenCache;

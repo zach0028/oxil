@@ -320,6 +320,8 @@ impl MongrelKvServerConfig {
     /// Auto-loads `<model_dir>/mindfall_base_fingerprint.json` if present via `O_NOFOLLOW`
     /// bounded regular-file read and binds `vo_basis_sha256` / `is_oscar_rv_folded` onto policy.
     ///
+    /// When `model_dir` points to a direct checkpoint file (for example a `.gguf` or `.fitq`
+    /// file), probes the file's parent directory for the sibling fingerprint manifest.
     /// If the file does not exist, returns `Ok(None)`. If it exists (including as a symlink)
     /// and is unreadable, malformed, or conflicts with an already-configured server fingerprint,
     /// fails closed.
@@ -327,7 +329,12 @@ impl MongrelKvServerConfig {
         &mut self,
         model_dir: &Path,
     ) -> Result<Option<BaseFingerprint>, OxilMongrelKvError> {
-        let candidate = model_dir.join(BASE_FINGERPRINT_FILENAME);
+        let base_dir = if model_dir.is_file() {
+            model_dir.parent().unwrap_or(model_dir)
+        } else {
+            model_dir
+        };
+        let candidate = base_dir.join(BASE_FINGERPRINT_FILENAME);
         if fs::symlink_metadata(&candidate).is_err() {
             return Ok(None);
         }

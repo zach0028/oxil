@@ -239,6 +239,7 @@ async fn run_tier(
                 stop_sequences: Vec::new(),
             },
             constraint: None,
+            mongrel_kv: None,
             cancel: CancellationToken::new(),
         });
     }
